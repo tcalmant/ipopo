@@ -6,6 +6,7 @@ Pelix async HTTP service test module.
 :author: Thomas Calmant
 """
 
+import asyncio
 import http.client as httplib
 import importlib.util
 import io
@@ -251,6 +252,28 @@ class WriteWrapperTest(unittest.TestCase):
 
         # Data is still sent after close
         self.assertEqual(cast(Any, response.to_aiohttp_response()).body, b"Hello, World!")
+
+    def test_end_cancels_drain(self) -> None:
+        """
+        Tests that the writes still queued when the request handling ends (the
+        servlet failed) are not sent anymore
+        """
+        from pelix.http.basic_async import _SyncHTTPServletResponse
+
+        async def run() -> None:
+            response = _SyncHTTPServletResponse(cast(Any, None), asyncio.get_running_loop())
+            # A drain waiting for the client
+            task = response._drain_task = asyncio.create_task(asyncio.Event().wait())
+            await asyncio.sleep(0)
+            response.end()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+
+            # Nor started once the handling ended
+            response._start_drain()
+            self.assertIs(response._drain_task, task)
+
+        asyncio.run(run())
 
     def test_response_multiple_writes(self) -> None:
         """

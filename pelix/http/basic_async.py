@@ -314,9 +314,13 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
 
     def end(self) -> None:
         """
-        Marks the end of the request handling: the servlet can't write anymore
+        Marks the end of the request handling: the servlet can't write anymore.
+        Called in the event loop, which owns the drain task.
         """
         self._ended.set()
+        if self._drain_task is not None and not self._drain_task.done():
+            # The servlet failed with writes still queued: nobody waits for them
+            self._drain_task.cancel()
 
     def to_aiohttp_response(self) -> aiohttp.web.StreamResponse:
         """
@@ -496,6 +500,9 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         """
         Starts sending the queued writes (in the event loop)
         """
+        if self._ended.is_set():
+            # Scheduled by a servlet which failed right after
+            return
         # Keep a reference to the task: the loop only keeps a weak one
         self._drain_task = self._loop.create_task(self._drain())
 
