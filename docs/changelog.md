@@ -288,6 +288,10 @@ Unreleased
 
 ### HTTP service
 
+* The requests read a normalized snapshot of the live configuration (body size
+  limit, socket timeout, allowed hosts, trusted proxies, CORS and authentication
+  settings), replaced at once: during an update of the properties, they could
+  read a raw value before the component normalized it
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform

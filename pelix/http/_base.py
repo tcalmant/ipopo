@@ -562,6 +562,23 @@ class RequestChecks:
 # ------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _LiveConfiguration:
+    """
+    Normalized configuration read by each request. iPOPO writes the updated
+    properties one by one in the raw fields before the component normalizes
+    them: requests read this snapshot instead, replaced in one assignment.
+    """
+
+    max_body_size: int | None = 1024 * 1024
+    socket_timeout: float | None = 60.0
+    cors_enforce: bool = True
+    allowed_hosts: Any = None
+    proxy_trusted: Any = None
+    auth_required: bool = False
+    auth_realm: str = auth.DEFAULT_REALM
+
+
 @Property("_address", http.HTTP_SERVICE_ADDRESS, DEFAULT_BIND_ADDRESS)
 @Property("_port", http.HTTP_SERVICE_PORT, 8080)
 @Property("_debug_errors", http.HTTP_DEBUG_ERRORS, False)
@@ -609,6 +626,7 @@ class AbstractHttpService(http.HTTPService):
         self._session_manager: SessionManager | None = None
         self._auth_required: bool = False
         self._auth_realm: str = auth.DEFAULT_REALM
+        self._live = _LiveConfiguration()
         self._uses_ssl = False
         self._extra: dict[str, Any] | None = None
         self._instance_name: str | None = None
@@ -775,6 +793,16 @@ class AbstractHttpService(http.HTTPService):
         self._auth_realm = str(self._auth_realm or auth.DEFAULT_REALM)
         self._auth_warnings.clear()
 
+        self._live = _LiveConfiguration(
+            self._max_body_size,
+            self._socket_timeout,
+            self._cors_enforce,
+            self._allowed_hosts,
+            self._proxy_trusted,
+            self._auth_required,
+            self._auth_realm,
+        )
+
     @Modified
     def _modified(self, properties: dict[str, Any], old_properties: dict[str, Any]) -> None:
         """
@@ -805,7 +833,7 @@ class AbstractHttpService(http.HTTPService):
 
         :return: A size in bytes or None
         """
-        return self._max_body_size
+        return self._live.max_body_size
 
     def resolve_max_body_size(self, parameters: dict[str, Any]) -> int | None:
         """
@@ -822,7 +850,7 @@ class AbstractHttpService(http.HTTPService):
             return normalize_max_body_size(parameters[http.HTTP_MAX_BODY_SIZE])
         except KeyError:
             # The servlet doesn't override the configuration of the service
-            return self._max_body_size
+            return self._live.max_body_size
 
     def resolve_cors(
         self,
@@ -890,7 +918,7 @@ class AbstractHttpService(http.HTTPService):
         :param host: The value of the ``Host`` header, if any
         :return: True if the request must be refused
         """
-        allowed = self._allowed_hosts
+        allowed = self._live.allowed_hosts
         if allowed is None:
             # Not configured: nothing is checked
             return False
@@ -915,7 +943,7 @@ class AbstractHttpService(http.HTTPService):
                  and True if it used HTTPS
         """
         secure = self._uses_ssl
-        trusted = self._proxy_trusted or ()
+        trusted = self._live.proxy_trusted or ()
         address = _parse_ip(peer[0])
         if address is None:
             return peer[:2], secure
@@ -974,7 +1002,7 @@ class AbstractHttpService(http.HTTPService):
         :param secure: True if the client used HTTPS (see :meth:`resolve_client`)
         :return: True if the request must be refused
         """
-        if not self._cors_enforce or not origin:
+        if not self._live.cors_enforce or not origin:
             return False
 
         if decision is not None and (decision.preflight or decision.allowed):
@@ -995,7 +1023,7 @@ class AbstractHttpService(http.HTTPService):
             return _to_bool(routing.parameters[http.HTTP_AUTH_REQUIRED])
         except KeyError:
             # The servlet doesn't override the configuration of the service
-            return self._auth_required
+            return self._live.auth_required
 
     def get_auth_realm(self, routing: "RequestRouting") -> str:
         """
@@ -1004,7 +1032,9 @@ class AbstractHttpService(http.HTTPService):
         :param routing: The result of the routing of the request
         :return: The realm to give in the authentication challenges
         """
-        return str(routing.parameters.get(http.HTTP_AUTH_REALM) or self._auth_realm or auth.DEFAULT_REALM)
+        return str(
+            routing.parameters.get(http.HTTP_AUTH_REALM) or self._live.auth_realm or auth.DEFAULT_REALM
+        )
 
     def _warn_once(self, key: str, message: str, *args: Any) -> None:
         """
@@ -1127,7 +1157,7 @@ class AbstractHttpService(http.HTTPService):
 
         :return: A timeout in seconds or None
         """
-        return self._socket_timeout
+        return self._live.socket_timeout
 
     def _setup_logger(self) -> logging.Logger:
         """

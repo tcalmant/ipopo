@@ -282,6 +282,22 @@ class HostTest(unittest.TestCase):
                     service._normalize_configuration()
                 self.assertEqual(service._allowed_hosts, expected)
 
+    def test_raw_update_not_seen(self) -> None:
+        """
+        iPOPO writes an updated property in its raw field before the component
+        normalizes it: the requests keep reading the last normalized values
+        """
+        service = HttpServiceImpl()
+        service._normalize_configuration()
+        for field, getter, raw in (
+            ("_max_body_size", service.get_max_body_size, "not a size"),
+            ("_socket_timeout", service.get_socket_timeout, "not a timeout"),
+        ):
+            with self.subTest(field=field):
+                before = getter()
+                setattr(service, field, raw)
+                self.assertEqual(getter(), before)
+
     def test_socket_timeout(self) -> None:
         for value, expected in (
             (None, None),
@@ -349,7 +365,8 @@ class ProxyTest(unittest.TestCase):
         for trusted, peer, values, uses_ssl, expected in cases:
             with self.subTest(trusted=trusted, peer=peer, headers=values, uses_ssl=uses_ssl):
                 service = types.SimpleNamespace(
-                    _uses_ssl=uses_ssl, _proxy_trusted=normalize_trusted_proxies(trusted)
+                    _uses_ssl=uses_ssl,
+                    _live=types.SimpleNamespace(proxy_trusted=normalize_trusted_proxies(trusted)),
                 )
                 headers = Message()
                 for name, items in values.items():
