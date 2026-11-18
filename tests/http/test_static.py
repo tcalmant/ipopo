@@ -12,6 +12,7 @@ import importlib.util
 import os
 import pathlib
 import shutil
+import socket
 import tempfile
 import time
 import unittest
@@ -78,6 +79,8 @@ class _StaticServerTests:
 
     http_bundle = "pelix.http.basic"
     http_factory = http.FACTORY_HTTP_BASIC
+    # The files are sent with socket.sendfile()
+    uses_sendfile = True
 
     framework: Framework
     ipopo: IPopoService
@@ -318,6 +321,35 @@ class _StaticServerTests:
         # The range of an empty file could only be empty
         self.assertEqual(self.request("/static/empty.txt", headers={"Range": "bytes=-1"})[0], 200)
 
+    def test_send_file(self) -> None:
+        """
+        Ranges of a file spanning several blocks, sent by the kernel where the server can
+        """
+        self.serve()
+        size = len(BIG)
+        cases = [
+            (None, BIG),
+            ("bytes=0-", BIG),
+            ("bytes=1-", BIG[1:]),
+            ("bytes=65530-131080", BIG[65530:131081]),
+            ("bytes=-70000", BIG[-70000:]),
+            (f"bytes={size - 1}-", BIG[-1:]),
+        ]
+        with unittest.mock.patch.object(
+            socket.socket, "sendfile", autospec=True, side_effect=socket.socket.sendfile
+        ) as sendfile:
+            for range_header, content in cases:
+                with self.subTest(range=range_header):
+                    code, headers, body = self.request(
+                        "/static/big.bin", headers={"Range": range_header} if range_header else None
+                    )
+                    self.assertEqual(code, 206 if range_header else 200)
+                    self.assertEqual(int(headers["Content-Length"]), len(content))
+                    self.assertEqual(body, content)
+        # Windows has no os.sendfile()
+        by_kernel = self.uses_sendfile and hasattr(os, "sendfile")
+        self.assertEqual(sendfile.call_count, len(cases) if by_kernel else 0)
+
     def test_if_range(self) -> None:
         """
         If-Range only accepts the current entity tag: a date is a weak validator
@@ -542,6 +574,20 @@ class BasicStaticTest(_StaticServerTests, unittest.TestCase):
     """
 
 
+class CopiedFileStaticTest(_StaticServerTests, unittest.TestCase):
+    """
+    Static files copied by blocks, as on Windows which has no os.sendfile()
+    """
+
+    uses_sendfile = False
+
+    def setUp(self) -> None:
+        patcher = unittest.mock.patch("pelix.http.basic._HAS_SENDFILE", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+
 class CheckedPathStaticTest(_StaticServerTests, unittest.TestCase):
     """
     Static files opened by checking their path, as on Windows which can't
@@ -563,3 +609,5 @@ class AsyncStaticTest(_StaticServerTests, unittest.TestCase):
 
     http_bundle = "pelix.http.basic_async"
     http_factory = http.FACTORY_HTTP_ASYNC
+    # Its responses to the synchronous servlets copy the files by blocks
+    uses_sendfile = False

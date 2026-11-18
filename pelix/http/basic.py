@@ -29,8 +29,10 @@ Python library.
 """
 
 import logging
+import os
 import socket
 import ssl
+import stat
 import sys
 import threading
 import traceback
@@ -82,6 +84,9 @@ __docformat__ = "restructuredtext en"
 
 # Kept for backward compatibility: those constants are now defined in _base
 __all__ = ["DEFAULT_BIND_ADDRESS", "HTTP_SERVICE_EXTRA", "LOCALHOST_ADDRESS", "HttpServiceImpl"]
+
+# socket.sendfile() only avoids the copy through Python with os.sendfile()
+_HAS_SENDFILE = hasattr(os, "sendfile")
 
 # ------------------------------------------------------------------------------
 
@@ -308,6 +313,36 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         except ConnectionError:
             self.client_gone = True
             raise
+
+    def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
+        """
+        See :meth:`pelix.http.AbstractHTTPServletResponse.send_file`: sent with
+        ``socket.sendfile()`` on a plain connection
+        """
+        connection = self._handler.connection
+        # On TLS, Windows or a non-regular file, socket.sendfile() would copy by
+        # blocks of 8 KiB: the default implementation copies bigger ones
+        if count <= 0 or not _HAS_SENDFILE or isinstance(connection, ssl.SSLSocket) or not _is_regular(file):
+            return super().send_file(file, offset, count)
+
+        try:
+            # A buffered writer must have sent the headers before
+            self._handler.wfile.flush()
+            return connection.sendfile(file, offset, count)
+        except ConnectionError:
+            self.client_gone = True
+            raise
+
+
+def _is_regular(file: IO[bytes]) -> bool:
+    """
+    Tells if a file object is backed by a regular file, which the kernel can send
+    """
+    try:
+        return stat.S_ISREG(os.fstat(file.fileno()).st_mode)
+    except (AttributeError, OSError):
+        # No descriptor (io.UnsupportedOperation is an OSError)
+        return False
 
 
 # ------------------------------------------------------------------------------

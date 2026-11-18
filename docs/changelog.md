@@ -383,6 +383,10 @@ Unreleased
   address of its host name, like the basic one. It listened on each address of
   the name (`::1` and `127.0.0.1` for `localhost`), on a different port each,
   and only announced one of them
+* `AbstractHTTPServletResponse.send_file()` sends a part of a file; the basic
+  HTTP service uses `socket.sendfile()` when the connection allows it, and
+  copies blocks otherwise (TLS, files which aren't regular). The static files
+  servlet sends its files with it
 * Basic HTTP service: a client leaving while its answer is sent is logged as a
   debug line instead of two tracebacks
 

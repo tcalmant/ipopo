@@ -6,14 +6,21 @@ Pelix basic HTTP service test module.
 :author: Thomas Calmant
 """
 
+import io
 import logging
+import os
 import socket
 import sys
+import tempfile
+import threading
+import types
 import unittest
-from typing import Any
+import unittest.mock
+from typing import IO, Any
 
 from pelix import http
 from pelix.framework import Framework, FrameworkFactory
+from pelix.http import basic
 from pelix.ipopo.constants import IPopoService
 from tests import log_off, log_on
 from tests.http.utils import (
@@ -649,6 +656,78 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
             self.http_svc.unregister(None, object()),
             "An unknown servlet can't be unregistered.",
         )
+
+
+# ------------------------------------------------------------------------------
+
+
+class SendFileTest(unittest.TestCase):
+    """
+    Tests the send_file() method of the responses of the basic HTTP service
+    """
+
+    def send(self, file: IO[bytes], offset: int, count: int) -> tuple[int, bytes, bool]:
+        """
+        Sends a part of a file through a response on a pair of sockets
+
+        :return: The result of send_file(), the received data and whether socket.sendfile() was used
+        """
+        sender, receiver = socket.socketpair()
+        received = bytearray()
+
+        def read() -> None:
+            while data := receiver.recv(65536):
+                received.extend(data)
+
+        reader = threading.Thread(target=read)
+        reader.start()
+        handler = types.SimpleNamespace(
+            command="GET", connection=sender, wfile=sender.makefile("wb", buffering=0)
+        )
+        response = basic._HTTPServletResponse(handler)
+        try:
+            with unittest.mock.patch.object(
+                socket.socket, "sendfile", autospec=True, side_effect=socket.socket.sendfile
+            ) as sendfile:
+                result = response.send_file(file, offset, count)
+        finally:
+            handler.wfile.close()
+            sender.close()
+            reader.join(5)
+            receiver.close()
+        return result, bytes(received), sendfile.called
+
+    def test_send_file(self) -> None:
+        """
+        Parts of a regular file are sent by the kernel, other files are copied
+        """
+        data = os.urandom(200 * 1024 + 7)
+        size = len(data)
+        with tempfile.TemporaryFile() as regular:
+            regular.write(data)
+            regular.flush()
+            cases = [
+                (regular, 0, size, size, data, True),
+                (regular, 70000, 5, 5, data[70000:70005], True),
+                (regular, 65530, 65551, 65551, data[65530:131081], True),
+                # The file ends before the count
+                (regular, size - 3, 10, 3, data[-3:], True),
+                (regular, size, 10, 0, b"", True),
+                (regular, 3, 0, 0, b"", False),
+                (io.BytesIO(data), 0, size, size, data, False),
+                (io.BytesIO(data), 65530, 65551, 65551, data[65530:131081], False),
+                (io.BytesIO(data), size - 3, 10, 3, data[-3:], False),
+            ]
+            for file, offset, count, result, content, by_kernel in cases:
+                with self.subTest(file=type(file).__name__, offset=offset, count=count):
+                    self.assertEqual(
+                        self.send(file, offset, count),
+                        (result, content, by_kernel and hasattr(os, "sendfile")),
+                    )
+
+            # Without os.sendfile(), as on Windows, the file is copied
+            with unittest.mock.patch.object(basic, "_HAS_SENDFILE", False):
+                self.assertEqual(self.send(regular, 1, size - 1), (size - 1, data[1:], False))
 
 
 # ------------------------------------------------------------------------------

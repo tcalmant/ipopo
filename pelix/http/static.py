@@ -67,9 +67,6 @@ DEFAULT_INDEX = "index.html"
 DEFAULT_CHARSET = "utf-8"
 """ Charset declared for the text files, by default """
 
-# Size of the blocks read from a file and written to the client
-_CHUNK_SIZE = 64 * 1024
-
 # Flags missing on a platform are ignored: O_BINARY only exists on Windows,
 # O_NONBLOCK avoids blocking on a FIFO, O_NOFOLLOW only exists on POSIX
 _OPEN_FLAGS = (
@@ -599,18 +596,11 @@ class StaticFilesServlet:
     @staticmethod
     def _copy(file: IO[bytes], part: range, response: http.AbstractHTTPServletResponse, name: str) -> None:
         """
-        Sends a range of a file by blocks
+        Sends a range of a file, by the kernel if the response can
         """
-        file.seek(part.start)
-        remaining = len(part)
-        while remaining > 0:
-            block = file.read(min(_CHUNK_SIZE, remaining))
-            if not block:
-                # Too late to change the length: the client gets a truncated answer
-                _logger.warning("File %s shrank while being sent", name)
-                return
-            response.write(block)
-            remaining -= len(block)
+        if response.send_file(file, part.start, len(part)) < len(part):
+            # Too late to change the length: the client gets a truncated answer
+            _logger.warning("File %s shrank while being sent", name)
 
     @staticmethod
     def _send_status(response: http.AbstractHTTPServletResponse, code: int, with_body: bool) -> None:

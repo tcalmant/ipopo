@@ -591,6 +591,9 @@ _COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")
 _BOUNDARY = re.compile(r"[0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-]")
 _COOKIE_PATH = re.compile(r"[\x20-\x3a\x3c-\x7e]*")
 
+# Size of the blocks of a file copied by send_file() when it can't be sent by the kernel
+_FILE_BLOCK_SIZE = 64 * 1024
+
 
 def parse_cookies(header: str | None) -> dict[str, str]:
     """
@@ -1221,6 +1224,31 @@ class AbstractHTTPServletResponse(_ResponseMixin):
         :param data: Data to be written
         """
         ...
+
+    def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
+        """
+        Writes a part of a file, like ``write()``: the headers, including the
+        ``Content-Length``, are left to the caller.
+        The HTTP service may have the kernel send it, without copying it
+        through Python (``sendfile``); this default implementation reads and
+        writes it by blocks.
+
+        :param file: A file opened in binary mode
+        :param offset: Position of the first byte to send
+        :param count: Number of bytes to send
+        :return: Number of bytes sent: less than ``count`` if the file ended
+                 before. The position of the file afterwards is unspecified.
+        :raise OSError: Error reading the file or writing to the client
+        """
+        file.seek(offset)
+        sent = 0
+        while sent < count:
+            block = file.read(min(_FILE_BLOCK_SIZE, count - sent))
+            if not block:
+                break
+            self.write(block)
+            sent += len(block)
+        return sent
 
     def send_content(
         self,
