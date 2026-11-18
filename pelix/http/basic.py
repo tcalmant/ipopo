@@ -327,7 +327,8 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
     def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
         """
         See :meth:`pelix.http.AbstractHTTPServletResponse.send_file`: sent with
-        ``socket.sendfile()`` on a plain connection
+        ``socket.sendfile()`` on a plain connection. Like ``write()``, it sends
+        what is asked, even beyond the announced ``Content-Length``
         """
         connection = self._handler.connection
         # On TLS, Windows or a non-regular file, socket.sendfile() would copy by

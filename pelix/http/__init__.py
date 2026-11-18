@@ -1260,9 +1260,10 @@ class AbstractHTTPServletResponse(_ResponseMixin):
         ``Content-Length``, are left to the caller.
         The HTTP service may have the kernel send it, without copying it
         through Python (``sendfile``); this default implementation reads and
-        writes it by blocks.
+        writes it by blocks. As with ``write()``, sending no more than the
+        announced ``Content-Length`` is the job of the caller.
 
-        :param file: A file opened in binary mode
+        :param file: A seekable file opened in binary mode
         :param offset: Position of the first byte to send
         :param count: Number of bytes to send
         :return: Number of bytes sent: less than ``count`` if the file ended
@@ -1462,10 +1463,6 @@ class AbstractAsyncHTTPServletRequest(_RequestMixin):
         return await read_body(self.get_rfile(), size, self.max_body_size)
 
 
-_FILE_BLOCK_SIZE = 64 * 1024
-""" Size of the blocks of a file sent by reading it """
-
-
 class AbstractAsyncWriter(ABC):
     """
     Abstract class to wrap asynchronous writers
@@ -1584,7 +1581,7 @@ class AbstractAsyncHTTPServletResponse(_ResponseMixin):
         This implementation reads the file by blocks, out of the event loop,
         and writes them: an HTTP service can send it without copying it.
 
-        :param file: Regular file opened in binary mode, left open
+        :param file: Seekable file opened in binary mode, left open
         :param offset: Position in the file of the first byte to send
         :param count: Number of bytes to send
         :return: The number of bytes sent, lesser than ``count`` if the file is shorter
