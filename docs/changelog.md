@@ -390,6 +390,9 @@ Unreleased
   applies to the running server. A write
   failing in the event loop is reported by the next one, by `flush()` or when
   the servlet returns
+* Async HTTP service: an asynchronous servlet failing after sending its
+  headers gets its connection cut, instead of an error page written in its
+  body. A connection lost while a servlet answers is logged as a debug line
 * Async HTTP service: the new `pelix.http.executor_size` property sets the
   number of threads running the synchronous servlets (5 by default, as before),
   only read when the service starts

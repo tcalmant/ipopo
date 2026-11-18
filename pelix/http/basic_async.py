@@ -1441,7 +1441,12 @@ class AsyncHttpServiceImpl(AbstractHttpService):
 
                             # Handle the request
                             handler_method = getattr(servlet, async_name)
-                            await handler_method(servlet_request, servlet_response)
+                            try:
+                                await handler_method(servlet_request, servlet_response)
+                            except Exception as ex:
+                                if not servlet_response.to_aiohttp_response().prepared:
+                                    raise
+                                self.__response_started(request, path, ex)
                             return servlet_response.to_aiohttp_response()
 
                         # Also the methods an asynchronous servlet only has in synchronous form
@@ -1479,12 +1484,9 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                                     ),
                                 )
                             except Exception as ex:
-                                if servlet_response.streamed:
-                                    raise _ResponseStartedError(
-                                        f"Error handling {request.method} request to {path} "
-                                        "after its response started"
-                                    ) from ex
-                                raise
+                                if not servlet_response.streamed:
+                                    raise
+                                self.__response_started(request, path, ex)
                             finally:
                                 servlet_response.end()
                             return servlet_response.to_aiohttp_response()
@@ -1594,6 +1596,26 @@ class AsyncHttpServiceImpl(AbstractHttpService):
 
         # Return the super implementation if needed
         return aiohttp.web.Response(status=404, text=self.make_not_found_page(path), content_type="text/html")
+
+    def __response_started(self, request: aiohttp.web.Request, path: str, ex: Exception) -> None:
+        """
+        Handles a servlet failing after its response started: a second response
+        would be written in its body, its connection is cut instead
+
+        :param request: The request being answered
+        :param path: The request path
+        :param ex: The error of the servlet
+        :raise _ResponseStartedError: The servlet failed
+        """
+        if not isinstance(ex, ConnectionError):
+            raise _ResponseStartedError(
+                f"Error handling {request.method} request to {path} after its response started"
+            ) from ex
+
+        # Usually the client left: not an error of the servlet. aiohttp then
+        # ignores the end of the response, as for a client leaving by itself
+        self._logger.debug("Connection lost answering %s request to %s: %s", request.method, path, ex)
+        request.protocol.force_close()
 
     @staticmethod
     async def __prepare_response(request: aiohttp.web.Request, response: aiohttp.web.StreamResponse) -> None:

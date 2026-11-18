@@ -216,6 +216,10 @@ class FileServlet:
             else:
                 sent = await response.send_file(file, offset, count)
         self.sent.append(sent)
+        if "error" in query:
+            raise {"value": ValueError, "connection": ConnectionResetError}[query["error"][0]](
+                "After headers"
+            )
 
     do_async_HEAD = do_async_GET
 
@@ -622,6 +626,25 @@ class SendFileTest(unittest.TestCase):
                     while len(self.servlet.sent) < 2 and time.monotonic() < deadline:
                         time.sleep(0.01)
                     self.assertEqual(self.servlet.sent, [sent, 3])
+                finally:
+                    conn.close()
+
+    def test_error_after_headers(self) -> None:
+        """
+        A servlet failing after its headers were sent gets its connection cut,
+        instead of an error page in its body; a lost connection is not an error
+        """
+        for error, logged in (("value", True), ("connection", False)):
+            with self.subTest(error=error):
+                conn = httplib.HTTPConnection(DEFAULT_HOST, self.port, timeout=5)
+                try:
+                    with self.assertLogs(level="DEBUG") as logs:
+                        conn.request("GET", f"/file?offset=0&count=5&length=100&error={error}")
+                        response = conn.getresponse()
+                        with self.assertRaises(httplib.IncompleteRead) as context:
+                            response.read()
+                    self.assertEqual(context.exception.partial, self.DATA[:5])
+                    self.assertEqual(any(record.levelno >= logging.ERROR for record in logs.records), logged)
                 finally:
                     conn.close()
 
