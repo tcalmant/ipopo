@@ -59,6 +59,7 @@ from pelix.ipopo.decorators import (
     BindField,
     ComponentFactory,
     Invalidate,
+    Property,
     Provides,
     Requires,
     UnbindField,
@@ -783,6 +784,7 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
 @Requires("_error_handler", http.ErrorHandler, optional=True)
 @Requires("_cors_handler", http.CorsHandler, optional=True)
 @Requires("_http_authenticators", http.HttpAuthenticator, aggregate=True, optional=True)
+@Property("_request_queue_size", "pelix.http.request_queue_size", DEFAULT_REQUEST_QUEUE_SIZE)
 class HttpServiceImpl(AbstractHttpService):
     """
     Basic HTTP service component

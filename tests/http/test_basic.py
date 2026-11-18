@@ -569,6 +569,27 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
         address, port = http_svc.get_access()
         self.assertEqual(get_http_code(port, address), 404, "HTTP Service not stated with a random port")
 
+    def testRequestQueueSize(self) -> None:
+        """
+        The listen backlog of the basic HTTP service is a component property
+        """
+        if self.http_factory != http.FACTORY_HTTP_BASIC:
+            self.skipTest("Only the basic HTTP service has a request queue size")
+
+        self.kill_server()
+        for value, expected in ((None, 5), (128, 128), ("64", 64), (0, 5), ("invalid", 5)):
+            with self.subTest(value=value):
+                properties = {} if value is None else {"pelix.http.request_queue_size": value}
+                srv = self.ipopo.instantiate(
+                    self.http_factory,
+                    self.instance_name,
+                    {http.HTTP_SERVICE_ADDRESS: DEFAULT_HOST, http.HTTP_SERVICE_PORT: 0, **properties},
+                )
+                try:
+                    self.assertEqual(srv._server.request_queue_size, expected)  # type: ignore[attr-defined]
+                finally:
+                    self.kill_server()
+
     def testGetServlet(self) -> None:
         """
         Tests the get_servlet() method

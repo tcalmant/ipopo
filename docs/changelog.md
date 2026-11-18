@@ -389,6 +389,8 @@ Unreleased
   servlet sends its files with it
 * Basic HTTP service: a client leaving while its answer is sent is logged as a
   debug line instead of two tracebacks
+* Basic HTTP service: the `pelix.http.request_queue_size` property (size of the
+  listen queue) is applied again: it was ignored since 3.2.2
 
 ### Services
 
