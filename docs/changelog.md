@@ -396,7 +396,8 @@ Unreleased
 * `AbstractHTTPServletResponse.send_file()` sends a part of a file; the basic
   HTTP service uses `socket.sendfile()` when the connection allows it, and
   copies blocks otherwise (TLS, files which aren't regular). The static files
-  servlet sends its files with it
+  servlet sends its files with it. Both HTTP services close the connection
+  when the file is shorter than the announced `Content-Length`
 * Basic HTTP service: a client leaving while its answer is sent is logged as a
   debug line instead of two tracebacks
 * Basic HTTP service: the `pelix.http.request_queue_size` property (size of the

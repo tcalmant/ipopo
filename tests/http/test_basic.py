@@ -693,9 +693,12 @@ class SendFileTest(unittest.TestCase):
     Tests the send_file() method of the responses of the basic HTTP service
     """
 
-    def send(self, file: IO[bytes], offset: int, count: int) -> tuple[int, bytes, bool]:
+    def send(
+        self, file: IO[bytes], offset: int, count: int, length: int | None = None
+    ) -> tuple[int, bytes, bool]:
         """
-        Sends a part of a file through a response on a pair of sockets
+        Sends a part of a file through a response on a pair of sockets, after
+        the given ``Content-Length`` (sets ``self.close_connection``)
 
         :return: The result of send_file(), the received data and whether socket.sendfile() was used
         """
@@ -709,9 +712,12 @@ class SendFileTest(unittest.TestCase):
         reader = threading.Thread(target=read)
         reader.start()
         handler = types.SimpleNamespace(
-            command="GET", connection=sender, wfile=sender.makefile("wb", buffering=0)
+            command="GET", connection=sender, wfile=sender.makefile("wb", buffering=0), close_connection=False
         )
         response = basic._HTTPServletResponse(handler)
+        if length is not None:
+            # Announced without sending the headers
+            response._headers["content-length"] = [str(length)]
         try:
             with unittest.mock.patch.object(
                 socket.socket, "sendfile", autospec=True, side_effect=socket.socket.sendfile
@@ -722,6 +728,7 @@ class SendFileTest(unittest.TestCase):
             sender.close()
             reader.join(5)
             receiver.close()
+        self.close_connection = handler.close_connection
         return result, bytes(received), sendfile.called
 
     def test_send_file(self) -> None:
@@ -755,6 +762,17 @@ class SendFileTest(unittest.TestCase):
             # Without os.sendfile(), as on Windows, the file is copied
             with unittest.mock.patch.object(basic, "_HAS_SENDFILE", False):
                 self.assertEqual(self.send(regular, 1, size - 1), (size - 1, data[1:], False))
+
+            # A file shorter than the announced length: the client must not wait for the rest
+            for file, length, closed in (
+                (regular, 10, True),
+                (io.BytesIO(data), 10, True),
+                (regular, 3, False),
+                (regular, None, False),
+            ):
+                with self.subTest(file=type(file).__name__, length=length):
+                    self.assertEqual(self.send(file, size - 3, 10 if closed else 3, length)[0], 3)
+                    self.assertEqual(self.close_connection, closed)
 
 
 # ------------------------------------------------------------------------------

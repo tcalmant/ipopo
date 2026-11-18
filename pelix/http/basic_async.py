@@ -882,11 +882,16 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
             # can't use sendfile (TLS)
             sent = await asyncio.get_running_loop().sendfile(transport, file, offset, count)
         except NotImplementedError:
-            # Event loop without sendfile (uvloop)
-            return await super().send_file(file, offset, count)
+            # Event loop without sendfile (uvloop): the writes count down the length
+            sent = await super().send_file(file, offset, count)
+        else:
+            if writer.length is not None:
+                writer.length -= sent
 
-        if writer.length is not None:
-            writer.length -= sent
+        if sent < count and writer.length:
+            # The file is shorter than announced: the client would wait for the
+            # rest on the kept-alive connection, aiohttp closes it after this response
+            self._response.force_close()
         return sent
 
     async def send_sse(

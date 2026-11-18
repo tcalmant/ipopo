@@ -325,15 +325,20 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         # On TLS, Windows or a non-regular file, socket.sendfile() would copy by
         # blocks of 8 KiB: the default implementation copies bigger ones
         if count <= 0 or not _HAS_SENDFILE or isinstance(connection, ssl.SSLSocket) or not _is_regular(file):
-            return super().send_file(file, offset, count)
+            sent = super().send_file(file, offset, count)
+        else:
+            try:
+                # A buffered writer must have sent the headers before
+                self._handler.wfile.flush()
+                sent = connection.sendfile(file, offset, count)
+            except ConnectionError:
+                self.client_gone = True
+                raise
 
-        try:
-            # A buffered writer must have sent the headers before
-            self._handler.wfile.flush()
-            return connection.sendfile(file, offset, count)
-        except ConnectionError:
-            self.client_gone = True
-            raise
+        if sent < count and "content-length" in self._headers:
+            # The file is shorter than announced: the client would wait for the rest
+            self._handler.close_connection = True
+        return sent
 
 
 def _is_regular(file: IO[bytes]) -> bool:

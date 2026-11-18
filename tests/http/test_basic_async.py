@@ -625,6 +625,21 @@ class SendFileTest(unittest.TestCase):
                 finally:
                     conn.close()
 
+    def test_short_file(self) -> None:
+        """
+        A file shorter than the announced length: the connection is closed, the
+        client must not wait for the missing bytes
+        """
+        conn = httplib.HTTPConnection(DEFAULT_HOST, self.port, timeout=5)
+        try:
+            conn.request("GET", f"/file?offset={len(self.DATA) - 5}&count=100&length=100")
+            response = conn.getresponse()
+            with self.assertRaises(httplib.IncompleteRead) as context:
+                response.read()
+            self.assertEqual(context.exception.partial, self.DATA[-5:])
+        finally:
+            conn.close()
+
 
 # ------------------------------------------------------------------------------
 
