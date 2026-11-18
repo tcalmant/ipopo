@@ -15,6 +15,7 @@ import shutil
 import socket
 import ssl
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -73,6 +74,41 @@ class StaticFilesServletTest(unittest.TestCase):
             for kwargs in cases:
                 with self.subTest(**kwargs), self.assertRaises(ValueError):
                     StaticFilesServlet(tmp, **kwargs)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "No FIFO on this platform")
+    def test_fifo_not_opened(self) -> None:
+        """
+        A FIFO is refused without being opened: it would unblock the process
+        waiting to write in it
+        """
+        cases = [(False, True), (True, True), (False, False)] if static._WALK_WITH_FD else [(False, False)]
+        for follow_links, walk in cases:
+            with (
+                self.subTest(follow_links=follow_links, walk=walk),
+                tempfile.TemporaryDirectory() as tmp,
+                unittest.mock.patch.object(static, "_WALK_WITH_FD", walk),
+            ):
+                fifo = pathlib.Path(tmp, "pipe")
+                os.mkfifo(fifo)
+                opened = threading.Event()
+
+                def write(fifo: pathlib.Path = fifo, opened: threading.Event = opened) -> None:
+                    # A local process, blocked until a reader opens the FIFO
+                    os.close(os.open(fifo, os.O_WRONLY))
+                    opened.set()
+
+                writer = threading.Thread(target=write)
+                writer.start()
+                try:
+                    answer = StaticFilesServlet(tmp, follow_links=follow_links)._resolve(
+                        "/pipe", "/pipe", lambda _: None, True
+                    )
+                    self.assertEqual(answer.code, 404)
+                    self.assertFalse(opened.wait(0.3))
+                finally:
+                    # Release the writer
+                    os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
+                    writer.join(5)
 
     @unittest.skipUnless(static._WALK_WITH_FD, "Needs to open files relatively to a folder")
     def test_link_swapped_after_resolution(self) -> None:

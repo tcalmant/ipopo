@@ -30,6 +30,7 @@ documents...) and a component factory to configure it with properties.
 
 import datetime
 import email.utils
+import errno
 import http.client as http_client
 import logging
 import mimetypes
@@ -79,7 +80,7 @@ _OPEN_FLAGS = (
 
 # Opening each segment relatively to its parent refuses the links without a
 # race between the check and the opening, where the platform allows it
-_WALK_WITH_FD = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+_WALK_WITH_FD = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
 
 # Returned instead of a descriptor for a folder: Windows can't open one
 _FOLDER = -1
@@ -348,11 +349,18 @@ class StaticFilesServlet:
         descriptor = os.open(base, _OPEN_FLAGS)
         try:
             for segment in segments:
+                info = os.stat(segment, dir_fd=descriptor, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) and not stat.S_ISDIR(info.st_mode):
+                    # Opening a FIFO or a device has effects: a FIFO unblocks its writer
+                    raise OSError(errno.EACCES, "Neither a file nor a folder", segment)
+
                 child = os.open(segment, _OPEN_FLAGS, dir_fd=descriptor)
                 os.close(descriptor)
                 descriptor = child
+                if not os.path.samestat(info, os.fstat(descriptor)):
+                    raise OSError(errno.EAGAIN, "Replaced while being opened", segment)
         except OSError:
-            # A link (ELOOP), a missing file or a file used as a folder
+            # A link, a missing file, a file used as a folder or a swapped entry
             os.close(descriptor)
             return None
         return descriptor
@@ -373,6 +381,9 @@ class StaticFilesServlet:
         if path.is_dir():
             # Its index file is checked the same way
             return _FOLDER
+        if not path.is_file():
+            # Opening a FIFO or a device has effects: a FIFO unblocks its writer
+            return None
 
         try:
             descriptor = os.open(path, _OPEN_FLAGS)

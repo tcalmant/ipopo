@@ -370,7 +370,8 @@ Unreleased
   headers of RFC 9110. Compressed files are sent with their `Content-Encoding`,
   the charset of the text files and the MIME types (files in the `mime.types`
   format of Apache, or a table) can be configured, as extra headers. Hidden
-  files, symbolic links (unless followed) and folder listings are refused.
+  files, symbolic links (unless followed), FIFOs and devices (never opened)
+  and folder listings are refused.
   With `pelix.http.static.precompressed`, a file is sent as its precompressed
   variant (`app.js.br`, `app.js.gz`, `app.js.zst`) when the client accepts its
   coding and the variant is not older than the file
