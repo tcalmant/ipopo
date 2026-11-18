@@ -41,7 +41,7 @@ import time
 import traceback
 import urllib.parse
 from collections.abc import Callable, Coroutine
-from typing import IO, TYPE_CHECKING, Any, ClassVar, NoReturn, cast
+from typing import IO, TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar, cast
 
 import aiohttp.client_exceptions
 import aiohttp.hdrs
@@ -121,6 +121,14 @@ _WS_CLOSE_TIMEOUT = 2.0
 
 _DEFAULT_EXECUTOR_SIZE = 5
 """ Threads running the synchronous servlets, by default """
+
+_SENDFILE_BLOCK_SIZE = 1024 * 1024
+"""
+Bytes sent by each sendfile call of an asynchronous servlet, which must leave
+within the socket timeout: asyncio doesn't tell how much of a call is sent
+"""
+
+_T = TypeVar("_T")
 
 
 class _SyncHTTPServletRequest(http.AbstractHTTPServletRequest):
@@ -792,7 +800,7 @@ class _AioHttpWriter(http.AbstractAsyncWriter):
     Wrapper for aiohttp StreamResponse
     """
 
-    def __init__(self, response: aiohttp.web.StreamResponse) -> None:
+    def __init__(self, response: "_AsyncHTTPServletResponse") -> None:
         self._response = response
 
     async def write(self, raw: bytes) -> int:
@@ -808,13 +816,16 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
     HTTP Servlet response helper
     """
 
-    def __init__(self, request: aiohttp.web.Request) -> None:
+    def __init__(self, request: aiohttp.web.Request, timeout: float | None = None) -> None:
         """
         Sets up the response helper
 
         :param request: The aiohttp Request object
+        :param timeout: Seconds a write can wait for the client to read before
+                        its connection is cut, None to wait forever
         """
         self._request = request
+        self._timeout = timeout
         self._headers_set: bool = False
         self._sse_set: bool = False
         self._response = aiohttp.web.StreamResponse()
@@ -913,7 +924,7 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
 
         :return: A writer for the output stream
         """
-        return _AioHttpWriter(self._response)
+        return _AioHttpWriter(self)
 
     async def write(self, data: bytes) -> None:
         """
@@ -923,7 +934,35 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
 
         :param data: Data to be written
         """
-        await self._response.write(data)
+        await self._send(self._response.write(data))
+
+    async def drain(self) -> None:
+        """
+        Waits for the client to have read enough of the written data
+        """
+        await self._send(self._response.drain())
+
+    async def _send(self, write: Coroutine[Any, Any, _T]) -> _T:
+        """
+        Awaits a write under the socket timeout: aiohttp waits for the client to
+        read without a deadline (StreamResponse.drain())
+
+        :param write: The write coroutine
+        :return: Its result
+        :raise TimeoutError: The client did not read in time, its connection is cut
+        """
+        deadline = asyncio.timeout(self._timeout)
+        try:
+            async with deadline:
+                return await write
+        except TimeoutError:
+            if not deadline.expired():
+                # Raised by the write itself
+                raise
+            _cut_connection(self._request)
+            raise _WriteTimeoutError(
+                f"The client did not read the response for {self._timeout} seconds"
+            ) from None
 
     async def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
         """
@@ -951,21 +990,29 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
             # sendfile() refuses to send nothing
             return 0
 
-        transport = self._request.transport
-        if transport is None or transport.is_closing():
-            raise ConnectionResetError("Connection lost")
-
+        sent = 0
         try:
-            # Like FileResponse: asyncio waits for the headers to be sent first,
-            # and falls back to writes from an executor when the transport
-            # can't use sendfile (TLS)
-            sent = await asyncio.get_running_loop().sendfile(transport, file, offset, count)
+            while sent < count:
+                transport = self._request.transport
+                if transport is None or transport.is_closing():
+                    raise ConnectionResetError("Connection lost")
+
+                # Like FileResponse: asyncio waits for the headers to be sent first,
+                # and falls back to writes from an executor when the transport
+                # can't use sendfile (TLS)
+                size = min(count - sent, _SENDFILE_BLOCK_SIZE)
+                part = await self._send(
+                    asyncio.get_running_loop().sendfile(transport, file, offset + sent, size)
+                )
+                sent += part
+                if writer.length is not None:
+                    writer.length -= part
+                if part < size:
+                    # End of the file
+                    break
         except NotImplementedError:
             # Event loop without sendfile (uvloop): the writes count down the length
-            sent = await super().send_file(file, offset, count)
-        else:
-            if writer.length is not None:
-                writer.length -= sent
+            sent += await super().send_file(file, offset + sent, count - sent)
 
         if sent < count and writer.length:
             # The file is shorter than announced: the client would wait for the
@@ -1516,7 +1563,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                             servlet_request = _AsyncHTTPServletRequest(
                                 request, path, prefix, max_body_size, remote, sessions
                             )
-                            servlet_response = _AsyncHTTPServletResponse(request)
+                            servlet_response = _AsyncHTTPServletResponse(request, self.get_socket_timeout())
 
                             # Handle the request
                             handler_method = getattr(servlet, async_name)

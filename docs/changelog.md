@@ -423,9 +423,11 @@ Unreleased
   service, it opens the files and sends them from the event loop with
   `send_file()`, without holding a thread of the service
 * Async HTTP service: `pelix.http.socket_timeout` is applied to the answers of
-  the synchronous servlets: a client which stops reading for longer gets its
-  connection cut, and the servlet a `TimeoutError`. Such a client kept a thread
-  of the executor forever, and a few of them stalled all the synchronous servlets
+  the servlets: a client which stops reading for longer gets its connection
+  cut, and the servlet a `TimeoutError`. Such a client kept a thread of the
+  executor forever, and a few of them stalled all the synchronous servlets.
+  The `send_file()` of the asynchronous servlets sends the file by blocks of
+  1 MiB, each one under the timeout
 
 ### Services
 

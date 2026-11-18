@@ -14,6 +14,7 @@ import logging
 import os
 import pathlib
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -604,6 +605,8 @@ class SendFileTest(unittest.TestCase):
 
     DATA = os.urandom(200 * 1024 + 7)
 
+    BIG_SIZE = 64 * 1024 * 1024
+
     def setUp(self) -> None:
         tmp = tempfile.mkdtemp(prefix="pelix-send-file-")
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -612,13 +615,22 @@ class SendFileTest(unittest.TestCase):
 
         self.framework = FrameworkFactory.get_framework()
         self.framework.start()
-        ipopo = install_ipopo(self.framework)
+        self.ipopo = install_ipopo(self.framework)
         self.framework.install_bundle("pelix.http.basic_async").start()
-        svc = instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-send-file", DEFAULT_HOST, 0)
+        svc = instantiate_server(self.ipopo, http.FACTORY_HTTP_ASYNC, "test-async-send-file", DEFAULT_HOST, 0)
         self.port = svc.get_access()[1]
         self.servlet = FileServlet(path)
         self.framework.get_bundle_context().register_service(
             http.HTTP_SERVLET_ASYNC, self.servlet, {http.HTTP_SERVLET_ASYNC_PATH: "/file"}
+        )
+
+        # Far more than the kernel buffers of a connection, without using the disk
+        big = pathlib.Path(tmp) / "big.bin"
+        with big.open("wb") as file:
+            file.truncate(self.BIG_SIZE)
+        self.big_servlet = FileServlet(big)
+        self.framework.get_bundle_context().register_service(
+            http.HTTP_SERVLET_ASYNC, self.big_servlet, {http.HTTP_SERVLET_ASYNC_PATH: "/big"}
         )
 
     def tearDown(self) -> None:
@@ -682,6 +694,32 @@ class SendFileTest(unittest.TestCase):
                     self.assertEqual(any(record.levelno >= logging.ERROR for record in logs.records), logged)
                 finally:
                     conn.close()
+
+    def test_client_stalled(self) -> None:
+        """
+        A client which stops reading gets its connection cut after the socket
+        timeout, whether the file goes through sendfile or writes
+        """
+        self.ipopo.reconfigure("test-async-send-file", {http.HTTP_SOCKET_TIMEOUT: 1})
+        for query in ("", "&default"):
+            with self.subTest(query=query):
+                self.big_servlet.sent.clear()
+                with socket.create_connection((DEFAULT_HOST, self.port), timeout=5) as sock:
+                    sock.sendall(
+                        f"GET /big?offset=0&count={self.BIG_SIZE}&length={self.BIG_SIZE}{query} HTTP/1.1\r\n"
+                        f"Host: {DEFAULT_HOST}\r\n\r\n".encode()
+                    )
+                    time.sleep(2.5)
+
+                    # Only what the kernel buffered before the cut is left to read
+                    received = 0
+                    try:
+                        while data := sock.recv(1024 * 1024):
+                            received += len(data)
+                    except ConnectionError:
+                        pass
+                self.assertLess(received, self.BIG_SIZE)
+                self.assertEqual(self.big_servlet.sent, [])
 
     def test_short_file(self) -> None:
         """
