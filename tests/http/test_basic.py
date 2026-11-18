@@ -6,6 +6,8 @@ Pelix basic HTTP service test module.
 :author: Thomas Calmant
 """
 
+import errno
+import http.client as httplib
 import io
 import logging
 import os
@@ -686,6 +688,82 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
 
 
 # ------------------------------------------------------------------------------
+
+
+class _BrokenFile(io.BytesIO):
+    """
+    A file whose reads fail, as on a disk error
+    """
+
+    def read(self, size: int | None = -1) -> bytes:
+        raise OSError(errno.EIO, "Input/output error", "/secret/path")
+
+
+class FailingServlet:
+    """
+    Servlet failing after sending its headers and the start of its body
+    """
+
+    def do_GET(
+        self, request: http.AbstractHTTPServletRequest, response: http.AbstractHTTPServletResponse
+    ) -> None:
+        error = request.get_query()["error"][0]
+        response.set_response(200)
+        response.set_header("content-length", 100)
+        response.end_headers()
+        response.write(b"start")
+        if error == "file":
+            response.send_file(_BrokenFile(b"x" * 100), 0, 95)
+        raise {"value": ValueError, "connection": ConnectionResetError}[error]("After headers")
+
+
+class ResponseStartedTest(unittest.TestCase):
+    """
+    Tests the servlets failing after their response started
+    """
+
+    def setUp(self) -> None:
+        self.framework = FrameworkFactory.get_framework()
+        self.framework.start()
+        ipopo = install_ipopo(self.framework)
+        self.framework.install_bundle("pelix.http.basic").start()
+        # The stack traces would be sent in the error pages
+        svc = ipopo.instantiate(
+            http.FACTORY_HTTP_BASIC,
+            "test-started",
+            {
+                http.HTTP_SERVICE_ADDRESS: DEFAULT_HOST,
+                http.HTTP_SERVICE_PORT: 0,
+                http.HTTP_DEBUG_ERRORS: True,
+            },
+        )
+        self.port = svc.get_access()[1]
+        self.framework.get_bundle_context().register_service(
+            http.HTTP_SERVLET, FailingServlet(), {http.HTTP_SERVLET_PATH: "/fail"}
+        )
+
+    def tearDown(self) -> None:
+        FrameworkFactory.delete_framework()
+
+    def test_error_after_headers(self) -> None:
+        """
+        A servlet failing after its headers were sent gets its connection
+        closed, instead of a second status line and an error page in its body;
+        a lost connection is not an error
+        """
+        for error, logged in (("value", True), ("file", True), ("connection", False)):
+            with self.subTest(error=error):
+                conn = httplib.HTTPConnection(DEFAULT_HOST, self.port, timeout=5)
+                try:
+                    with self.assertLogs("test-started", level="DEBUG") as logs:
+                        conn.request("GET", f"/fail?error={error}")
+                        response = conn.getresponse()
+                        with self.assertRaises(httplib.IncompleteRead) as context:
+                            response.read()
+                    self.assertEqual(context.exception.partial, b"start")
+                    self.assertEqual(any(record.levelno >= logging.ERROR for record in logs.records), logged)
+                finally:
+                    conn.close()
 
 
 class HeaderNamesTest(unittest.TestCase):

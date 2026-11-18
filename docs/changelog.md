@@ -435,6 +435,9 @@ Unreleased
   header name which is not a token (RFC 9110). The basic service wrote a name
   holding a line break as is, adding headers to the response, and a name with
   a trailing space (`Content-Length `) went past the checks of both services
+* Basic HTTP service: a servlet failing after sending its headers gets its
+  connection closed, as on the async HTTP service, instead of a second status
+  line and an error page (with the stack trace in debug mode) in its body
 
 ### Services
 

@@ -205,6 +205,14 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         # Set when writing to the client failed: it went away, the servlet did not fail
         self.client_gone = False
 
+    @property
+    def started(self) -> bool:
+        """
+        Flag indicating if the headers have been sent: an error page would be
+        written in the body
+        """
+        return self._sent
+
     def set_response(self, code: int, message: str | None = None) -> None:
         """
         Sets the response line.
@@ -493,9 +501,16 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     return
 
                 try:
-                    # Handle the request as the authenticated subject
-                    with run_as(subject):
-                        getattr(servlet, name)(request, response)
+                    try:
+                        # Handle the request as the authenticated subject
+                        with run_as(subject):
+                            getattr(servlet, name)(request, response)
+                    except Exception as ex:
+                        if not response.started or response.client_gone:
+                            # Answered with an error page below
+                            raise
+                        self._response_started(routing.path, ex)
+                        return
                 except http.BodyTooLargeError as ex:
                     # The client announced a body we refuse to read
                     self.send_too_large_response(response, ex)
@@ -534,6 +549,29 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self.send_no_servlet_response(routing.path)
 
         return not_found
+
+    def _response_started(self, path: str, ex: Exception) -> None:
+        """
+        Handles a servlet failing after sending its headers: an error page
+        would be written in its body, its connection is closed instead
+
+        :param path: The request path
+        :param ex: The error of the servlet
+        """
+        self.close_connection = True
+        if isinstance(ex, ConnectionError):
+            # Usually the client left: not an error of the servlet
+            self._service.log(
+                logging.DEBUG, "Connection lost answering %s request to %s: %s", self.command, path, ex
+            )
+        else:
+            self._service.log(
+                logging.ERROR,
+                "Error handling %s request to %s after its response started",
+                self.command,
+                path,
+                exc_info=ex,
+            )
 
     def _authenticate(self, routing: RequestRouting) -> Subject | None:
         """
