@@ -9,9 +9,11 @@ Cached thread pool tests
 # ------------------------------------------------------------------------------
 
 import contextvars
+import queue
 import threading
 import time
 import unittest
+import unittest.mock
 from typing import Any, TypeVar
 
 from pelix import threadpool
@@ -550,6 +552,36 @@ class ThreadPoolTest(unittest.TestCase):
         self.pool.enqueue(_slow_call, 0, None)
         self.assertLess(time.monotonic() - start, 2)
         self.pool.join()
+
+    def testFailedPutUncounted(self) -> None:
+        """
+        Checks that a task which could not be queued (full queue, interrupted
+        wait) is not counted as pending
+        """
+        for error in (queue.Full, KeyboardInterrupt):
+            with self.subTest(error=error.__name__):
+                self.pool = threadpool.ThreadPool(1)
+                with unittest.mock.patch.object(self.pool._queue, "put", side_effect=error):
+                    self.assertRaises(error, self.pool.enqueue, _slow_call, 0, None)
+                self.assertEqual(self.pool._ThreadPool__nb_pending_task, 0)  # type: ignore
+
+    def testCountedTaskKeepsWorker(self) -> None:
+        """
+        Checks that a task counted but not yet in the queue keeps the idle
+        worker which will run it
+        """
+        self.pool = threadpool.ThreadPool(1, min_threads=0, timeout=0.1)
+        self.pool.start()
+        put = self.pool._queue.put
+
+        def late_put(*args: Any, **kwargs: Any) -> None:
+            # The new worker finds the queue empty before the task is put
+            time.sleep(0.3)
+            put(*args, **kwargs)
+
+        with unittest.mock.patch.object(self.pool._queue, "put", side_effect=late_put):
+            future = self.pool.enqueue(_slow_call, 0, 42)
+        self.assertEqual(future.result(2), 42)
 
     def testMaxThread(self) -> None:
         """

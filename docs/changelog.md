@@ -18,7 +18,9 @@ Unreleased
 ### Framework
 
 * `ThreadPool`: the count of pending tasks no longer drifts, when tasks are
-  queued before the pool starts or dropped by `clear()`
+  queued before the pool starts, dropped by `clear()` or interrupted while
+  waiting for room in the queue. An idle worker no longer stops while a task is
+  being queued for it, which could leave that task without a worker
 * `ThreadPool.enqueue()` waits for room in a full bounded queue without holding
   the lock of the pool: the workers need it to finish their tasks, so they were
   stalled until the end of the wait

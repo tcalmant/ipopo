@@ -372,7 +372,8 @@ class ThreadPool:
             # Waits for room out of the lock: the workers need it to finish
             # their task, which is what frees room in a bounded queue
             self._queue.put(task, True, self._timeout)
-        except queue.Full:
+        except BaseException:
+            # Full queue or interrupted wait: the task will never run
             with self.__lock:
                 self.__nb_pending_task -= 1
             raise
@@ -463,7 +464,9 @@ class ThreadPool:
                 # Clean up thread if necessary
                 with self.__lock:
                     extra_threads = self.__nb_threads - self.__nb_active_threads
-                    if self.__nb_threads > self._min_threads and extra_threads > self._queue.qsize():
+                    # The counted backlog, not qsize(): a task is counted before it is put
+                    backlog = self.__nb_pending_task - self.__nb_active_threads
+                    if self.__nb_threads > self._min_threads and extra_threads > backlog:
                         # No more work for this thread
                         # if there are more non active_thread than task
                         # and we're above the  minimum number of threads:
