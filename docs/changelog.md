@@ -383,6 +383,8 @@ Unreleased
   address of its host name, like the basic one. It listened on each address of
   the name (`::1` and `127.0.0.1` for `localhost`), on a different port each,
   and only announced one of them
+* Basic HTTP service: a client leaving while its answer is sent is logged as a
+  debug line instead of two tracebacks
 
 ### Services
 

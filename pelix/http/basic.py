@@ -31,6 +31,7 @@ Python library.
 import logging
 import socket
 import ssl
+import sys
 import threading
 import traceback
 import urllib.parse
@@ -194,6 +195,8 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         self._handler = request_handler
         self._headers: dict[str, list[str]] = {}
         self._sent = False
+        # Set when writing to the client failed: it went away, the servlet did not fail
+        self.client_gone = False
 
     def set_response(self, code: int, message: str | None = None) -> None:
         """
@@ -273,7 +276,11 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
             for value in values:
                 self._handler.send_header(name, value)
 
-        self._handler.end_headers()
+        try:
+            self._handler.end_headers()
+        except ConnectionError:
+            self.client_gone = True
+            raise
 
     def get_wfile(self) -> IO[bytes]:
         """
@@ -293,9 +300,14 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
 
         :param data: Data to be written
         """
-        if self._handler.command != "HEAD":
+        if self._handler.command == "HEAD":
             # Same as the asynchronous server: no body in an answer to HEAD (RFC 9110, 9.3.2)
+            return
+        try:
             self._handler.wfile.write(data)
+        except ConnectionError:
+            self.client_gone = True
+            raise
 
 
 # ------------------------------------------------------------------------------
@@ -440,6 +452,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 except TimeoutError:
                     # The client didn't send the body it announced in time
                     self.send_timeout_response(response)
+                except ConnectionError:
+                    if response.client_gone:
+                        # Nobody to send an error page to: see handle_error()
+                        raise
+                    self.send_exception(response)
                 except (AuthenticationRequired, AuthenticationFailed):
                     # The servlet requires an identity: the client can retry with credentials
                     self.send_auth_error(response, 401, routing)
@@ -660,6 +677,7 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
 
         # Set the queue size
         self.request_queue_size = request_queue_size
+        self._logger = logger or logging.getLogger(__name__)
 
         # Set up the server, socket, ... but do not bind immediately
         HTTPServer.__init__(self, server_address, request_handler_class, False)
@@ -708,6 +726,17 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         """
         threading.current_thread().name = f"HttpService-{self.server_port}-Client-{client_address}"
         super().process_request_thread(request, client_address)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """
+        Logs a client which went away with a single debug line, instead of the
+        traceback ``BaseServer.handle_error()`` prints for any error
+        """
+        error = sys.exception()
+        if isinstance(error, ConnectionError):
+            self._logger.debug("Client %s went away: %s", client_address, error)
+        else:
+            super().handle_error(request, client_address)
 
 
 # ------------------------------------------------------------------------------
