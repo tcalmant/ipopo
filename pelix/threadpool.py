@@ -264,17 +264,13 @@ class ThreadPool:
         nb_pending_tasks = self._queue.qsize()
         if nb_pending_tasks > self._max_threads:
             nb_threads = self._max_threads
-            nb_pending_tasks = self._max_threads
         elif nb_pending_tasks < self._min_threads:
             nb_threads = self._min_threads
         else:
             nb_threads = nb_pending_tasks
 
-        # Create the threads
-        for _ in range(nb_pending_tasks):
-            self.__nb_pending_task += 1
-            self.__start_thread()
-        for _ in range(nb_threads - nb_pending_tasks):
+        # The pending tasks were already counted by enqueue()
+        for _ in range(nb_threads):
             self.__start_thread()
 
     def __start_thread(self) -> bool:
@@ -391,8 +387,11 @@ class ThreadPool:
             # Empty the current queue
             try:
                 while True:
-                    self._queue.get_nowait()
+                    task = self._queue.get_nowait()
                     self._queue.task_done()
+                    if task is not _STOP:
+                        # Dropped before running: no worker will uncount it
+                        self.__nb_pending_task -= 1
             except queue.Empty:
                 # Queue is now empty
                 pass

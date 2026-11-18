@@ -515,6 +515,24 @@ class ThreadPoolTest(unittest.TestCase):
         # Really join
         self.pool.join()
 
+    def testPendingCount(self) -> None:
+        """
+        Checks that the count of pending tasks returns to zero, whether the
+        tasks were queued before the start or dropped by clear()
+        """
+        for clear in (False, True):
+            with self.subTest(clear=clear):
+                self.pool = threadpool.ThreadPool(2)
+                for _ in range(3):
+                    self.pool.enqueue(_slow_call, 0, None)
+                if clear:
+                    self.pool.clear()
+                self.pool.start()
+                self.pool.join()
+                time.sleep(0.1)
+                self.assertEqual(self.pool._ThreadPool__nb_pending_task, 0)  # type: ignore
+                self.pool.stop()
+
     def testFullQueueWaitsForRoom(self) -> None:
         """
         Checks that enqueueing in a full queue returns once a worker frees room,
