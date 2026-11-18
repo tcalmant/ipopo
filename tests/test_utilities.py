@@ -18,10 +18,13 @@ __docformat__ = "restructuredtext en"
 import io
 import logging
 import random
+import socket
 import threading
 import time
 import unittest
-from typing import Any
+from http.server import BaseHTTPRequestHandler
+from typing import Any, cast
+from unittest import mock
 
 import pelix.constants
 import pelix.framework
@@ -622,6 +625,61 @@ class MiscUtilitiesTest(unittest.TestCase):
 
         with self.assertNoLogs(__name__, "WARNING"):
             self.assertEqual(old_method(2), 4)
+
+    def testSetReuseAddressPlatform(self) -> None:
+        """
+        Tests the options set by set_reuse_address() on each platform
+        """
+        # SO_EXCLUSIVEADDRUSE only exists on Windows: -5 is its value there
+        with mock.patch("socket.SO_EXCLUSIVEADDRUSE", -5, create=True):
+            for platform, option in (
+                ("linux", socket.SO_REUSEADDR),
+                ("darwin", socket.SO_REUSEADDR),
+                ("win32", -5),
+            ):
+                with self.subTest(platform=platform), mock.patch("sys.platform", platform):
+                    sock = mock.Mock()
+                    utilities.set_reuse_address(sock)
+                    sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, option, 1)
+
+    def testSetReuseAddressBind(self) -> None:
+        """
+        Tests that no other socket can bind the port of a server, even with SO_REUSEADDR
+        """
+        # Imported here: those modules are much heavier than the utilities
+        from pelix.http.basic import _HttpServerFamily
+        from pelix.shell.remote import _create_server
+
+        def plain() -> tuple[socket.socket, Any]:
+            sock = socket.socket()
+            utilities.set_reuse_address(sock)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            return sock, sock.close
+
+        def http_server() -> tuple[socket.socket, Any]:
+            server = _HttpServerFamily(("127.0.0.1", 0), BaseHTTPRequestHandler)
+            return server.socket, server.server_close
+
+        def remote_shell() -> tuple[socket.socket, Any]:
+            _, server, _ = _create_server(cast(Any, None), "127.0.0.1", 0)
+
+            def close() -> None:
+                server.shutdown()
+                server.server_close()
+
+            return server.socket, close
+
+        for name, start in (("socket", plain), ("HTTP", http_server), ("remote shell", remote_shell)):
+            with self.subTest(server=name):
+                server_sock, close = start()
+                try:
+                    with socket.socket() as other:
+                        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        with self.assertRaises(OSError):
+                            other.bind(server_sock.getsockname())
+                finally:
+                    close()
 
 
 # ------------------------------------------------------------------------------

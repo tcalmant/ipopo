@@ -31,6 +31,8 @@ import functools
 import inspect
 import io
 import logging
+import socket
+import sys
 import threading
 import traceback
 from collections.abc import Callable, Generator, Iterable, Iterator
@@ -86,6 +88,7 @@ __all__ = [
     "remove_all_occurrences",
     "remove_duplicates",
     "remove_listener",
+    "set_reuse_address",
     "str2bool",
     "to_bytes",
     "to_iterable",
@@ -896,3 +899,22 @@ def get_log_level(level: str | int) -> int | None:
         return level
 
     return logging.getLevelNamesMapping().get(level.upper())
+
+
+def set_reuse_address(sock: socket.socket) -> None:
+    """
+    Lets a server socket bind an address still held by the connections of a server
+    just stopped (TIME_WAIT), without letting another socket bind it while in use.
+
+    On POSIX, that is ``SO_REUSEADDR``. On Windows, ``SO_REUSEADDR`` lets any other
+    socket bind the port in use, with undefined delivery, and isn't needed to bind over
+    TIME_WAIT (see ``socket.create_server()``): the port is reserved with
+    ``SO_EXCLUSIVEADDRUSE`` instead. See "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE",
+    https://learn.microsoft.com/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse
+
+    :param sock: A socket, not yet bound
+    """
+    if sys.platform == "win32":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

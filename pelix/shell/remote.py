@@ -1224,7 +1224,7 @@ def _create_server(
             client_auth,
         )
         # Reuse the address of a server just stopped
-        server.allow_reuse_address = True
+        utilities.set_reuse_address(server.socket)
         name = f"RemoteShell-{port}"
 
     server.daemon_threads = True

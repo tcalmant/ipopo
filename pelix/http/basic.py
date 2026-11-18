@@ -635,6 +635,8 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
     """
 
     daemon_threads = False
+    # HTTPServer sets SO_REUSEADDR, which lets another socket hijack the port on Windows
+    allow_reuse_address = False
 
     def __init__(
         self,
@@ -687,6 +689,7 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
 
         See https://ironpython.codeplex.com/workitem/29477
         """
+        utilities.set_reuse_address(self.socket)
         TCPServer.server_bind(self)
         host, port = self.socket.getsockname()[:2]
         self.server_port = port

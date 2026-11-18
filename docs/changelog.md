@@ -278,6 +278,11 @@ Unreleased
 
 ### HTTP service
 
+* Fixed the HTTP service and the remote shell on Windows: their server socket
+  had `SO_REUSEADDR`, which lets another local socket bind the same port while
+  it is in use, with an undefined delivery of the connections. They now reserve
+  their port with `SO_EXCLUSIVEADDRUSE` there, and keep `SO_REUSEADDR`
+  elsewhere (`pelix.utilities.set_reuse_address()`, new)
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform
