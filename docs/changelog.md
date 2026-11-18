@@ -428,6 +428,9 @@ Unreleased
   executor forever, and a few of them stalled all the synchronous servlets.
   The `send_file()` of the asynchronous servlets sends the file by blocks of
   1 MiB, each one under the timeout
+* Async HTTP service: the passwords are checked by their own threads, as many
+  as `pelix.http.executor_size`: synchronous servlets taking all the threads
+  of the executor blocked the authentication of every request
 
 ### Services
 

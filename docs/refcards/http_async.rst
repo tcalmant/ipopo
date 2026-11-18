@@ -50,9 +50,10 @@ pelix.http.case_sensitive_paths True      If set, servlet paths are matched
                                           defined to be. Unset it to restore the
                                           folding of earlier releases
 pelix.http.executor_size        5         Number of threads running the
-                                          synchronous servlets and the checks of
-                                          passwords: it bounds the synchronous
-                                          servlets handling a request at once
+                                          synchronous servlets: it bounds the
+                                          synchronous servlets handling a request
+                                          at once. As many threads check the
+                                          passwords, apart from them
 pelix.http.write_queue_size     262144    Bytes a synchronous servlet streaming
                                           its response can write ahead of the
                                           event loop before waiting for it: it

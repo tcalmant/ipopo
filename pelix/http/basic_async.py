@@ -1198,6 +1198,8 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         self._app: aiohttp.web.Application | None = None
         self._thread: threading.Thread | None = None
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        # Its own threads: servlets waiting for slow clients mustn't hold the logins back
+        self._auth_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._executor_size: int = _DEFAULT_EXECUTOR_SIZE
         self._write_queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE
         # Normalized size read by the requests, see _normalize_live_configuration
@@ -1411,8 +1413,11 @@ class AsyncHttpServiceImpl(AbstractHttpService):
             # Create the site
             site = aiohttp.web.TCPSite(runner, host, self._port, ssl_context=ssl_context)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=self._executor_size) as executor:
-                self._executor = executor
+            with (
+                concurrent.futures.ThreadPoolExecutor(max_workers=self._executor_size) as executor,
+                concurrent.futures.ThreadPoolExecutor(max_workers=self._executor_size) as auth_executor,
+            ):
+                self._executor, self._auth_executor = executor, auth_executor
 
                 # Start the site
                 await site.start()
@@ -1524,7 +1529,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         if self.needs_authentication(routing) or (sessions is not None and sessions.cookie_value):
             # Checking a password is slow by design: keep it out of the event loop
             auth_decision = await self._loop.run_in_executor(
-                self._executor,
+                self._auth_executor,
                 self.resolve_authentication,
                 routing,
                 request.headers,
