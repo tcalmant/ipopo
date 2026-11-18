@@ -414,7 +414,11 @@ Unreleased
 * Async HTTP service: a service providing both the synchronous and the
   asynchronous servlet specifications is handled as an asynchronous servlet on
   the paths of `pelix.http.path` too, its synchronous methods answering the
-  verbs it has no coroutine for
+  verbs it has no coroutine for. Behavior changes for such existing servlets:
+  `accept_binding()` and `bound_to()` get `http.async=True` on those paths, and
+  a coroutine (`do_async_GET`) takes precedence over the synchronous method of
+  the same verb (`do_GET`). An asynchronous-only servlet with a stray `do_X`
+  method now answers that verb, running it in the executor
 * The static files component is also an asynchronous servlet: on the async HTTP
   service, it opens the files and sends them from the event loop with
   `send_file()`, without holding a thread of the service
