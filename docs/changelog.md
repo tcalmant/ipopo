@@ -398,6 +398,12 @@ Unreleased
   debug line instead of two tracebacks
 * Basic HTTP service: the `pelix.http.request_queue_size` property (size of the
   listen queue) is applied again: it was ignored since 3.2.2
+* `AbstractAsyncHTTPServletResponse.send_file()` sends a part of a file; the
+  async HTTP service uses the `sendfile` system call when the connection allows
+  it, and writes from a thread otherwise (TLS, chunked encoding)
+* The static files component is also an asynchronous servlet, registered with
+  `pelix.http.path.async`: on the async HTTP service, it sends the files from
+  the event loop with `send_file()`, without holding a thread of the service
 
 ### Services
 

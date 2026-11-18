@@ -1445,6 +1445,10 @@ class AbstractAsyncHTTPServletRequest(_RequestMixin):
         return await read_body(self.get_rfile(), size, self.max_body_size)
 
 
+_FILE_BLOCK_SIZE = 64 * 1024
+""" Size of the blocks of a file sent by reading it """
+
+
 class AbstractAsyncWriter(ABC):
     """
     Abstract class to wrap asynchronous writers
@@ -1554,6 +1558,29 @@ class AbstractAsyncHTTPServletResponse(_ResponseMixin):
         :param id: The event ID (optional)
         """
         raise NotImplementedError
+
+    async def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
+        """
+        Sends a part of a file as the body, or part of it.
+        ``end_headers()`` should have been called before.
+
+        This implementation reads the file by blocks, out of the event loop,
+        and writes them: an HTTP service can send it without copying it.
+
+        :param file: Regular file opened in binary mode, left open
+        :param offset: Position in the file of the first byte to send
+        :param count: Number of bytes to send
+        :return: The number of bytes sent, lesser than ``count`` if the file is shorter
+        """
+        await asyncio.to_thread(file.seek, offset)
+        sent = 0
+        while sent < count:
+            block = await asyncio.to_thread(file.read, min(count - sent, _FILE_BLOCK_SIZE))
+            if not block:
+                break
+            await self.write(block)
+            sent += len(block)
+        return sent
 
     async def send_content(
         self,

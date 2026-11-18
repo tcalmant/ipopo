@@ -43,7 +43,9 @@ from collections.abc import Callable, Coroutine
 from typing import IO, TYPE_CHECKING, Any, cast
 
 import aiohttp.client_exceptions
+import aiohttp.hdrs
 import aiohttp.web
+from aiohttp.abc import AbstractStreamWriter
 from multidict import CIMultiDict
 
 import pelix.constants as fw_constants
@@ -736,6 +738,7 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         self._headers_set: bool = False
         self._sse_set: bool = False
         self._response = aiohttp.web.StreamResponse()
+        self._writer: AbstractStreamWriter | None = None
 
     def to_aiohttp_response(self) -> aiohttp.web.StreamResponse:
         """
@@ -821,7 +824,7 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         Ends the headers part
         """
         self._headers_set = True
-        await self._response.prepare(self._request)
+        self._writer = await self._response.prepare(self._request)
 
     def get_wfile(self) -> http.AbstractAsyncWriter:
         """
@@ -841,6 +844,49 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         :param data: Data to be written
         """
         await self._response.write(data)
+
+    async def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
+        """
+        Sends a part of a file with the sendfile system call, when the
+        connection allows it: see
+        :meth:`pelix.http.AbstractAsyncHTTPServletResponse.send_file`
+        """
+        if not self._headers_set:
+            await self.end_headers()
+
+        status = self._response.status
+        writer = self._writer
+        if writer is None or self._request.method == "HEAD" or status < 200 or status in (204, 304):
+            # Ended response, or a response without a body (RFC 9110, 6.4.1)
+            return 0
+
+        if self._response.compression or aiohttp.hdrs.TRANSFER_ENCODING in self._response.headers:
+            # The body must go through aiohttp, which encodes it
+            return await super().send_file(file, offset, count)
+
+        if writer.length is not None:
+            # As aiohttp does for writes: nothing beyond the announced length
+            count = min(count, writer.length)
+        if count <= 0:
+            # sendfile() refuses to send nothing
+            return 0
+
+        transport = self._request.transport
+        if transport is None or transport.is_closing():
+            raise ConnectionResetError("Connection lost")
+
+        try:
+            # Like FileResponse: asyncio waits for the headers to be sent first,
+            # and falls back to writes from an executor when the transport
+            # can't use sendfile (TLS)
+            sent = await asyncio.get_running_loop().sendfile(transport, file, offset, count)
+        except NotImplementedError:
+            # Event loop without sendfile (uvloop)
+            return await super().send_file(file, offset, count)
+
+        if writer.length is not None:
+            writer.length -= sent
+        return sent
 
     async def send_sse(
         self, event: str | None = None, data: str | None = None, id: str | None = None

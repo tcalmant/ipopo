@@ -378,6 +378,9 @@ component is validated.
 Property                        Default    Description
 =============================== ========== ======================================
 pelix.http.path                 (none)     Path of the servlet
+pelix.http.path.async           (none)     Path of the servlet as an asynchronous
+                                           servlet: only the asynchronous HTTP
+                                           service handles it
 pelix.http.static.root          (none)     Folder to serve. The component is not
                                            valid without it
 pelix.http.static.index         index.html File served for a request on a folder.
@@ -438,7 +441,15 @@ variants is never served stale. The answers then carry a
 ``Vary: Accept-Encoding`` header, and each variant has its own entity tag.
 The servlet never compresses a file itself.
 
-Files are sent by blocks, as they are stored. The responses carry a strong
+Files are sent by blocks, as they are stored. On the asynchronous HTTP service,
+the servlet registered with ``pelix.http.path.async`` opens the file in a thread
+then lets the event loop send it with the ``sendfile`` system call
+(:meth:`~pelix.http.AbstractAsyncHTTPServletResponse.send_file`), without
+copying it and without holding a thread of the service; with
+``pelix.http.path`` it runs as any synchronous servlet. Set only one of the two
+paths: if both name the same path, the synchronous servlet is kept.
+
+The responses carry a strong
 ``ETag``, built from the modification time in nanoseconds and the size of the
 file, and the ``Last-Modified`` header. The conditional headers
 ``If-Match``, ``If-None-Match``, ``If-Modified-Since`` and

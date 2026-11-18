@@ -13,19 +13,21 @@ import os
 import pathlib
 import shutil
 import socket
+import ssl
 import tempfile
 import time
 import unittest
 import unittest.mock
 import zlib
 from email.message import Message
-from typing import Any
+from typing import Any, ClassVar
 
 from pelix import http
 from pelix.framework import Framework, FrameworkFactory
 from pelix.http.static import StaticFilesServlet
 from pelix.ipopo.constants import IPopoService
-from tests.http.utils import DEFAULT_HOST, install_ipopo
+from tests.http.gen_cert import make_certs
+from tests.http.utils import DEFAULT_HOST, get_tmp_dir, install_ipopo
 
 # ------------------------------------------------------------------------------
 
@@ -81,6 +83,9 @@ class _StaticServerTests:
     http_factory = http.FACTORY_HTTP_BASIC
     # The files are sent with socket.sendfile()
     uses_sendfile = True
+    # Property of the servlet path: it chooses the synchronous or asynchronous servlet
+    path_property = http.HTTP_SERVLET_PATH
+    server_properties: ClassVar[dict[str, Any]] = {}
 
     framework: Framework
     ipopo: IPopoService
@@ -141,7 +146,7 @@ class _StaticServerTests:
         svc = self.ipopo.instantiate(
             self.http_factory,
             SERVER_NAME,
-            {http.HTTP_SERVICE_ADDRESS: DEFAULT_HOST, http.HTTP_SERVICE_PORT: 0},
+            {http.HTTP_SERVICE_ADDRESS: DEFAULT_HOST, http.HTTP_SERVICE_PORT: 0, **self.server_properties},
         )
         self.port = svc.get_access()[1]
 
@@ -157,8 +162,14 @@ class _StaticServerTests:
         self.ipopo.instantiate(
             http.FACTORY_HTTP_STATIC,
             STATIC_NAME,
-            {http.HTTP_SERVLET_PATH: "/static", http.HTTP_STATIC_ROOT: str(self.root), **properties},
+            {self.path_property: "/static", http.HTTP_STATIC_ROOT: str(self.root), **properties},
         )
+
+    def connect(self) -> httplib.HTTPConnection:
+        """
+        Prepares a connection to the server
+        """
+        return httplib.HTTPConnection(DEFAULT_HOST, self.port)
 
     def request(
         self, uri: str, method: str = "GET", headers: dict[str, str] | None = None
@@ -166,7 +177,7 @@ class _StaticServerTests:
         """
         Sends a request and returns the status, headers and body of the answer
         """
-        conn = httplib.HTTPConnection(DEFAULT_HOST, self.port)
+        conn = self.connect()
         try:
             conn.request(method, uri, None, headers or {})
             response = conn.getresponse()
@@ -564,7 +575,7 @@ class _StaticServerTests:
         """
         The component is not valid without a root folder
         """
-        self.ipopo.instantiate(http.FACTORY_HTTP_STATIC, STATIC_NAME, {http.HTTP_SERVLET_PATH: "/static"})
+        self.ipopo.instantiate(http.FACTORY_HTTP_STATIC, STATIC_NAME, {self.path_property: "/static"})
         self.assertEqual(self.request("/static/index.html")[0], 404)
 
 
@@ -611,3 +622,48 @@ class AsyncStaticTest(_StaticServerTests, unittest.TestCase):
     http_factory = http.FACTORY_HTTP_ASYNC
     # Its responses to the synchronous servlets copy the files by blocks
     uses_sendfile = False
+
+
+@unittest.skipUnless(HAS_AIOHTTP, "aiohttp not installed")
+class NativeAsyncStaticTest(AsyncStaticTest):
+    """
+    Static files on the async HTTP service, with the asynchronous servlet
+    """
+
+    path_property = http.HTTP_SERVLET_ASYNC_PATH
+
+    def test_not_on_sync_path(self) -> None:
+        """
+        The asynchronous servlet is only registered on its own path property
+        """
+        self.serve()
+        context = self.framework.get_bundle_context()
+        reference = context.get_service_reference(http.HTTPService)
+        assert reference is not None
+        servlet = context.get_service(reference).get_servlet("/static/index.html")
+        assert servlet is not None
+        self.assertEqual(servlet[3], http.ServletType.ASYNC)
+
+
+@unittest.skipUnless(HAS_AIOHTTP, "aiohttp not installed")
+class NativeAsyncTlsStaticTest(NativeAsyncStaticTest):
+    """
+    Static files on the async HTTPS service, with the asynchronous servlet:
+    asyncio can't use sendfile over TLS and falls back to writes
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        tmp = get_tmp_dir()
+        make_certs(tmp, "password")
+        cls.addClassCleanup(shutil.rmtree, tmp, True)
+        cls.server_properties = {
+            http.HTTPS_CERT_FILE: str(tmp / "server.crt"),
+            http.HTTPS_KEY_FILE: str(tmp / "server.key"),
+        }
+
+    def connect(self) -> httplib.HTTPConnection:
+        context = ssl.create_default_context(cafile=str(get_tmp_dir() / "ca.crt"))
+        # The certificate doesn't name the test host
+        context.check_hostname = False
+        return httplib.HTTPSConnection(DEFAULT_HOST, self.port, context=context)

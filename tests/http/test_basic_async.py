@@ -10,6 +10,10 @@ import http.client as httplib
 import importlib.util
 import io
 import logging
+import os
+import pathlib
+import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -186,6 +190,34 @@ class ThreadsServlet:
         # Long enough for all the requests to wait for a thread
         time.sleep(0.3)
         response.send_content(200, "ok", "text/plain")
+
+
+class FileServlet:
+    """
+    Asynchronous servlet sending a part of a file as the query says
+    """
+
+    def __init__(self, path: pathlib.Path) -> None:
+        self.path = path
+        self.sent: list[int] = []
+
+    async def do_async_GET(
+        self, request: http.AbstractAsyncHTTPServletRequest, response: http.AbstractAsyncHTTPServletResponse
+    ) -> None:
+        query = request.get_query()
+        offset, count = int(query["offset"][0]), int(query["count"][0])
+        if "length" in query:
+            response.set_header("content-length", query["length"][0])
+        await response.end_headers()
+        with self.path.open("rb") as file:
+            if "default" in query:
+                # The implementation without sendfile
+                sent = await http.AbstractAsyncHTTPServletResponse.send_file(response, file, offset, count)
+            else:
+                sent = await response.send_file(file, offset, count)
+        self.sent.append(sent)
+
+    do_async_HEAD = do_async_GET
 
 
 class WriteWrapperTest(unittest.TestCase):
@@ -418,6 +450,74 @@ class ExecutorSizeTest(unittest.TestCase):
                 finally:
                     registration.unregister()
                     self.ipopo.kill("test-executor")
+
+
+class SendFileTest(unittest.TestCase):
+    """
+    Tests the sending of files by the asynchronous servlets
+    """
+
+    DATA = os.urandom(200 * 1024 + 7)
+
+    def setUp(self) -> None:
+        tmp = tempfile.mkdtemp(prefix="pelix-send-file-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = pathlib.Path(tmp) / "data.bin"
+        path.write_bytes(self.DATA)
+
+        self.framework = FrameworkFactory.get_framework()
+        self.framework.start()
+        ipopo = install_ipopo(self.framework)
+        self.framework.install_bundle("pelix.http.basic_async").start()
+        svc = instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-send-file", DEFAULT_HOST, 0)
+        self.port = svc.get_access()[1]
+        self.servlet = FileServlet(path)
+        self.framework.get_bundle_context().register_service(
+            http.HTTP_SERVLET_ASYNC, self.servlet, {http.HTTP_SERVLET_ASYNC_PATH: "/file"}
+        )
+
+    def tearDown(self) -> None:
+        FrameworkFactory.delete_framework()
+
+    def test_send_file(self) -> None:
+        """
+        Tests the parts of files sent with sendfile, or by blocks when the body
+        must go through aiohttp (chunked encoding) or by the default implementation
+        """
+        size = len(self.DATA)
+        cases = [
+            # Query, method, body, bytes sent
+            (f"offset=0&count={size}&length={size}", "GET", self.DATA, size),
+            ("offset=10&count=1000&length=1000", "GET", self.DATA[10:1010], 1000),
+            # Nothing beyond the announced length
+            (f"offset={size - 5}&count=100&length=5", "GET", self.DATA[-5:], 5),
+            ("offset=0&count=10&length=0", "GET", b"", 0),
+            # Chunked encoding: by blocks
+            (f"offset=0&count={size}", "GET", self.DATA, size),
+            # Shorter file
+            (f"offset={size - 5}&count=100", "GET", self.DATA[-5:], 5),
+            ("offset=3&count=70000&length=70000&default", "GET", self.DATA[3:70003], 70000),
+            (f"offset=0&count={size}&length={size}", "HEAD", b"", 0),
+        ]
+        for query, method, body, sent in cases:
+            with self.subTest(query=query, method=method):
+                self.servlet.sent.clear()
+                conn = httplib.HTTPConnection(DEFAULT_HOST, self.port, timeout=10)
+                try:
+                    conn.request(method, f"/file?{query}")
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), body)
+                    # The connection is still usable, once the first request is handled
+                    conn.request("GET", "/file?offset=0&count=3&length=3")
+                    self.assertEqual(conn.getresponse().read(), self.DATA[:3])
+                    # The servlet records the count after the client got the whole body
+                    deadline = time.monotonic() + 2
+                    while len(self.servlet.sent) < 2 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(self.servlet.sent, [sent, 3])
+                finally:
+                    conn.close()
 
 
 # ------------------------------------------------------------------------------

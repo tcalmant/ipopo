@@ -28,6 +28,7 @@ documents...) and a component factory to configure it with properties.
     limitations under the License.
 """
 
+import asyncio
 import datetime
 import email.utils
 import http.client as http_client
@@ -38,9 +39,9 @@ import re
 import stat
 import time
 import urllib.parse
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, NamedTuple
 
 from pelix import http
 from pelix.framework import BundleContext
@@ -96,6 +97,48 @@ _RANGE_PATTERN = re.compile(r"bytes=(\d*)-(\d*)", re.IGNORECASE)
 
 PRECOMPRESSED_SUFFIXES = {"br": ".br", "gzip": ".gz", "zstd": ".zst"}
 """ Content coding to the suffix of the precompressed variants of a file """
+
+# The request headers the answer depends on
+_REQUEST_HEADERS = (
+    "If-Match",
+    "If-Unmodified-Since",
+    "If-None-Match",
+    "If-Modified-Since",
+    "Range",
+    "If-Range",
+    "Accept-Encoding",
+)
+
+
+class _Answer(NamedTuple):
+    """
+    The answer to a request, sent the same way to a synchronous or an
+    asynchronous response
+    """
+
+    code: int
+    """ Status code """
+
+    headers: dict[str, Any]
+    """ Headers, set in this order """
+
+    content: str | None = None
+    """ Text body, sent with send_content() instead of the headers """
+
+    file: IO[bytes] | None = None
+    """ File to send, closed by whoever sends the answer """
+
+    part: range = range(0)
+    """ Range of the file to send """
+
+
+def _status(code: int, with_body: bool) -> _Answer:
+    """
+    Prepares an error answer, with a short text body for a GET request
+    """
+    if with_body:
+        return _Answer(code, {}, http_client.responses.get(code, "Error"))
+    return _Answer(code, {"Content-Length": 0})
 
 
 def _is_public(name: str) -> bool:
@@ -179,7 +222,8 @@ def _match_etag(header: str, etag: str, strong: bool) -> bool:
 
 class StaticFilesServlet:
     """
-    Serves the files of a folder, for the GET and HEAD methods.
+    Serves the files of a folder, for the GET and HEAD methods, as a
+    synchronous or an asynchronous servlet.
 
     Only regular files inside the folder are served: a path with a hidden
     segment (starting with a dot), a symbolic link (unless they are followed),
@@ -261,6 +305,22 @@ class StaticFilesServlet:
         Sends the headers of the requested file, without its content
         """
         self._serve(request, response, False)
+
+    async def do_async_GET(
+        self, request: http.AbstractAsyncHTTPServletRequest, response: http.AbstractAsyncHTTPServletResponse
+    ) -> None:
+        """
+        Sends the requested file, or the requested range of it
+        """
+        await self._serve_async(request, response, True)
+
+    async def do_async_HEAD(
+        self, request: http.AbstractAsyncHTTPServletRequest, response: http.AbstractAsyncHTTPServletResponse
+    ) -> None:
+        """
+        Sends the headers of the requested file, without its content
+        """
+        await self._serve_async(request, response, False)
 
     def _open(self, segments: list[str]) -> int | None:
         """
@@ -376,8 +436,57 @@ class StaticFilesServlet:
         :param response: The response
         :param with_body: If False, only the headers are sent
         """
+        answer = self._resolve(request.get_path(), request.get_sub_path(), request.get_header, with_body)
+        try:
+            self._start(response, answer)
+            if answer.file is not None:
+                self._copy(answer.file, answer.part, response, request.get_path())
+        finally:
+            if answer.file is not None:
+                answer.file.close()
+
+    async def _serve_async(
+        self,
+        request: http.AbstractAsyncHTTPServletRequest,
+        response: http.AbstractAsyncHTTPServletResponse,
+        with_body: bool,
+    ) -> None:
+        """
+        Answers a GET or HEAD request, from the event loop.
+
+        :param request: The request
+        :param response: The response
+        :param with_body: If False, only the headers are sent
+        """
         path = request.get_path()
-        segments = [segment for segment in request.get_sub_path().split("/") if segment]
+        headers = {name: await request.get_header(name) for name in _REQUEST_HEADERS}
+        # Opening and checking the file can block (network file systems...):
+        # out of the event loop, as aiohttp's FileResponse does
+        answer = await asyncio.to_thread(self._resolve, path, request.get_sub_path(), headers.get, with_body)
+        try:
+            await self._start_async(response, answer)
+            if answer.file is not None:
+                sent = await response.send_file(answer.file, answer.part.start, len(answer.part))
+                if sent < len(answer.part):
+                    # Too late to change the length: the client gets a truncated answer
+                    _logger.warning("File %s shrank while being sent", path)
+        finally:
+            if answer.file is not None:
+                answer.file.close()
+
+    def _resolve(
+        self, path: str, sub_path: str, get_header: Callable[[str], str | None], with_body: bool
+    ) -> _Answer:
+        """
+        Finds the answer to a GET or HEAD request, opening the file to send
+
+        :param path: Full path of the request
+        :param sub_path: Path of the request relative to the servlet
+        :param get_header: Gives the value of a request header, None if missing
+        :param with_body: If False, only the headers are sent
+        :return: The answer, holding the opened file if it must be sent
+        """
+        segments = [segment for segment in sub_path.split("/") if segment]
         name = segments[-1] if segments else ""
         descriptor = self._open(segments) if all(_is_public(segment) for segment in segments) else None
 
@@ -386,11 +495,7 @@ class StaticFilesServlet:
                 os.close(descriptor)
             if not path.endswith("/"):
                 # Relative links of the index page must resolve inside the folder
-                response.set_response(301)
-                response.set_header("Location", urllib.parse.quote(path + "/"))
-                response.set_header("Content-Length", 0)
-                response.end_headers()
-                return
+                return _Answer(301, {"Location": urllib.parse.quote(path + "/"), "Content-Length": 0})
 
             descriptor = self._open([*segments, self._index]) if self._index else None
             name = self._index or ""
@@ -404,53 +509,90 @@ class StaticFilesServlet:
             descriptor = None
 
         if descriptor is None:
-            self._send_status(response, 404, with_body)
-            return
+            return _status(404, with_body)
 
-        with os.fdopen(descriptor, "rb") as file:
+        file = os.fdopen(descriptor, "rb")
+        try:
             info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode):
-                self._send_status(response, 404, with_body)
-                return
+            if stat.S_ISREG(info.st_mode):
+                answer = self._answer_variant(get_header, segments, info, with_body) or self._answer_file(
+                    get_header, file, info, name, with_body
+                )
+            else:
+                answer = _status(404, with_body)
+        except BaseException:
+            file.close()
+            raise
 
-            for coding in self._acceptable_codings(request, name):
-                variant = self._open([*segments[:-1], segments[-1] + PRECOMPRESSED_SUFFIXES[coding]])
-                if variant is None or variant == _FOLDER:
-                    continue
-                with os.fdopen(variant, "rb") as compressed:
-                    variant_info = os.fstat(variant)
-                    # A variant older than its file is stale: the file is sent instead
-                    if stat.S_ISREG(variant_info.st_mode) and variant_info.st_mtime_ns >= info.st_mtime_ns:
-                        self._send_file(request, response, compressed, variant_info, name, with_body, coding)
-                        return
-            self._send_file(request, response, file, info, name, with_body)
+        if answer.file is not file:
+            # Nothing to send, or a precompressed variant is sent instead
+            file.close()
+        return answer
 
-    def _acceptable_codings(self, request: http.AbstractHTTPServletRequest, name: str) -> list[str]:
+    def _answer_variant(
+        self,
+        get_header: Callable[[str], str | None],
+        segments: list[str],
+        info: os.stat_result,
+        with_body: bool,
+    ) -> _Answer | None:
         """
+        Prepares the answer of the precompressed variant of a regular file
+        the client accepts, if any
+
+        :param get_header: Gives the value of a request header, None if missing
+        :param segments: Path segments of the requested file
+        :param info: Status of the requested file
+        :param with_body: If False, only the headers are sent
+        :return: The answer, holding the opened variant if it must be sent,
+                 None to answer with the file itself
+        """
+        name = segments[-1]
+        for coding in self._acceptable_codings(get_header, name):
+            variant = self._open([*segments[:-1], name + PRECOMPRESSED_SUFFIXES[coding]])
+            if variant is None or variant == _FOLDER:
+                continue
+
+            compressed = os.fdopen(variant, "rb")
+            answer = None
+            try:
+                variant_info = os.fstat(variant)
+                # A variant older than its file is stale: the file is sent instead
+                if stat.S_ISREG(variant_info.st_mode) and variant_info.st_mtime_ns >= info.st_mtime_ns:
+                    answer = self._answer_file(get_header, compressed, variant_info, name, with_body, coding)
+            finally:
+                if answer is None or answer.file is None:
+                    compressed.close()
+            if answer is not None:
+                return answer
+        return None
+
+    def _acceptable_codings(self, get_header: Callable[[str], str | None], name: str) -> list[str]:
+        """
+        :param get_header: Gives the value of a request header, None if missing
         :param name: Name of the requested file
         :return: The precompressed codings the client accepts, in order of preference
         """
         # The variant of a compressed file (app.js.gz.br) would lose its first coding
         if not self._precompressed or self._types.guess_type(f"./{name}")[1]:
             return []
-        accepted = _accepted_codings(request.get_header("Accept-Encoding"))
+        accepted = _accepted_codings(get_header("Accept-Encoding"))
         weights = [(accepted.get(coding, accepted.get("*", 0.0)), coding) for coding in self._precompressed]
         # Highest weight first, the configured order between equal weights (stable sort)
         return [coding for weight, coding in sorted(weights, key=lambda item: -item[0]) if weight > 0]
 
-    def _send_file(
+    def _answer_file(
         self,
-        request: http.AbstractHTTPServletRequest,
-        response: http.AbstractHTTPServletResponse,
+        get_header: Callable[[str], str | None],
         file: IO[bytes],
         info: os.stat_result,
         name: str,
         with_body: bool,
         coding: str | None = None,
-    ) -> None:
+    ) -> _Answer:
         """
-        Sends an opened regular file, after evaluating the preconditions and
-        the range of the request (RFC 9110, 13.2.2)
+        Prepares the answer of an opened regular file, after evaluating the
+        preconditions and the range of the request (RFC 9110, 13.2.2)
 
         :param coding: Content coding of a precompressed variant of the file
                        named ``name``, which is sent
@@ -467,27 +609,18 @@ class StaticFilesServlet:
             # Also on a 304 answer and the uncompressed file (RFC 9110, 12.5.5 and 15.4.5)
             validators["Vary"] = "Accept-Encoding"
 
-        failed = self._check_preconditions(request, etag, modified)
+        failed = self._check_preconditions(get_header, etag, modified)
         if failed == 304:
             # Only the validators and the configured headers: no representation
             # metadata (RFC 9110, 15.4.5)
-            response.set_response(304)
-            for header, value in {**validators, **self._headers}.items():
-                response.set_header(header, value)
-            response.end_headers()
-            return
+            return _Answer(304, {**validators, **self._headers})
         elif failed is not None:
-            self._send_status(response, failed, with_body)
-            return
+            return _status(failed, with_body)
 
         # Range is only defined for GET (RFC 9110, 14.2)
-        part = self._get_range(request, etag, size) if with_body else None
+        part = self._get_range(get_header, etag, size) if with_body else None
         if part is not None and not part:
-            response.set_response(416)
-            response.set_header("Content-Range", f"bytes */{size}")
-            response.set_header("Content-Length", 0)
-            response.end_headers()
-            return
+            return _Answer(416, {"Content-Range": f"bytes */{size}", "Content-Length": 0})
 
         # The "./" prefix keeps a name like "data:x" from being taken for a URL
         mime_type, encoding = self._types.guess_type(f"./{name}")
@@ -497,69 +630,64 @@ class StaticFilesServlet:
         elif mime_type.startswith("text/") and self._charset:
             mime_type += f"; charset={self._charset}"
 
+        headers: dict[str, Any] = {}
         if part is None:
-            response.set_response(200)
+            code = 200
             part = range(size)
         else:
-            response.set_response(206)
-            response.set_header("Content-Range", f"bytes {part.start}-{part.stop - 1}/{size}")
+            code = 206
+            headers["Content-Range"] = f"bytes {part.start}-{part.stop - 1}/{size}"
 
-        response.set_header("Content-Type", mime_type)
+        headers["Content-Type"] = mime_type
         if encoding:
-            response.set_header("Content-Encoding", encoding)
-        response.set_header("Content-Length", len(part))
-        response.set_header("Accept-Ranges", "bytes")
-        response.set_header("X-Content-Type-Options", "nosniff")
-        for header, value in {**validators, **self._headers}.items():
-            response.set_header(header, value)
-        response.end_headers()
-
-        if with_body:
-            self._copy(file, part, response, name)
+            headers["Content-Encoding"] = encoding
+        headers["Content-Length"] = len(part)
+        headers["Accept-Ranges"] = "bytes"
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers.update({**validators, **self._headers})
+        return _Answer(code, headers, file=file if with_body and part else None, part=part)
 
     @staticmethod
-    def _check_preconditions(
-        request: http.AbstractHTTPServletRequest, etag: str, modified: int
-    ) -> int | None:
+    def _check_preconditions(get_header: Callable[[str], str | None], etag: str, modified: int) -> int | None:
         """
         Evaluates the preconditions of a GET or HEAD request, in the order of
         RFC 9110, 13.2.2 (If-Range is evaluated with the range)
 
         :return: The status code to answer (304, 412), None to go on
         """
-        if_match = request.get_header("If-Match")
+        if_match = get_header("If-Match")
         if if_match is not None:
             if not _match_etag(if_match, etag, True):
                 return 412
         else:
-            date = _parse_date(request.get_header("If-Unmodified-Since"))
+            date = _parse_date(get_header("If-Unmodified-Since"))
             if date is not None and modified > date:
                 return 412
 
-        if_none_match = request.get_header("If-None-Match")
+        if_none_match = get_header("If-None-Match")
         if if_none_match is not None:
             if _match_etag(if_none_match, etag, False):
                 return 304
         else:
-            date = _parse_date(request.get_header("If-Modified-Since"))
+            date = _parse_date(get_header("If-Modified-Since"))
             if date is not None and modified <= date:
                 return 304
         return None
 
     @staticmethod
-    def _get_range(request: http.AbstractHTTPServletRequest, etag: str, size: int) -> range | None:
+    def _get_range(get_header: Callable[[str], str | None], etag: str, size: int) -> range | None:
         """
         Finds the range of bytes to send (RFC 9110, 13.1.5 and 14)
 
         :return: The range to send, an empty range if it can't be satisfied,
                  None to send the whole file
         """
-        header = request.get_header("Range")
+        header = get_header("Range")
         if not header or size == 0:
             # A range of an empty file could only be empty: send it whole
             return None
 
-        if_range = request.get_header("If-Range")
+        if_range = get_header("If-Range")
         if if_range is not None and if_range.strip() != etag:
             # Changed file, or a date: a date at the second is a weak
             # validator, which can't match (RFC 9110, 8.8.2.2)
@@ -603,24 +731,48 @@ class StaticFilesServlet:
             _logger.warning("File %s shrank while being sent", name)
 
     @staticmethod
+    def _start(response: http.AbstractHTTPServletResponse, answer: _Answer) -> None:
+        """
+        Sends the status and the headers of an answer, or its whole text
+        """
+        if answer.content is not None:
+            response.send_content(answer.code, answer.content, "text/plain")
+            return
+
+        response.set_response(answer.code)
+        for header, value in answer.headers.items():
+            response.set_header(header, value)
+        response.end_headers()
+
+    @staticmethod
+    async def _start_async(response: http.AbstractAsyncHTTPServletResponse, answer: _Answer) -> None:
+        """
+        Sends the status and the headers of an answer, or its whole text
+        """
+        if answer.content is not None:
+            await response.send_content(answer.code, answer.content, "text/plain")
+            return
+
+        response.set_response(answer.code)
+        for header, value in answer.headers.items():
+            response.set_header(header, value)
+        await response.end_headers()
+
+    @staticmethod
     def _send_status(response: http.AbstractHTTPServletResponse, code: int, with_body: bool) -> None:
         """
         Sends an error code, with a short text body for a GET request
         """
-        if with_body:
-            response.send_content(code, http_client.responses.get(code, "Error"), "text/plain")
-        else:
-            response.set_response(code)
-            response.set_header("Content-Length", 0)
-            response.end_headers()
+        StaticFilesServlet._start(response, _status(code, with_body))
 
 
 # ------------------------------------------------------------------------------
 
 
 @ComponentFactory(http.FACTORY_HTTP_STATIC)
-@Provides(http.Servlet)
+@Provides([http.Servlet, http.AsyncServlet])
 @Property("_path", http.HTTP_SERVLET_PATH, None)
+@Property("_async_path", http.HTTP_SERVLET_ASYNC_PATH, None)
 @Property("_root", http.HTTP_STATIC_ROOT, None)
 @Property("_index", http.HTTP_STATIC_INDEX, DEFAULT_INDEX)
 @Property("_headers", http.HTTP_STATIC_HEADERS, None)
@@ -634,10 +786,15 @@ class StaticFilesComponent:
     """
     Static files servlet configured with the ``pelix.http.static.*``
     properties of the component instance, read when it is validated.
+
+    It is a synchronous servlet on ``pelix.http.path`` and an asynchronous
+    one, only handled by the asynchronous HTTP service, on
+    ``pelix.http.path.async``.
     """
 
     def __init__(self) -> None:
         self._path: str | None = None
+        self._async_path: str | None = None
         self._root: str | None = None
         self._index: str | None = DEFAULT_INDEX
         self._headers: Mapping[str, Any] | None = None
@@ -701,3 +858,22 @@ class StaticFilesComponent:
             StaticFilesServlet._send_status(response, 503, False)
         else:
             servlet.do_HEAD(request, response)
+
+    async def do_async_GET(
+        self, request: http.AbstractAsyncHTTPServletRequest, response: http.AbstractAsyncHTTPServletResponse
+    ) -> None:
+        servlet = self.__servlet
+        if servlet is None:
+            # Invalidated while the request was waiting
+            await StaticFilesServlet._start_async(response, _status(503, True))
+        else:
+            await servlet.do_async_GET(request, response)
+
+    async def do_async_HEAD(
+        self, request: http.AbstractAsyncHTTPServletRequest, response: http.AbstractAsyncHTTPServletResponse
+    ) -> None:
+        servlet = self.__servlet
+        if servlet is None:
+            await StaticFilesServlet._start_async(response, _status(503, False))
+        else:
+            await servlet.do_async_HEAD(request, response)
