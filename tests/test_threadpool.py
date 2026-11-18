@@ -515,6 +515,24 @@ class ThreadPoolTest(unittest.TestCase):
         # Really join
         self.pool.join()
 
+    def testFullQueueWaitsForRoom(self) -> None:
+        """
+        Checks that enqueueing in a full queue returns once a worker frees room,
+        not after the whole timeout
+        """
+        self.pool = threadpool.ThreadPool(1, queue_size=1, timeout=3)
+        self.pool.start()
+
+        # One task running, one waiting: the queue is full
+        self.pool.enqueue(_slow_call, 0.4, None)
+        time.sleep(0.1)
+        self.pool.enqueue(_slow_call, 0.4, None)
+
+        start = time.monotonic()
+        self.pool.enqueue(_slow_call, 0, None)
+        self.assertLess(time.monotonic() - start, 2)
+        self.pool.join()
+
     def testMaxThread(self) -> None:
         """
         Checks if the maximum number of threads is respected

@@ -363,17 +363,23 @@ class ThreadPool:
         # Prepare the future result object
         future = FutureResult(self._logger)
 
-        # Use a lock, as we might be "resetting" the queue
+        # Copy the caller context: a reused pool thread must not inherit the previous task's
+        task = _QueuedTask(method, args, kwargs, future, contextvars.copy_context())
         with self.__lock:
-            # Copy the caller context: a reused pool thread must not inherit the previous task's
-            task = _QueuedTask(method, args, kwargs, future, contextvars.copy_context())
-            self._queue.put(task, True, self._timeout)
+            # Counted before the task is queued: the worker taking it uncounts it
             self.__nb_pending_task += 1
-
             if self.__nb_pending_task > self.__nb_threads:
                 # All threads are taken: start a new one
                 self.__start_thread()
 
+        try:
+            # Waits for room out of the lock: the workers need it to finish
+            # their task, which is what frees room in a bounded queue
+            self._queue.put(task, True, self._timeout)
+        except queue.Full:
+            with self.__lock:
+                self.__nb_pending_task -= 1
+            raise
         return future
 
     def clear(self) -> None:

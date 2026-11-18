@@ -17,6 +17,9 @@ Unreleased
 
 ### Framework
 
+* `ThreadPool.enqueue()` waits for room in a full bounded queue without holding
+  the lock of the pool: the workers need it to finish their tasks, so they were
+  stalled until the end of the wait
 * The LDAP filters match a `pelix.security.Secret` as they would match its
   value (equality, substrings, approximate and ordering operators), without
   raising its audit event. A filter given by a remote caller must be parsed
