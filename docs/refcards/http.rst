@@ -409,18 +409,21 @@ pelix.http.static.precompressed (none)     Content codings of the precompressed
 =============================== ========== ======================================
 
 Only the regular files inside the folder are served: a path with a hidden
-segment (starting with a dot) or a folder without its index file is answered
-with a 404 error code, and folders are never listed. A request on a folder
-without its trailing slash is redirected to it, so that the relative links of
-its index file work.
+segment (starting with a dot), a FIFO or a device (never opened) or a folder
+without its index file is answered with a 404 error code, and folders are never
+listed. A request on a folder without its trailing slash is redirected to it,
+so that the relative links of its index file work, unless there is no index
+file: it is then answered as a missing file.
 
 By default, a path holding a symbolic link (or a Windows junction) is answered
 with a 404 error code, wherever the link is in the path. When links are
 followed, their target must still be inside the folder, unless
 ``pelix.http.static.links_outside`` is set, and must not hold a hidden segment.
-On POSIX systems, each segment of the path is opened relatively to its parent,
-so a link can't be swapped in while the path is checked. Windows can't do
-that: the path is checked before and after the file is opened.
+On POSIX systems, each segment of the path (once resolved, when links are
+followed) is opened relatively to its parent without following a link, so a
+link can't be swapped in while the path is checked. Windows can't do that: the
+path is checked before and after the file is opened, which doesn't see a link
+swapped in and out meanwhile.
 
 The MIME type and the content encoding come from the extension of the file,
 with the table of the :mod:`mimetypes` module of Python (not the files of the
@@ -443,14 +446,18 @@ The servlet never compresses a file itself.
 
 The component is both a synchronous and an asynchronous servlet, so
 ``pelix.http.path`` is enough on both HTTP services. On the asynchronous one,
-it opens the file in the event loop (a file system that is slow to open files,
-like a network one, delays the other requests meanwhile) then lets the loop send
-it with the ``sendfile`` system call
+it opens the file in the event loop, then lets the loop send it with the
+``sendfile`` system call
 (:meth:`~pelix.http.AbstractAsyncHTTPServletResponse.send_file`), without
 copying it and without holding a thread of the service. On the synchronous one,
 the file is sent the same way from the thread of the request
 (:meth:`~pelix.http.AbstractHTTPServletResponse.send_file`). Both fall back to
 blocks copied by Python when ``sendfile`` can't be used, as over TLS.
+
+.. warning:: Opening the files in the event loop stalls the whole asynchronous
+   HTTP service while a file system is slow to open them: every request and
+   WebSocket waits for a network mount which hangs. Serve such a folder from
+   the basic HTTP service, or copy it on a local disk.
 
 The responses carry a strong
 ``ETag``, built from the modification time in nanoseconds and the size of the
