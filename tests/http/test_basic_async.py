@@ -301,9 +301,9 @@ class StreamedSyncResponseTest(unittest.TestCase):
         """
         self.framework = FrameworkFactory.get_framework()
         self.framework.start()
-        ipopo = install_ipopo(self.framework)
+        self.ipopo = install_ipopo(self.framework)
         self.framework.install_bundle("pelix.http.basic_async").start()
-        svc = instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-streaming", DEFAULT_HOST, 0)
+        svc = instantiate_server(self.ipopo, http.FACTORY_HTTP_ASYNC, "test-async-streaming", DEFAULT_HOST, 0)
         self.port = svc.get_access()[1]
 
         self.servlet = StreamingServlet()
@@ -420,6 +420,18 @@ class StreamedSyncResponseTest(unittest.TestCase):
         self.assertTrue(servlet.done.wait(5))
         self.assertIsInstance(servlet.error, OSError)
         self.assertLess(servlet.written, FloodServlet.SIZE)
+
+    def test_client_stalled(self) -> None:
+        """
+        Tests that a client which stops reading gets its connection cut after the
+        socket timeout, freeing the thread of the servlet
+        """
+        self.ipopo.reconfigure("test-async-streaming", {http.HTTP_SOCKET_TIMEOUT: 1})
+        servlet, response = self.flood()
+        self.assertTrue(servlet.done.wait(5))
+        self.assertIsInstance(servlet.error, TimeoutError)
+        with self.assertRaises((httplib.IncompleteRead, ConnectionError)):
+            response.read()
 
 
 class DualServlet:

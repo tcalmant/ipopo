@@ -37,10 +37,11 @@ import logging
 import socket
 import ssl
 import threading
+import time
 import traceback
 import urllib.parse
 from collections.abc import Callable, Coroutine
-from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
+from typing import IO, TYPE_CHECKING, Any, ClassVar, NoReturn, cast
 
 import aiohttp.client_exceptions
 import aiohttp.hdrs
@@ -254,6 +255,25 @@ class _ResponseStartedError(ConnectionError):
     """
 
 
+class _WriteTimeoutError(TimeoutError, ConnectionError):
+    """
+    The client did not read the response within ``pelix.http.socket_timeout``:
+    its connection is cut. A connection error too, as the servlet did not fail
+    """
+
+
+def _cut_connection(request: aiohttp.web.Request) -> None:
+    """
+    Closes the connection of a request at once, in the event loop
+
+    :param request: The request whose client stopped reading
+    """
+    transport = request.transport
+    if transport is not None:
+        # close() would wait for the client to read what is buffered
+        transport.abort()
+
+
 class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
     """
     HTTP Servlet response helper
@@ -277,6 +297,7 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         request: aiohttp.web.Request,
         loop: asyncio.AbstractEventLoop,
         queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE,
+        timeout: float | None = None,
     ) -> None:
         """
         Sets up the response helper
@@ -284,9 +305,12 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         :param request: The aiohttp Request object
         :param loop: The asyncio event loop
         :param queue_size: Bytes the servlet can write ahead of the event loop
+        :param timeout: Seconds the client can stop reading before its connection
+                        is cut, None to wait forever
         """
         self._request = request
         self._queue_size = queue_size
+        self._timeout = timeout
         self._loop = loop
         self._headers: CIMultiDict[str] = CIMultiDict()
         self._headers_set: bool = False
@@ -459,7 +483,12 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
 
         :param ready: Tells if the expected state is reached
         :raise OSError: A write failed, or the request handling has ended
+        :raise TimeoutError: The client stopped reading for longer than the timeout
         """
+        # aiohttp waits for the client to read without a deadline (StreamResponse.drain()):
+        # a client which never reads would keep the executor thread forever
+        deadline = self._deadline()
+        left = self._pending_size
         while True:
             if self._failure is not None:
                 raise OSError("The response could not be sent") from self._failure
@@ -468,7 +497,44 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
             if self._ended.is_set():
                 # The loop thread waits for the executor threads when the server stops
                 raise OSError("The request handling has ended")
+            if self._pending_size < left:
+                # The client reads, slowly maybe: only a stalled one is cut
+                left = self._pending_size
+                deadline = self._deadline()
+            elif deadline is not None and time.monotonic() >= deadline:
+                self._time_out()
             self._condition.wait(self._WAIT_STEP)
+
+    def _deadline(self) -> float | None:
+        """
+        Computes the time by which the client must have read, from now
+        """
+        return None if self._timeout is None else time.monotonic() + self._timeout
+
+    def _time_out(self) -> NoReturn:
+        """
+        Fails the response of a client which stopped reading, and cuts its
+        connection from the event loop, which owns it
+
+        :raise TimeoutError: Always
+        """
+        error = _WriteTimeoutError(f"The client did not read the response for {self._timeout} seconds")
+        with self._condition:
+            self._failure = error
+        try:
+            self._loop.call_soon_threadsafe(self._abort)
+        except RuntimeError:
+            # The loop is closed, and the connection with it
+            pass
+        raise error
+
+    def _abort(self) -> None:
+        """
+        Stops sending the queued writes and cuts the connection (in the event loop)
+        """
+        if self._drain_task is not None:
+            self._drain_task.cancel()
+        _cut_connection(self._request)
 
     def _push(self, data: bytes) -> None:
         """
@@ -581,10 +647,16 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
 
         # The loop thread waits for the executor threads when the server stops:
         # don't wait for a coroutine it would never run once the request is over
+        deadline = self._deadline()
         while not concurrent.futures.wait((future,), self._WAIT_STEP).done:
             if self._ended.is_set():
                 future.cancel()
                 raise OSError("The request handling has ended")
+            if deadline is not None and time.monotonic() >= deadline:
+                # The first block is written as the headers are sent: the client
+                # can stop reading there already
+                future.cancel()
+                self._time_out()
 
         try:
             future.result()
@@ -1473,7 +1545,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                                 request, path, prefix, content, remote, sessions
                             )
                             servlet_response = _SyncHTTPServletResponse(
-                                request, self._loop, self._live_write_queue_size
+                                request, self._loop, self._live_write_queue_size, self.get_socket_timeout()
                             )
 
                             # Copy the context here: unlike asyncio.to_thread, run_in_executor does not carry it

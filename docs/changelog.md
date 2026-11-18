@@ -422,6 +422,10 @@ Unreleased
 * The static files component is also an asynchronous servlet: on the async HTTP
   service, it opens the files and sends them from the event loop with
   `send_file()`, without holding a thread of the service
+* Async HTTP service: `pelix.http.socket_timeout` is applied to the answers of
+  the synchronous servlets: a client which stops reading for longer gets its
+  connection cut, and the servlet a `TimeoutError`. Such a client kept a thread
+  of the executor forever, and a few of them stalled all the synchronous servlets
 
 ### Services
 
