@@ -281,6 +281,9 @@ Unreleased
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform
+* Fixed the basic HTTP service when its validation fails after the socket is
+  bound (e.g. a missing TLS certificate file): its invalidation blocked forever
+  in `shutdown()` and the port stayed bound. The socket is now closed
 * HTTP sessions and login, for browsers: with `pelix.http.session.enabled`, a
   servlet gets the `HttpSession` of its request with `get_session(create)`, and
   calls `login(user, password)` and `logout()`. The password goes through

@@ -1037,18 +1037,19 @@ class HttpServiceImpl(AbstractHttpService):
         )
 
         if server is not None:
-            # No more connection to accept
-            server.shutdown()
+            # After a failed validation, serve_forever() never ran: shutdown()
+            # would wait forever for it, and the socket would stay bound
+            if self._thread is not None and self._thread.is_alive():
+                # No more connection to accept
+                server.shutdown()
 
-            # Wait for the thread to stop...
-            self.log(
-                logging.INFO,
-                "Waiting HTTP server ([%s]:%d) thread to stop...",
-                self._address,
-                self._port,
-            )
-
-            if self._thread is not None:
+                # Wait for the thread to stop...
+                self.log(
+                    logging.INFO,
+                    "Waiting HTTP server ([%s]:%d) thread to stop...",
+                    self._address,
+                    self._port,
+                )
                 self._thread.join(2)
 
             # New clients are refused, instead of waiting in the queue

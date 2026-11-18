@@ -227,6 +227,30 @@ class BasicHTTPSTest(unittest.TestCase):
             self.assertFalse(stopper.is_alive(), "The server did not stop")
             self.assertEqual(b"", idle.recv(1))
 
+    def testMissingCertificate(self) -> None:
+        """
+        A validation failing after the bind must neither hang nor keep the port
+        """
+        with socket.create_server((DEFAULT_HOST, 0)) as probe:
+            port = probe.getsockname()[1]
+
+        # Run in a thread: before the fix, the invalidation blocked forever
+        thread = threading.Thread(
+            target=self.instantiate_server,
+            kwargs={"cert_file": "missing.crt", "key_file": "missing.key", "port": port},
+            daemon=True,
+        )
+        thread.start()
+        thread.join(10)
+        if thread.is_alive():
+            # Run the serve loop shutdown() waits for, else the framework can't stop
+            server = self.ipopo.get_instance(self.instance_name)._server
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.fail("The failed validation did not return")
+
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection((DEFAULT_HOST, port), timeout=1).close()
+
 
 # ------------------------------------------------------------------------------
 
