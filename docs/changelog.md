@@ -288,6 +288,8 @@ Unreleased
 
 ### HTTP service
 
+* `get_registered_paths()` reads the servlets under the lock: it is called by
+  request threads for the 404 page in debug mode
 * The requests read a normalized snapshot of the live configuration (body size
   limit, socket timeout, allowed hosts, trusted proxies, CORS and authentication
   settings), replaced at once: during an update of the properties, they could

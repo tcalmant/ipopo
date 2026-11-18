@@ -1217,7 +1217,9 @@ class AbstractHttpService(http.HTTPService):
 
         :return: The paths registered by servlets (sorted list)
         """
-        return sorted(self._servlets)
+        # Called by request threads (404 page) while servlets come and go
+        with self._lock:
+            return sorted(self._servlets)
 
     def _servlet_key(self, path: str) -> str:
         """
