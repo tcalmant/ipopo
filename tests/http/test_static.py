@@ -24,6 +24,7 @@ from typing import Any, ClassVar
 
 from pelix import http
 from pelix.framework import Framework, FrameworkFactory
+from pelix.http import static
 from pelix.http.static import StaticFilesServlet
 from pelix.ipopo.constants import IPopoService
 from tests.http.gen_cert import make_certs
@@ -72,6 +73,41 @@ class StaticFilesServletTest(unittest.TestCase):
             for kwargs in cases:
                 with self.subTest(**kwargs), self.assertRaises(ValueError):
                     StaticFilesServlet(tmp, **kwargs)
+
+    @unittest.skipUnless(static._WALK_WITH_FD, "Needs to open files relatively to a folder")
+    def test_link_swapped_after_resolution(self) -> None:
+        """
+        A folder swapped for a link between the resolution of a followed path
+        and its opening is refused, as it could lead anywhere
+        """
+        resolve = pathlib.Path.resolve
+        for links_outside in (False, True):
+            with self.subTest(links_outside=links_outside), tempfile.TemporaryDirectory() as tmp:
+                root, outside = pathlib.Path(tmp, "root"), pathlib.Path(tmp, "outside")
+                (root / "folder").mkdir(parents=True)
+                (root / "folder" / "file.txt").write_text("public")
+                outside.mkdir()
+                (outside / "file.txt").write_text("private")
+                servlet = StaticFilesServlet(root, follow_links=True, links_outside=links_outside)
+
+                def racing(
+                    path: pathlib.Path,
+                    strict: bool = False,
+                    root: pathlib.Path = root,
+                    outside: pathlib.Path = outside,
+                ) -> pathlib.Path:
+                    resolved = resolve(path, strict)
+                    if resolved.name == "file.txt" and not (root / "folder").is_symlink():
+                        # A local process swaps the folder right after the resolution
+                        (root / "folder").rename(root / "old")
+                        (root / "folder").symlink_to(outside)
+                    return resolved
+
+                with unittest.mock.patch.object(pathlib.Path, "resolve", racing):
+                    answer = servlet._resolve("/folder/file.txt", "/folder/file.txt", lambda _: None, True)
+                self.assertEqual(answer.code, 404)
+                if answer.file is not None:
+                    answer.file.close()
 
 
 class _StaticServerTests:

@@ -333,15 +333,19 @@ class StaticFilesServlet:
         if self._follow_links:
             return self._open_resolved(segments)
         if _WALK_WITH_FD:
-            return self._open_walk(segments)
-        return self._open_checked(segments)
+            return self._open_walk(self._root, segments)
+        return self._open_checked(self._root, segments)
 
-    def _open_walk(self, segments: list[str]) -> int | None:
+    @staticmethod
+    def _open_walk(base: Path, segments: Iterable[str]) -> int | None:
         """
         Opens each segment relatively to its parent, without following the
         links (POSIX)
+
+        :param base: Folder the segments are relative to
+        :param segments: Path segments, relative to the base folder
         """
-        descriptor = os.open(self._root, _OPEN_FLAGS)
+        descriptor = os.open(base, _OPEN_FLAGS)
         try:
             for segment in segments:
                 child = os.open(segment, _OPEN_FLAGS, dir_fd=descriptor)
@@ -353,14 +357,18 @@ class StaticFilesServlet:
             return None
         return descriptor
 
-    def _open_checked(self, segments: list[str]) -> int | None:
+    @classmethod
+    def _open_checked(cls, base: Path, segments: Iterable[str]) -> int | None:
         """
         Opens a path if it holds no link, junction or alias, checked before
         and after the opening (Windows, which can't open relatively to a
         folder: a link swapped in and out during the opening is not seen)
+
+        :param base: Folder the segments are relative to
+        :param segments: Path segments, relative to the base folder
         """
-        path = self._root.joinpath(*segments)
-        if not self._is_canonical(path):
+        path = base.joinpath(*segments)
+        if not cls._is_canonical(path):
             return None
         if path.is_dir():
             # Its index file is checked the same way
@@ -372,7 +380,7 @@ class StaticFilesServlet:
             return None
 
         try:
-            same = self._is_canonical(path) and os.path.samestat(os.fstat(descriptor), os.stat(path))
+            same = cls._is_canonical(path) and os.path.samestat(os.fstat(descriptor), os.stat(path))
         except OSError:
             same = False
         if not same:
@@ -403,24 +411,22 @@ class StaticFilesServlet:
             return None
 
         if target.is_relative_to(self._root):
-            parts = target.relative_to(self._root).parts
+            base, parts = self._root, target.relative_to(self._root).parts
         elif self._links_outside:
             # Skip the anchor ("/", "C:\\"), which is not a name
-            parts = target.parts[1:]
+            base, parts = Path(target.anchor), target.parts[1:]
         else:
             return None
 
         if not all(_is_public(part) for part in parts):
             # A link must not expose a hidden file either
             return None
-        if target.is_dir():
-            return _FOLDER
-
-        try:
-            # Without following a link swapped in after the resolution
-            return os.open(target, _OPEN_FLAGS)
-        except OSError:
-            return None
+        # The resolved path holds no link: a folder swapped for one after the
+        # resolution must be refused, wherever it is in the path (O_NOFOLLOW
+        # only refuses a link as the last segment)
+        if _WALK_WITH_FD:
+            return self._open_walk(base, parts)
+        return self._open_checked(base, parts)
 
     def _serve(
         self,
