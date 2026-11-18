@@ -6,12 +6,14 @@ Pelix basic HTTP service test module.
 :author: Thomas Calmant
 """
 
+import gc
 import http.client as httplib
 import logging
 import socket
 import sys
 import threading
 import unittest
+import warnings
 from collections.abc import Callable
 from typing import Any, cast
 from unittest import mock
@@ -565,6 +567,25 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
 
         address, port = http_svc.get_access()
         self.assertEqual(get_http_code(port, address), 404, "HTTP Service not stated with a random port")
+
+    def testPortInUse(self) -> None:
+        """
+        A server failing to bind must close its socket
+        """
+        name = "test-http-port-in-use"
+        port = self.http_svc.get_access()[1]
+        instantiate_server(self.ipopo, self.http_factory, name, DEFAULT_HOST, port)
+        self.assertIsInstance(self.ipopo.get_instance_error(name), OSError)
+
+        # Flush the garbage of the previous steps, then free the stored error
+        gc.collect()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            kill_server(self.ipopo, name)
+            gc.collect()
+
+        leaks = [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(leaks, [], "The socket of the failed server was not closed")
 
     def testGetServlet(self) -> None:
         """

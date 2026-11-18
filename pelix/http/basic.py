@@ -741,9 +741,13 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
                 if logger is not None:
                     logger.exception("Error setting up IPv6 double stack")
 
-        # Bind & accept
-        self.server_bind()
-        self.server_activate()
+        # Bind & accept, closing the socket on failure as TCPServer.__init__ does
+        try:
+            self.server_bind()
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            raise
 
     def server_bind(self) -> None:
         """
