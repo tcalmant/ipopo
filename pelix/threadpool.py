@@ -353,6 +353,39 @@ class ThreadPool:
         :raise ValueError: Invalid method
         :raise Full: The task queue is full
         """
+        return self.__queue_task(method, args, kwargs, True)
+
+    def offer(self, method: Callable[..., Any], *args: Any, **kwargs: Any) -> FutureResult | None:
+        """
+        Queues a task as enqueue() does, but only if the queue has room: never
+        waits for it
+
+        :param method: Method to call
+        :return: A FutureResult object, or None if the queue is full
+        :raise ValueError: Invalid method
+        """
+        try:
+            return self.__queue_task(method, args, kwargs, False)
+        except queue.Full:
+            return None
+
+    @property
+    def backlog(self) -> int:
+        """
+        Number of tasks queued and not yet taken by a thread
+        """
+        with self.__lock:
+            return self.__nb_pending_task - self.__nb_active_threads
+
+    def __queue_task(
+        self, method: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any], block: bool
+    ) -> FutureResult:
+        """
+        Queues a task, waiting for room up to the pool timeout if block is True
+
+        :raise ValueError: Invalid method
+        :raise Full: The task queue is full
+        """
         if not callable(method):
             raise ValueError(f"{method} is not callable.")  # noqa: TRY004
 
@@ -371,7 +404,7 @@ class ThreadPool:
         try:
             # Waits for room out of the lock: the workers need it to finish
             # their task, which is what frees room in a bounded queue
-            self._queue.put(task, True, self._timeout)
+            self._queue.put(task, block, self._timeout)
         except BaseException:
             # Full queue or interrupted wait: the task will never run
             with self.__lock:

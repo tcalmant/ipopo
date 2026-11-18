@@ -24,6 +24,9 @@ Unreleased
 * `ThreadPool.enqueue()` waits for room in a full bounded queue without holding
   the lock of the pool: the workers need it to finish their tasks, so they were
   stalled until the end of the wait
+* Added `ThreadPool.offer()`, which queues a task only if the queue has room
+  and never waits for it, and `ThreadPool.backlog`, the number of tasks waiting
+  for a thread
 * The LDAP filters match a `pelix.security.Secret` as they would match its
   value (equality, substrings, approximate and ordering operators), without
   raising its audit event. A filter given by a remote caller must be parsed

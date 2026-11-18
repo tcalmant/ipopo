@@ -565,6 +565,34 @@ class ThreadPoolTest(unittest.TestCase):
                     self.assertRaises(error, self.pool.enqueue, _slow_call, 0, None)
                 self.assertEqual(self.pool._ThreadPool__nb_pending_task, 0)  # type: ignore
 
+    def testOffer(self) -> None:
+        """
+        Checks that offer() queues while the queue has room, and returns None
+        at once when it is full, without counting the refused task
+        """
+        self.pool = threadpool.ThreadPool(1, queue_size=1, timeout=3)
+        self.pool.start()
+        event = EventData[Any]()
+
+        # One task running, one waiting: the queue is full
+        running = self.pool.offer(_slow_call, 10, None, event)
+        self.assertIsNotNone(running)
+        time.sleep(0.1)
+        waiting = self.pool.offer(_slow_call, 0, 42)
+        self.assertIsNotNone(waiting)
+        self.assertEqual(self.pool.backlog, 1)
+
+        start = time.monotonic()
+        self.assertIsNone(self.pool.offer(_slow_call, 0, None))
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(self.pool.backlog, 1)
+
+        event.set()
+        self.assertEqual(waiting.result(2), 42)  # type: ignore
+        self.pool.join()
+        self.assertEqual(self.pool.backlog, 0)
+        self.assertRaises(ValueError, self.pool.offer, "not callable")
+
     def testCountedTaskKeepsWorker(self) -> None:
         """
         Checks that a task counted but not yet in the queue keeps the idle
