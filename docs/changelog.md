@@ -689,6 +689,9 @@ Unreleased
 * Fixed the mDNS discovery between frameworks of a Windows host: the browsers
   ask for multicast answers there, as Windows gives a unicast answer to a single
   one of the sockets sharing the mDNS port
+* Fixed the etcd3 discovery: its default session id was computed once, when the
+  module was imported, and shared by every framework of the process and its
+  forks. Each instance now generates its own when it is validated
 
 ### Misc
 
