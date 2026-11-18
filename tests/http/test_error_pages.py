@@ -68,6 +68,18 @@ class StreamingServlet:
             response.write(block)
 
 
+class WriteTimeoutServlet:
+    """
+    Servlet whose write times out, as when its client stops reading
+    """
+
+    def do_GET(self, request: Any, response: Any) -> None:
+        response.set_response(200)
+        response.end_headers()
+        with unittest.mock.patch.object(response.get_wfile(), "write", side_effect=TimeoutError("timed out")):
+            response.write(b"data")
+
+
 class BackendServlet:
     """
     Servlet failing to reach a backend
@@ -217,6 +229,9 @@ class ErrorPageContentTest(unittest.TestCase):
         context = self.framework.get_bundle_context()
         context.register_service(http.HTTP_SERVLET, StreamingServlet(), {http.HTTP_SERVLET_PATH: "/stream"})
         context.register_service(http.HTTP_SERVLET, BackendServlet(), {http.HTTP_SERVLET_PATH: "/backend"})
+        context.register_service(
+            http.HTTP_SERVLET, WriteTimeoutServlet(), {http.HTTP_SERVLET_PATH: "/timeout"}
+        )
 
         with (
             unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
@@ -228,8 +243,16 @@ class ErrorPageContentTest(unittest.TestCase):
                 # Reset the connection while the servlet writes
                 client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 
+            # A write timing out: no "request timeout" page appended to the body
+            with socket.create_connection((DEFAULT_HOST, port), timeout=5) as client:
+                client.sendall(f"GET /timeout HTTP/1.0\r\nHost: {DEFAULT_HOST}\r\n\r\n".encode())
+                received = b""
+                while data := client.recv(65536):
+                    received += data
+            self.assertNotIn(b"408", received)
+
             deadline = time.monotonic() + 5
-            while not any("went away" in line for line in log_context.output) and time.monotonic() < deadline:
+            while sum("went away" in line for line in log_context.output) < 2 and time.monotonic() < deadline:
                 time.sleep(0.05)
 
         self.assertIn("went away", "\n".join(log_context.output))

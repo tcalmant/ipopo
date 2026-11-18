@@ -402,7 +402,9 @@ Unreleased
   servlet sends its files with it. Both HTTP services close the connection
   when the file is shorter than the announced `Content-Length`
 * Basic HTTP service: a client leaving while its answer is sent is logged as a
-  debug line instead of two tracebacks
+  debug line instead of two tracebacks, also when the write times out or fails
+  on TLS: no "request timeout" page is appended to the body anymore, and the
+  connection is closed
 * Basic HTTP service: the `pelix.http.request_queue_size` property (size of the
   listen queue) is applied again: it was ignored since 3.2.2. Like the port, an
   update is only applied when the service starts again

@@ -285,8 +285,8 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
 
         try:
             self._handler.end_headers()
-        except ConnectionError:
-            self.client_gone = True
+        except OSError:
+            self._connection_lost()
             raise
 
     def get_wfile(self) -> IO[bytes]:
@@ -312,9 +312,17 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
             return
         try:
             self._handler.wfile.write(data)
-        except ConnectionError:
-            self.client_gone = True
+        except OSError:
+            self._connection_lost()
             raise
+
+    def _connection_lost(self) -> None:
+        """
+        Writing to the client failed (reset, timeout, TLS error): the servlet did
+        not fail, and the connection can't be reused, part of the response is lost
+        """
+        self.client_gone = True
+        self._handler.close_connection = True
 
     def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
         """
@@ -331,8 +339,8 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
                 # A buffered writer must have sent the headers before
                 self._handler.wfile.flush()
                 sent = connection.sendfile(file, offset, count)
-            except ConnectionError:
-                self.client_gone = True
+            except OSError:
+                self._connection_lost()
                 raise
 
         if sent < count and "content-length" in self._headers:
@@ -491,14 +499,17 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 except http.MultipartError:
                     # A malformed upload form: same page as a refused path
                     self.send_bad_path_response()
-                except TimeoutError:
-                    # The client didn't send the body it announced in time
-                    self.send_timeout_response(response)
-                except ConnectionError:
+                except OSError as ex:
                     if response.client_gone:
-                        # Nobody to send an error page to: see handle_error()
-                        raise
-                    self.send_exception(response)
+                        # Nobody to send an error page to, and the connection is closed. Not
+                        # raised: the request handler logs a timeout as an error
+                        self._service.log(logging.DEBUG, "Client %s went away: %s", self.client_address, ex)
+                        return
+                    if isinstance(ex, TimeoutError):
+                        # The client didn't send the body it announced in time
+                        self.send_timeout_response(response)
+                    else:
+                        self.send_exception(response)
                 except (AuthenticationRequired, AuthenticationFailed):
                     # The servlet requires an identity: the client can retry with credentials
                     self.send_auth_error(response, 401, routing)
