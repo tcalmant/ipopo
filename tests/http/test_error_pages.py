@@ -265,6 +265,7 @@ class MakeExceptionPageTest(unittest.TestCase):
         for name, service in self.get_services():
             with self.subTest(service=name):
                 service._debug_errors = True
+                service._normalize_live_configuration()
                 page = service.make_exception_page("/path", f"Traceback: {SECRET}")
                 self.assertIn(SECRET, page)
 
@@ -290,6 +291,7 @@ class MakeExceptionPageTest(unittest.TestCase):
                 self.assertNotIn("<script>", page)
 
                 service._debug_errors = True
+                service._normalize_live_configuration()
                 page = service.make_not_found_page("/path")
                 self.assertIn("/secret/servlet", page)
                 service._debug_errors = False
@@ -319,6 +321,7 @@ class MakeExceptionPageTest(unittest.TestCase):
                 handler = CustomErrorHandler()
                 service._error_handler = handler
                 service._debug_errors = True
+                service._normalize_live_configuration()
 
                 page = service.make_exception_page("/path", f"Traceback: {SECRET}")
                 assert handler.stack is not None

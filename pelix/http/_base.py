@@ -108,6 +108,10 @@ LOOPBACK_HOST_NAMES = ("localhost", "127.0.0.1", "[::1]")
 _RESTART_FIELDS = {
     http.HTTP_SERVICE_ADDRESS: "_address",
     http.HTTP_SERVICE_PORT: "_port",
+    # Derived from the certificate file
+    http.HTTP_USES_SSL: "_uses_ssl",
+    # The keys of the registered servlets depend on it
+    http.HTTP_CASE_SENSITIVE_PATHS: "_case_sensitive_paths",
     http.HTTPS_CERT_FILE: "_cert_file",
     http.HTTPS_KEY_FILE: "_key_file",
     http.HTTPS_KEY_PASSWORD: "_key_password",
@@ -577,6 +581,12 @@ class _LiveConfiguration:
     proxy_trusted: Any = None
     auth_required: bool = False
     auth_realm: str = auth.DEFAULT_REALM
+    debug_errors: bool = False
+    # Only read when the server starts, but the raw fields still see each update
+    uses_ssl: bool = False
+    case_sensitive_paths: bool = True
+    session_cookie: str = "PELIXSESSIONID"
+    session_same_site: str = "Lax"
 
 
 @Property("_address", http.HTTP_SERVICE_ADDRESS, DEFAULT_BIND_ADDRESS)
@@ -704,6 +714,7 @@ class AbstractHttpService(http.HTTPService):
         """
         # Check if we'll use an SSL connection
         self._uses_ssl = self._cert_file is not None
+        self._case_sensitive_paths = _to_bool(self._case_sensitive_paths)
 
         if not self._address:
             # No address given, use the localhost address
@@ -793,6 +804,9 @@ class AbstractHttpService(http.HTTPService):
         self._auth_realm = str(self._auth_realm or auth.DEFAULT_REALM)
         self._auth_warnings.clear()
 
+        # "false" from the shell must not show the stack traces to the clients
+        self._debug_errors = _to_bool(self._debug_errors)
+
         self._live = _LiveConfiguration(
             self._max_body_size,
             self._socket_timeout,
@@ -801,6 +815,11 @@ class AbstractHttpService(http.HTTPService):
             self._proxy_trusted,
             self._auth_required,
             self._auth_realm,
+            self._debug_errors,
+            self._uses_ssl,
+            self._case_sensitive_paths,
+            self._session_cookie,
+            self._session_same_site,
         )
 
     @Modified
@@ -942,7 +961,7 @@ class AbstractHttpService(http.HTTPService):
         :return: The (host, port) of the client (port 0 if it comes from a header),
                  and True if it used HTTPS
         """
-        secure = self._uses_ssl
+        secure = self._live.uses_ssl
         trusted = self._live.proxy_trusted or ()
         address = _parse_ip(peer[0])
         if address is None:
@@ -980,9 +999,10 @@ class AbstractHttpService(http.HTTPService):
         if self._session_manager is None:
             return None
 
-        cookie = http.parse_cookies(headers.get("Cookie")).get(self._session_cookie)
+        live = self._live
+        cookie = http.parse_cookies(headers.get("Cookie")).get(live.session_cookie)
         return SessionContext(
-            self._session_manager, self._session_cookie, cookie, secure, self._session_same_site
+            self._session_manager, live.session_cookie, cookie, secure, live.session_same_site
         )
 
     def is_origin_refused(
@@ -1114,7 +1134,7 @@ class AbstractHttpService(http.HTTPService):
             return auth.AuthDecision(ANONYMOUS, required)
 
         decision = auth.authenticate_request(authenticators, headers, required, source)
-        if decision.subject.authenticated and not self._uses_ssl:
+        if decision.subject.authenticated and not self._live.uses_ssl:
             self._warn_once(
                 "clear-text",
                 "Credentials are received over plain HTTP: they can be read by anyone on the network",
@@ -1205,7 +1225,7 @@ class AbstractHttpService(http.HTTPService):
 
         :return: True if this server uses SSL
         """
-        return self._uses_ssl
+        return self._live.uses_ssl
 
     # --------------------------------------------------------------------------
     # Servlets registry
@@ -1228,7 +1248,7 @@ class AbstractHttpService(http.HTTPService):
         :param path: A servlet or request path
         :return: The path itself, unless the folding of paths has been re-enabled
         """
-        return path if self._case_sensitive_paths else path.lower()
+        return path if self._live.case_sensitive_paths else path.lower()
 
     def get_servlet(self, path: str | None) -> tuple[Any, dict[str, Any], str, http.ServletType] | None:
         """
@@ -1352,7 +1372,7 @@ class AbstractHttpService(http.HTTPService):
             # Add server information in parameters
             parameters[http.PARAM_ADDRESS] = self._address
             parameters[http.PARAM_PORT] = self._port
-            parameters[http.PARAM_HTTPS] = self._uses_ssl
+            parameters[http.PARAM_HTTPS] = self._live.uses_ssl
             parameters[http.PARAM_NAME] = self._instance_name
             parameters[http.PARAM_EXTRA] = self._extra.copy() if self._extra else None
             self._set_extra_parameters(parameters, servlet_type)
@@ -1452,7 +1472,7 @@ class AbstractHttpService(http.HTTPService):
 
         if not page:
             registered = ""
-            if self._debug_errors:
+            if self._live.debug_errors:
                 registered = f"""<h2>Registered paths:</h2>
 {http.make_html_list(self.get_registered_paths())}
 """
@@ -1489,7 +1509,7 @@ class AbstractHttpService(http.HTTPService):
         )
 
         # Only tell the client how to find the error in the logs
-        details = stack if self._debug_errors else f"Error ID: {error_id}"
+        details = stack if self._live.debug_errors else f"Error ID: {error_id}"
 
         page = None
         if self._error_handler is not None:

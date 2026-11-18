@@ -292,8 +292,15 @@ Unreleased
   request threads for the 404 page in debug mode
 * The requests read a normalized snapshot of the live configuration (body size
   limit, socket timeout, allowed hosts, trusted proxies, CORS and authentication
-  settings), replaced at once: during an update of the properties, they could
-  read a raw value before the component normalized it
+  settings, debug pages, HTTPS flag, case of the paths, session cookie), replaced
+  at once: during an update of the properties, they could read a raw value
+  before the component normalized it
+* `pelix.http.debug` given as a string is read as a boolean: `"false"` from the
+  shell or a configuration file showed the stack traces and the registered paths
+  to the clients
+* An update of `pelix.http.case_sensitive_paths` or `pelix.https` is only
+  applied when the HTTP service starts again, like the port: the keys of the
+  registered servlets depend on the first, the second comes from the certificate
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform

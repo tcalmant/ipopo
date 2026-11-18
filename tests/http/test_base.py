@@ -288,15 +288,32 @@ class HostTest(unittest.TestCase):
         normalizes it: the requests keep reading the last normalized values
         """
         service = HttpServiceImpl()
+        service._session_enabled = True
         service._normalize_configuration()
+
+        def sessions() -> tuple[str, str]:
+            context = service.open_sessions(Message(), False)
+            assert context is not None
+            return context._name, context._same_site
+
         for field, getter, raw in (
             ("_max_body_size", service.get_max_body_size, "not a size"),
             ("_socket_timeout", service.get_socket_timeout, "not a timeout"),
+            ("_debug_errors", lambda: "secret" in service.make_exception_page("/path", "secret"), "false"),
+            ("_uses_ssl", service.is_https, True),
+            ("_case_sensitive_paths", lambda: service._servlet_key("/A"), False),
+            ("_session_cookie", sessions, "other"),
+            ("_session_same_site", sessions, "Strict"),
         ):
             with self.subTest(field=field):
                 before = getter()
                 setattr(service, field, raw)
                 self.assertEqual(getter(), before)
+
+        # A boolean from the shell, once normalized
+        service._debug_errors = "false"  # type: ignore[assignment]
+        service._normalize_live_configuration()
+        self.assertNotIn("secret", service.make_exception_page("/path", "secret"))
 
     def test_socket_timeout(self) -> None:
         for value, expected in (
@@ -365,8 +382,9 @@ class ProxyTest(unittest.TestCase):
         for trusted, peer, values, uses_ssl, expected in cases:
             with self.subTest(trusted=trusted, peer=peer, headers=values, uses_ssl=uses_ssl):
                 service = types.SimpleNamespace(
-                    _uses_ssl=uses_ssl,
-                    _live=types.SimpleNamespace(proxy_trusted=normalize_trusted_proxies(trusted)),
+                    _live=types.SimpleNamespace(
+                        proxy_trusted=normalize_trusted_proxies(trusted), uses_ssl=uses_ssl
+                    ),
                 )
                 headers = Message()
                 for name, items in values.items():
@@ -858,6 +876,7 @@ class CaseSensitivityTest(unittest.TestCase):
         for name, service in get_services():
             with self.subTest(service=name):
                 service._case_sensitive_paths = False
+                service._normalize_live_configuration()
                 service.register_servlet("/Admin", servlet)
 
                 # Registered folded, reachable in any case
