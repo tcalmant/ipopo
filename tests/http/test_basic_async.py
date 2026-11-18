@@ -226,6 +226,23 @@ class FileServlet:
     do_async_HEAD = do_async_GET
 
 
+class AsyncHeaderNamesTest(basic_tests.HeaderNamesTest):
+    """
+    Tests the checks of the headers set on the responses of the async HTTP service
+    """
+
+    checks_values = False
+
+    def responses(self) -> list[http.AbstractHTTPServletResponse | http.AbstractAsyncHTTPServletResponse]:
+        from pelix.http.basic_async import _AsyncHTTPServletResponse, _SyncHTTPServletResponse
+
+        # The request and loop aren't used to set the headers
+        return [
+            _SyncHTTPServletResponse(cast(Any, None), cast(Any, None)),
+            _AsyncHTTPServletResponse(cast(Any, None)),
+        ]
+
+
 class WriteWrapperTest(unittest.TestCase):
     """
     Tests the stream given to synchronous servlets

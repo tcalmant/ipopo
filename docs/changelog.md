@@ -431,6 +431,10 @@ Unreleased
 * Async HTTP service: the passwords are checked by their own threads, as many
   as `pelix.http.executor_size`: synchronous servlets taking all the threads
   of the executor blocked the authentication of every request
+* HTTP services: `set_header()` and `add_header()` raise a `ValueError` for a
+  header name which is not a token (RFC 9110). The basic service wrote a name
+  holding a line break as is, adding headers to the response, and a name with
+  a trailing space (`Content-Length `) went past the checks of both services
 
 ### Services
 

@@ -223,6 +223,7 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         :param name: Header name
         :param value: Header value
         """
+        http._check_header_name(name)
         text = None if value is None else self._check_header(value)
         if self._sent:
             # Too late: ignored, as it always was
@@ -236,6 +237,7 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         """
         See :meth:`pelix.http.AbstractHTTPServletResponse.add_header`
         """
+        http._check_header_name(name)
         text = self._check_header(value)
         if not self._sent:
             self._headers.setdefault(name.lower(), []).append(text)

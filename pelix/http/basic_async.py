@@ -391,6 +391,7 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         :param name: Header name
         :param value: Header value
         """
+        http._check_header_name(name)
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 
@@ -403,6 +404,7 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         """
         See :meth:`pelix.http.AbstractHTTPServletResponse.add_header`
         """
+        http._check_header_name(name)
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 
@@ -861,6 +863,7 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         :param name: Header name
         :param value: Header value
         """
+        http._check_header_name(name)
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 
@@ -873,6 +876,7 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         """
         See :meth:`pelix.http.AbstractHTTPServletResponse.add_header`
         """
+        http._check_header_name(name)
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 

@@ -615,10 +615,25 @@ class BodyTooLargeError(Exception):
         self.max_size = max_size
 
 
-_COOKIE_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# A token (RFC 9110, 5.6.2): the name of a header or of a cookie
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")
 _BOUNDARY = re.compile(r"[0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-]")
 _COOKIE_PATH = re.compile(r"[\x20-\x3a\x3c-\x7e]*")
+
+
+def _check_header_name(name: str) -> None:
+    """
+    Refuses a header name which is not a token (RFC 9110, 5.6.2): a line break
+    would add a header, a trailing space or tab ("Content-Length ") would hide
+    it from the checks of the server but not from every client or proxy
+
+    :param name: Header name
+    :raise ValueError: Invalid header name
+    """
+    if not _TOKEN.fullmatch(name):
+        raise ValueError(f"Invalid header name: {name!r}")
+
 
 # Size of the blocks of a file copied by send_file() when it can't be sent by the kernel
 _FILE_BLOCK_SIZE = 64 * 1024
@@ -662,7 +677,7 @@ def format_cookie(
     :param same_site: ``Strict``, ``Lax`` or ``None`` (the latter needs ``secure``)
     :raise ValueError: A part isn't valid: it could split the header
     """
-    if not _COOKIE_NAME.fullmatch(name) or not _COOKIE_VALUE.fullmatch(value):
+    if not _TOKEN.fullmatch(name) or not _COOKIE_VALUE.fullmatch(value):
         raise ValueError("Invalid cookie name or value")
     if not _COOKIE_PATH.fullmatch(path) or same_site not in ("Strict", "Lax", "None"):
         raise ValueError("Invalid cookie path or SameSite attribute")

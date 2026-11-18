@@ -688,6 +688,53 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
 # ------------------------------------------------------------------------------
 
 
+class HeaderNamesTest(unittest.TestCase):
+    """
+    Tests the checks of the headers set on the responses of the basic HTTP service
+    """
+
+    # aiohttp refuses the line breaks in values itself, when it sends them
+    checks_values = True
+
+    def responses(self) -> list[http.AbstractHTTPServletResponse | http.AbstractAsyncHTTPServletResponse]:
+        """
+        :return: The responses to test, not tied to a client
+        """
+        return [basic._HTTPServletResponse(types.SimpleNamespace())]
+
+    def test_invalid_headers(self) -> None:
+        """
+        A name which is not a token, or a value with a line break, would add a
+        header or hide one from the checks of the server
+        """
+        cases = [
+            ("X-A\r\nSet-Cookie: evil=1\r\nX-B", "value"),
+            ("Content-Length ", "5"),
+            ("Content-Length\t", "5"),
+            ("Content Length", "5"),
+            ("Name:", "value"),
+            ("", "value"),
+        ]
+        if self.checks_values:
+            cases += [("X-Value", "a\r\nSet-Cookie: evil=1"), ("X-Value", "a\nb")]
+        for response in self.responses():
+            for name, value in cases:
+                for method in (response.set_header, response.add_header):
+                    with (
+                        self.subTest(
+                            response=type(response).__name__, name=name, value=value, method=method.__name__
+                        ),
+                        self.assertRaises(ValueError),
+                    ):
+                        method(name, value)
+
+            # Valid headers are kept
+            response.set_header("X-Custom.Name_1", "value\tafter tab")
+            response.add_header("Set-Cookie", "a=1")
+            self.assertTrue(response.is_header_set("x-custom.name_1"))
+            self.assertTrue(response.is_header_set("Set-Cookie"))
+
+
 class SendFileTest(unittest.TestCase):
     """
     Tests the send_file() method of the responses of the basic HTTP service
