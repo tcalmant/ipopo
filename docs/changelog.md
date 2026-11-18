@@ -383,6 +383,13 @@ Unreleased
   address of its host name, like the basic one. It listened on each address of
   the name (`::1` and `127.0.0.1` for `localhost`), on a different port each,
   and only announced one of them
+* Async HTTP service: once streamed, the writes of a synchronous servlet are
+  queued for the event loop, which sends them while the servlet goes on, up to
+  256 KiB: the servlet thread no longer waits for each write to be sent. A write
+  failing in the event loop is reported by the next one, by `flush()` or when
+  the servlet returns
+* Async HTTP service: the new `pelix.http.executor_size` property sets the
+  number of threads running the synchronous servlets (5 by default, as before)
 * `AbstractHTTPServletResponse.send_file()` sends a part of a file; the basic
   HTTP service uses `socket.sendfile()` when the connection allows it, and
   copies blocks otherwise (TLS, files which aren't regular). The static files

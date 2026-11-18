@@ -28,6 +28,7 @@ Provides an implementation of the Pelix HTTP service based on aiohttp.
 """
 
 import asyncio
+import collections
 import concurrent.futures
 import contextvars
 import functools
@@ -38,7 +39,7 @@ import ssl
 import threading
 import traceback
 import urllib.parse
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import IO, TYPE_CHECKING, Any, cast
 
 import aiohttp.client_exceptions
@@ -62,6 +63,7 @@ from pelix.ipopo.decorators import (
     BindField,
     ComponentFactory,
     Invalidate,
+    Property,
     Provides,
     Requires,
     UnbindField,
@@ -112,6 +114,9 @@ _SESSIONS_KEY: Any = (
 
 _WS_CLOSE_TIMEOUT = 2.0
 """ Seconds a peer has to answer the close of a WebSocket (aiohttp's is 10): the stop waits for it """
+
+_DEFAULT_EXECUTOR_SIZE = 5
+""" Threads running the synchronous servlets, by default """
 
 
 class _SyncHTTPServletRequest(http.AbstractHTTPServletRequest):
@@ -253,11 +258,20 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
     The body is buffered up to ``_STREAM_THRESHOLD`` bytes, so that small
     answers keep their computed Content-Length and an error page can still
     replace them. From that size, or on ``flush()``, the response is streamed from
-    the servlet thread through the event loop.
+    the servlet thread through the event loop: the next writes are queued for the
+    loop, which sends them while the servlet goes on, up to ``_PIPELINE_SIZE``
+    bytes waiting in the queue.
     """
 
     _STREAM_THRESHOLD = 64 * 1024
     """ Size of the buffered body before streaming it: the size aiohttp itself buffers before draining """
+
+    _PIPELINE_SIZE = 256 * 1024
+    """
+    Bytes the servlet can write ahead of the event loop before waiting for it:
+    a round trip per write between the threads costs more than the write itself,
+    and this bounds the memory held for a slow client
+    """
 
     _WAIT_STEP = 0.5
     """ Seconds between two checks of the end of the request while waiting for the event loop """
@@ -279,6 +293,14 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         self._stream: aiohttp.web.StreamResponse | None = None
         self._ended = threading.Event()
         self._writer = _WriteWrapper(self)
+
+        # Writes waiting for the event loop, guarded by the condition
+        self._condition = threading.Condition()
+        self._pending: collections.deque[bytes] = collections.deque()
+        self._pending_size = 0
+        self._draining = False
+        self._drain_task: asyncio.Task[None] | None = None
+        self._failure: BaseException | None = None
 
     @property
     def streamed(self) -> bool:
@@ -393,11 +415,13 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         elif not self._empty_body():
             # The transport keeps a view on the data it couldn't send yet (asyncio's
             # _SelectorSocketTransport.write()): the servlet could reuse a mutable buffer
-            self._run(self._stream.write(bytes(data)))
+            self._push(bytes(data))
 
     def flush(self) -> None:
         """
-        Sends the headers and the buffered body, then streams the next writes
+        Sends the headers and the buffered body, then streams the next writes.
+        Once streaming, waits for the event loop to have handed the queued writes
+        to aiohttp.
         """
         if not self._headers_set:
             self.end_headers()
@@ -409,6 +433,103 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
             data = self._buffer.getvalue()
             self._buffer = io.BytesIO()
             self._run(self._start_stream(self._stream, b"" if self._empty_body() else data))
+        else:
+            self.wait_sent()
+
+    def wait_sent(self) -> None:
+        """
+        Waits for the event loop to have handed the queued writes to aiohttp,
+        if the response is streamed
+
+        :raise OSError: A write failed, or the request handling has ended
+        """
+        with self._condition:
+            self._wait(lambda: not self._draining)
+
+    def _wait(self, ready: Callable[[], bool]) -> None:
+        """
+        Waits for a state of the queue of writes, with the condition held
+
+        :param ready: Tells if the expected state is reached
+        :raise OSError: A write failed, or the request handling has ended
+        """
+        while True:
+            if self._failure is not None:
+                raise OSError("The response could not be sent") from self._failure
+            if ready():
+                return
+            if self._ended.is_set():
+                # The loop thread waits for the executor threads when the server stops
+                raise OSError("The request handling has ended")
+            self._condition.wait(self._WAIT_STEP)
+
+    def _push(self, data: bytes) -> None:
+        """
+        Queues a write for the event loop, waiting while the queue is full
+
+        :param data: Data to write
+        :raise OSError: A write failed, or the request handling has ended
+        """
+        if self._ended.is_set():
+            raise OSError("The response has already been sent")
+
+        with self._condition:
+            self._wait(lambda: self._pending_size < self._PIPELINE_SIZE)
+            self._pending.append(data)
+            self._pending_size += len(data)
+            if self._draining:
+                # The loop is already sending the queue
+                return
+
+            self._draining = True
+            try:
+                self._loop.call_soon_threadsafe(self._start_drain)
+            except RuntimeError as ex:
+                # The loop is closed
+                self._failure = ex
+                raise OSError("The HTTP server is stopped") from ex
+
+    def _start_drain(self) -> None:
+        """
+        Starts sending the queued writes (in the event loop)
+        """
+        # Keep a reference to the task: the loop only keeps a weak one
+        self._drain_task = self._loop.create_task(self._drain())
+
+    async def _drain(self) -> None:
+        """
+        Sends the queued writes, in order, until the queue is empty (in the event loop)
+        """
+        stream = self._stream
+        assert stream is not None
+        try:
+            while True:
+                with self._condition:
+                    if not self._pending:
+                        self._draining = False
+                        self._condition.notify_all()
+                        return
+                    data = self._pending[0]
+
+                await stream.write(data)
+
+                with self._condition:
+                    self._pending.popleft()
+                    before = self._pending_size
+                    self._pending_size -= len(data)
+                    if before >= self._PIPELINE_SIZE // 2 > self._pending_size:
+                        # Wake the servlet once half of the queue is sent, not on each write
+                        self._condition.notify_all()
+        except BaseException as ex:
+            with self._condition:
+                self._failure = ex
+                self._pending.clear()
+                self._pending_size = 0
+                self._draining = False
+                self._condition.notify_all()
+            if not isinstance(ex, Exception):
+                # Cancelled
+                raise
 
     def _empty_body(self) -> bool:
         """
@@ -459,6 +580,23 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
             future.result()
         except concurrent.futures.CancelledError as ex:
             raise OSError("The response has been cancelled") from ex
+
+
+def _run_sync_servlet(
+    handler: Callable[[_SyncHTTPServletRequest, _SyncHTTPServletResponse], Any],
+    request: _SyncHTTPServletRequest,
+    response: _SyncHTTPServletResponse,
+) -> None:
+    """
+    Runs a synchronous servlet method, in an executor thread
+
+    :param handler: The servlet method
+    :param request: The request helper
+    :param response: The response helper
+    """
+    handler(request, response)
+    # aiohttp ends the response once the handler returns: the queued writes go first
+    response.wait_sent()
 
 
 # ------------------------------------------------------------------------------
@@ -856,6 +994,7 @@ class WSSession(http.WebSocketSession):
 @Requires("_error_handler", http.ErrorHandler, optional=True)
 @Requires("_cors_handler", http.CorsHandler, optional=True)
 @Requires("_http_authenticators", http.HttpAuthenticator, aggregate=True, optional=True)
+@Property("_executor_size", http.HTTP_EXECUTOR_SIZE, _DEFAULT_EXECUTOR_SIZE)
 class AsyncHttpServiceImpl(AbstractHttpService):
     """
     Asynchronous HTTP service component
@@ -877,6 +1016,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         self._app: aiohttp.web.Application | None = None
         self._thread: threading.Thread | None = None
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._executor_size: int = _DEFAULT_EXECUTOR_SIZE
         # Open WebSockets, closed at stop: aiohttp waits for the end of a handler
         # which never ends by itself
         self._ws_responses: set[aiohttp.web.WebSocketResponse] = set()
@@ -892,6 +1032,14 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         """
         self._normalize_configuration()
         self._setup_logger()
+
+        try:
+            self._executor_size = int(self._executor_size)
+        except (TypeError, ValueError):
+            self._executor_size = 0
+        if self._executor_size <= 0:
+            self.log(logging.WARNING, "Invalid executor size: using %d threads", _DEFAULT_EXECUTOR_SIZE)
+            self._executor_size = _DEFAULT_EXECUTOR_SIZE
 
         self.log(
             logging.INFO,
@@ -1062,7 +1210,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
             # Create the site
             site = aiohttp.web.TCPSite(runner, host, self._port, ssl_context=ssl_context)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self._executor_size) as executor:
                 self._executor = executor
 
                 # Start the site
@@ -1245,7 +1393,11 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                                 await self._loop.run_in_executor(
                                     self._executor,
                                     functools.partial(
-                                        context.run, handler_method, servlet_request, servlet_response
+                                        context.run,
+                                        _run_sync_servlet,
+                                        handler_method,
+                                        servlet_request,
+                                        servlet_response,
                                     ),
                                 )
                             except Exception as ex:

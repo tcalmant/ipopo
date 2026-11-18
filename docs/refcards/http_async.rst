@@ -44,7 +44,14 @@ pelix.http.case_sensitive_paths True      If set, servlet paths are matched
                                           case-sensitively, as URI paths are
                                           defined to be. Unset it to restore the
                                           folding of earlier releases
+pelix.http.executor_size        5         Number of threads running the
+                                          synchronous servlets and the checks of
+                                          passwords: it bounds the synchronous
+                                          servlets handling a request at once
 =============================== ========= ========================================
+
+.. versionadded:: 3.3.0
+   ``pelix.http.executor_size``: the executor had 5 threads.
 
 .. versionadded:: 3.2.3
    ``pelix.http.case_sensitive_paths``.
@@ -126,10 +133,13 @@ The body written by a synchronous servlet is buffered up to 64 KiB: a small
 answer gets a computed ``Content-Length`` header, and an error page can still
 replace it if the servlet fails. From that size, or as soon as the servlet calls
 ``get_wfile().flush()``, the headers and the body written so far are sent, then
-each write is sent to the client before the servlet goes on (waiting for the
-client to read it if needed). If the servlet
-fails after that point, the connection is closed: the client gets an incomplete
-answer instead of an error page.
+the next writes are queued for the event loop, which sends them while the
+servlet goes on. Once 256 KiB wait in that queue, a write waits for the client
+to read: the memory held for a slow client stays bounded. A write failing in the
+event loop, because the client left, is reported by the next write, by
+``flush()``, which waits for the queue to be sent, or when the servlet returns.
+If the servlet fails after that point, the connection is closed: the client gets
+an incomplete answer instead of an error page.
 
 .. versionchanged:: 3.3.0
    The whole body of a synchronous servlet used to be kept in memory and sent

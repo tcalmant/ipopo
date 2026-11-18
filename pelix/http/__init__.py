@@ -77,6 +77,7 @@ __all__ = [
     "HTTP_CORS_ORIGINS",
     "HTTP_DEBUG_ERRORS",
     "HTTP_ERROR_PAGES",
+    "HTTP_EXECUTOR_SIZE",
     "HTTP_MAX_BODY_SIZE",
     "HTTP_PROXY_TRUSTED",
     "HTTP_SERVICE",
@@ -234,6 +235,17 @@ URI paths are case-sensitive (RFC 3986), so ``/Admin`` and ``/admin`` are two
 different resources. Setting this property to False restores the folding of
 earlier versions, in which they were the same one: it is provided only to give
 an existing deployment time to spell its paths as it registers them.
+"""
+
+# ... threads of the asynchronous server running the synchronous servlets
+HTTP_EXECUTOR_SIZE = "pelix.http.executor_size"
+"""
+Number of threads of the asynchronous HTTP service running the synchronous
+servlets and the checks of passwords (integer, 5 by default).
+
+It bounds the number of synchronous servlets handling a request at the same
+time. An invalid or non-positive value is replaced by the default one, with a
+warning. The basic HTTP service ignores it.
 """
 
 # HTTP servlet constants

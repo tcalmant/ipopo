@@ -11,6 +11,7 @@ import importlib.util
 import io
 import logging
 import threading
+import time
 import unittest
 from typing import Any, cast
 
@@ -139,6 +140,52 @@ class StreamingServlet:
         response.write(BLOCK)
 
     do_HEAD = do_GET
+
+
+class FloodServlet:
+    """
+    Synchronous servlet writing a big body as fast as the server lets it
+    """
+
+    SIZE = 64 * 1024 * 1024
+    """ Far more than the kernel buffers of a connection """
+
+    def __init__(self) -> None:
+        self.written = 0
+        self.error: OSError | None = None
+        self.done = threading.Event()
+
+    def do_GET(
+        self, request: http.AbstractHTTPServletRequest, response: http.AbstractHTTPServletResponse
+    ) -> None:
+        response.set_header("content-length", self.SIZE)
+        response.end_headers()
+        try:
+            while self.written < self.SIZE:
+                response.write(BLOCK)
+                self.written += len(BLOCK)
+        except OSError as ex:
+            self.error = ex
+            raise
+        finally:
+            self.done.set()
+
+
+class ThreadsServlet:
+    """
+    Synchronous servlet keeping the threads running it
+    """
+
+    def __init__(self) -> None:
+        self.threads: set[int] = set()
+
+    def do_GET(
+        self, request: http.AbstractHTTPServletRequest, response: http.AbstractHTTPServletResponse
+    ) -> None:
+        self.threads.add(threading.get_ident())
+        # Long enough for all the requests to wait for a thread
+        time.sleep(0.3)
+        response.send_content(200, "ok", "text/plain")
 
 
 class WriteWrapperTest(unittest.TestCase):
@@ -274,6 +321,103 @@ class StreamedSyncResponseTest(unittest.TestCase):
         response = self.request("error")
         self.assertEqual(response.status, 200)
         self.assertRaises(httplib.IncompleteRead, response.read)
+
+    def flood(self) -> tuple[FloodServlet, httplib.HTTPResponse]:
+        """
+        Starts a request to a servlet writing a body bigger than the buffers
+
+        :return: The servlet and the response, its body not read yet
+        """
+        servlet = FloodServlet()
+        self.framework.get_bundle_context().register_service(
+            http.HTTP_SERVLET, servlet, {http.HTTP_SERVLET_PATH: "/flood"}
+        )
+        self.conn = httplib.HTTPConnection(DEFAULT_HOST, self.port, timeout=10)
+        self.addCleanup(self.conn.close)
+        self.conn.request("GET", "/flood")
+        return servlet, self.conn.getresponse()
+
+    def test_backpressure(self) -> None:
+        """
+        Tests that a servlet writing faster than its client reads waits for it,
+        instead of queueing its body in memory
+        """
+        servlet, response = self.flood()
+        self.assertFalse(servlet.done.wait(1))
+        self.assertLess(servlet.written, FloodServlet.SIZE // 2)
+
+        self.assertEqual(len(response.read()), FloodServlet.SIZE)
+        self.assertTrue(servlet.done.wait(5))
+        self.assertIsNone(servlet.error)
+
+    def test_client_gone(self) -> None:
+        """
+        Tests that the writes of a servlet fail once its client is gone
+        """
+        servlet, response = self.flood()
+        self.assertEqual(len(response.read(len(BLOCK))), len(BLOCK))
+        self.conn.close()
+
+        self.assertTrue(servlet.done.wait(5))
+        self.assertIsInstance(servlet.error, OSError)
+        self.assertLess(servlet.written, FloodServlet.SIZE)
+
+
+class ExecutorSizeTest(unittest.TestCase):
+    """
+    Tests the size of the executor running the synchronous servlets
+    """
+
+    def setUp(self) -> None:
+        self.framework = FrameworkFactory.get_framework()
+        self.framework.start()
+        self.ipopo = install_ipopo(self.framework)
+        self.framework.install_bundle("pelix.http.basic_async").start()
+
+    def tearDown(self) -> None:
+        FrameworkFactory.delete_framework()
+
+    def test_executor_size(self) -> None:
+        """
+        Tests that the property bounds the synchronous servlets running at once
+        """
+        context = self.framework.get_bundle_context()
+        for size, threads in ((None, 5), (2, 2), ("3", 3), (0, 5), ("invalid", 5)):
+            with self.subTest(size=size):
+                properties: dict[str, Any] = {
+                    http.HTTP_SERVICE_ADDRESS: DEFAULT_HOST,
+                    http.HTTP_SERVICE_PORT: 0,
+                }
+                if size is not None:
+                    properties[http.HTTP_EXECUTOR_SIZE] = size
+                svc = self.ipopo.instantiate(http.FACTORY_HTTP_ASYNC, "test-executor", properties)
+                servlet = ThreadsServlet()
+                registration = context.register_service(
+                    http.HTTP_SERVLET, servlet, {http.HTTP_SERVLET_PATH: "/threads"}
+                )
+                try:
+                    port = svc.get_access()[1]
+                    statuses: list[int] = []
+
+                    def request(port: int = port, statuses: list[int] = statuses) -> None:
+                        conn = httplib.HTTPConnection(DEFAULT_HOST, port, timeout=10)
+                        try:
+                            conn.request("GET", "/threads")
+                            statuses.append(conn.getresponse().status)
+                        finally:
+                            conn.close()
+
+                    clients = [threading.Thread(target=request) for _ in range(8)]
+                    for client in clients:
+                        client.start()
+                    for client in clients:
+                        client.join()
+
+                    self.assertEqual(statuses, [200] * 8)
+                    self.assertEqual(len(servlet.threads), threads)
+                finally:
+                    registration.unregister()
+                    self.ipopo.kill("test-executor")
 
 
 # ------------------------------------------------------------------------------
