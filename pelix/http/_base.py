@@ -46,7 +46,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import pelix.remote
 from pelix import http, utilities
@@ -617,6 +617,9 @@ class AbstractHttpService(http.HTTPService):
     Transport-independent part of the Pelix HTTP service implementations.
     """
 
+    _restart_fields: ClassVar[dict[str, str]] = _RESTART_FIELDS
+    """ Property -> field of the properties of the implementation only read when it starts """
+
     def __init__(self) -> None:
         # Properties
         self._address = DEFAULT_BIND_ADDRESS
@@ -829,9 +832,9 @@ class AbstractHttpService(http.HTTPService):
         running server, except those only read when it starts
         """
         restart = []
-        for name in properties.keys() & _RESTART_FIELDS.keys():
+        for name in properties.keys() & self._restart_fields.keys():
             # Still served with the previous value: the component must not tell otherwise
-            setattr(self, _RESTART_FIELDS[name], old_properties.get(name))
+            setattr(self, self._restart_fields[name], old_properties.get(name))
             # A configuration from the shell gives "8080" for 8080, the text of a secret is a mask
             new, old = properties[name], old_properties.get(name)
             if new != old and (isinstance(new, Secret) or str(new) != str(old)):

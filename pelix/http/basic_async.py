@@ -40,7 +40,7 @@ import threading
 import traceback
 import urllib.parse
 from collections.abc import Callable, Coroutine
-from typing import IO, TYPE_CHECKING, Any, cast
+from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
 import aiohttp.client_exceptions
 import aiohttp.hdrs
@@ -51,6 +51,7 @@ from multidict import CIMultiDict
 import pelix.constants as fw_constants
 from pelix import http, utilities
 from pelix.http._base import (
+    _RESTART_FIELDS,
     DEFAULT_BIND_ADDRESS,
     HTTP_SERVICE_EXTRA,
     LOCALHOST_ADDRESS,
@@ -1047,6 +1048,9 @@ class AsyncHttpServiceImpl(AbstractHttpService):
     Asynchronous HTTP service component
     """
 
+    # The executor is created when the server starts
+    _restart_fields: ClassVar[dict[str, str]] = {**_RESTART_FIELDS, http.HTTP_EXECUTOR_SIZE: "_executor_size"}
+
     def __init__(self) -> None:
         super().__init__()
 
@@ -1065,6 +1069,8 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._executor_size: int = _DEFAULT_EXECUTOR_SIZE
         self._write_queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE
+        # Normalized size read by the requests, see _normalize_live_configuration
+        self._live_write_queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE
         # Open WebSockets, closed at stop: aiohttp waits for the end of a handler
         # which never ends by itself
         self._ws_responses: set[aiohttp.web.WebSocketResponse] = set()
@@ -1072,6 +1078,22 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         self._start_done_event: utilities.EventData[tuple[str, int]] = utilities.EventData()
         self._stop_event: asyncio.Event = asyncio.Event()
         self._stop_done_event: threading.Event = threading.Event()
+
+    def _normalize_live_configuration(self) -> None:
+        """
+        Also normalizes the size of the write queue, read by each synchronous servlet
+        """
+        super()._normalize_live_configuration()
+        try:
+            size = int(self._write_queue_size)
+        except (TypeError, ValueError):
+            size = 0
+        if size <= 0:
+            self.log(
+                logging.WARNING, "Invalid write queue size: using %d bytes", http.DEFAULT_WRITE_QUEUE_SIZE
+            )
+            size = http.DEFAULT_WRITE_QUEUE_SIZE
+        self._write_queue_size = self._live_write_queue_size = size
 
     @Validate
     def validate(self, context: "BundleContext") -> None:
@@ -1088,16 +1110,6 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         if self._executor_size <= 0:
             self.log(logging.WARNING, "Invalid executor size: using %d threads", _DEFAULT_EXECUTOR_SIZE)
             self._executor_size = _DEFAULT_EXECUTOR_SIZE
-
-        try:
-            self._write_queue_size = int(self._write_queue_size)
-        except (TypeError, ValueError):
-            self._write_queue_size = 0
-        if self._write_queue_size <= 0:
-            self.log(
-                logging.WARNING, "Invalid write queue size: using %d bytes", http.DEFAULT_WRITE_QUEUE_SIZE
-            )
-            self._write_queue_size = http.DEFAULT_WRITE_QUEUE_SIZE
 
         self.log(
             logging.INFO,
@@ -1444,7 +1456,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                                 request, path, prefix, content, remote, sessions
                             )
                             servlet_response = _SyncHTTPServletResponse(
-                                request, self._loop, self._write_queue_size
+                                request, self._loop, self._live_write_queue_size
                             )
 
                             # Copy the context here: unlike asyncio.to_thread, run_in_executor does not carry it

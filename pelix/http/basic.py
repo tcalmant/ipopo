@@ -39,11 +39,12 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer, ThreadingMixIn
-from typing import IO, TYPE_CHECKING, Any, cast
+from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
 import pelix.ipv6utils
 from pelix import http, utilities
 from pelix.http._base import (
+    _RESTART_FIELDS,
     DEFAULT_BIND_ADDRESS,
     DEFAULT_REQUEST_QUEUE_SIZE,
     HTTP_SERVICE_EXTRA,
@@ -789,6 +790,12 @@ class HttpServiceImpl(AbstractHttpService):
     """
     Basic HTTP service component
     """
+
+    # The listen backlog is given to the socket when the server starts
+    _restart_fields: ClassVar[dict[str, str]] = {
+        **_RESTART_FIELDS,
+        "pelix.http.request_queue_size": "_request_queue_size",
+    }
 
     def __init__(self) -> None:
         super().__init__()

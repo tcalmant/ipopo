@@ -590,6 +590,12 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
                 finally:
                     self.kill_server()
 
+        # The listen backlog can't change while the server runs
+        srv = self.instantiate_server(DEFAULT_HOST, 0)
+        with self.assertLogs(self.instance_name, "WARNING"):
+            self.ipopo.reconfigure(self.instance_name, {"pelix.http.request_queue_size": "invalid"})
+        self.assertEqual(srv._request_queue_size, 5)  # type: ignore[attr-defined]
+
     def testGetServlet(self) -> None:
         """
         Tests the get_servlet() method

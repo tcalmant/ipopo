@@ -487,6 +487,34 @@ class ExecutorSizeTest(unittest.TestCase):
                 finally:
                     self.ipopo.kill("test-queue")
 
+        # Updates of the running server, as strings from the shell: the size applies, not the executor's
+        svc = self.ipopo.instantiate(
+            http.FACTORY_HTTP_ASYNC,
+            "test-queue",
+            {http.HTTP_SERVICE_ADDRESS: DEFAULT_HOST, http.HTTP_SERVICE_PORT: 0},
+        )
+        registration = self.framework.get_bundle_context().register_service(
+            http.HTTP_SERVLET, ThreadsServlet(), {http.HTTP_SERVLET_PATH: "/threads"}
+        )
+        try:
+            for size, expected in (("2048", 2048), ("0", default), (-1, default), ("x", default)):
+                with self.subTest(update=size):
+                    self.ipopo.reconfigure("test-queue", {http.HTTP_WRITE_QUEUE_SIZE: size})
+                    self.assertEqual(svc._write_queue_size, expected)
+                    conn = httplib.HTTPConnection(DEFAULT_HOST, svc.get_access()[1], timeout=10)
+                    try:
+                        conn.request("GET", "/threads")
+                        self.assertEqual(conn.getresponse().status, 200)
+                    finally:
+                        conn.close()
+
+            with self.assertLogs("test-queue", "WARNING"):
+                self.ipopo.reconfigure("test-queue", {http.HTTP_EXECUTOR_SIZE: "1"})
+            self.assertEqual(svc._executor_size, 5)
+        finally:
+            registration.unregister()
+            self.ipopo.kill("test-queue")
+
     def test_executor_size(self) -> None:
         """
         Tests that the property bounds the synchronous servlets running at once

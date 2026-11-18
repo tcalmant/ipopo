@@ -386,11 +386,13 @@ Unreleased
 * Async HTTP service: once streamed, the writes of a synchronous servlet are
   queued for the event loop, which sends them while the servlet goes on, up to
   256 KiB by default (new `pelix.http.write_queue_size` property): the servlet
-  thread no longer waits for each write to be sent. A write
+  thread no longer waits for each write to be sent, and an update of the size
+  applies to the running server. A write
   failing in the event loop is reported by the next one, by `flush()` or when
   the servlet returns
 * Async HTTP service: the new `pelix.http.executor_size` property sets the
-  number of threads running the synchronous servlets (5 by default, as before)
+  number of threads running the synchronous servlets (5 by default, as before),
+  only read when the service starts
 * `AbstractHTTPServletResponse.send_file()` sends a part of a file; the basic
   HTTP service uses `socket.sendfile()` when the connection allows it, and
   copies blocks otherwise (TLS, files which aren't regular). The static files
@@ -398,7 +400,8 @@ Unreleased
 * Basic HTTP service: a client leaving while its answer is sent is logged as a
   debug line instead of two tracebacks
 * Basic HTTP service: the `pelix.http.request_queue_size` property (size of the
-  listen queue) is applied again: it was ignored since 3.2.2
+  listen queue) is applied again: it was ignored since 3.2.2. Like the port, an
+  update is only applied when the service starts again
 * `AbstractAsyncHTTPServletResponse.send_file()` sends a part of a file; the
   async HTTP service uses the `sendfile` system call when the connection allows
   it, and writes from a thread otherwise (TLS, chunked encoding)
