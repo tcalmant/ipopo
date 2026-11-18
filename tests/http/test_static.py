@@ -313,10 +313,12 @@ class _StaticServerTests:
 
     def test_no_index(self) -> None:
         """
-        An empty index refuses the requests on folders
+        An empty index refuses the requests on folders, without telling they exist
         """
         self.serve(**{http.HTTP_STATIC_INDEX: ""})
-        self.assertEqual(self.request("/static/")[0], 404)
+        for uri in ("/static/", "/static", "/static/sub", "/static/missing"):
+            with self.subTest(uri=uri):
+                self.assertEqual(self.request(uri)[0], 404)
         self.assertEqual(self.request("/static/index.html")[0], 200)
 
     def test_head(self) -> None:

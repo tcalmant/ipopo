@@ -510,12 +510,15 @@ class StaticFilesServlet:
         if descriptor == _FOLDER or (descriptor is not None and stat.S_ISDIR(os.fstat(descriptor).st_mode)):
             if descriptor != _FOLDER:
                 os.close(descriptor)
+            if not self._index:
+                # Like a missing file: a redirection would tell the folder exists
+                return _status(404, with_body)
             if not path.endswith("/"):
                 # Relative links of the index page must resolve inside the folder
                 return _Answer(301, {"Location": urllib.parse.quote(path + "/"), "Content-Length": 0})
 
-            descriptor = self._open([*segments, self._index]) if self._index else None
-            name = self._index or ""
+            descriptor = self._open([*segments, self._index])
+            name = self._index
             segments = [*segments, name]
             if descriptor == _FOLDER:
                 # The index is a folder
