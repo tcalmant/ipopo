@@ -48,10 +48,16 @@ pelix.http.executor_size        5         Number of threads running the
                                           synchronous servlets and the checks of
                                           passwords: it bounds the synchronous
                                           servlets handling a request at once
+pelix.http.write_queue_size     262144    Bytes a synchronous servlet streaming
+                                          its response can write ahead of the
+                                          event loop before waiting for it: it
+                                          bounds the memory held for a slow
+                                          client
 =============================== ========= ========================================
 
 .. versionadded:: 3.3.0
    ``pelix.http.executor_size``: the executor had 5 threads.
+   ``pelix.http.write_queue_size``.
 
 .. versionadded:: 3.2.3
    ``pelix.http.case_sensitive_paths``.
@@ -151,6 +157,17 @@ Asynchronous Servlet service
 To use the whiteboard pattern, an asynchronous servlet can be registered as a
 service providing the ``pelix.http.servlet.async`` specification.
 It must also have a valid ``pelix.http.path.async`` property, or it will be ignored.
+
+A service providing both the ``pelix.http.servlet`` and the
+``pelix.http.servlet.async`` specifications is handled as an asynchronous
+servlet on the paths of its ``pelix.http.path`` property too: its
+``do_async_<VERB>`` coroutines answer in the event loop, and its ``do_<VERB>``
+methods answer the verbs it only has in synchronous form. The synchronous HTTP
+service only uses its ``do_<VERB>`` methods.
+
+.. versionchanged:: 3.3.0
+   A service providing both specifications was synchronous on the paths of
+   ``pelix.http.path``.
 
 Like for synchronous servlets, the binding methods described below have a
 ``parameters`` argument, which represents a set of properties of the server,

@@ -395,6 +395,65 @@ class StreamedSyncResponseTest(unittest.TestCase):
         self.assertLess(servlet.written, FloodServlet.SIZE)
 
 
+class DualServlet:
+    """
+    Servlet providing both specifications, with a coroutine for GET only
+    """
+
+    async def do_async_GET(
+        self, request: http.AbstractAsyncHTTPServletRequest, response: http.AbstractAsyncHTTPServletResponse
+    ) -> None:
+        await response.send_content(200, "async", "text/plain")
+
+    def do_GET(
+        self, request: http.AbstractHTTPServletRequest, response: http.AbstractHTTPServletResponse
+    ) -> None:
+        response.send_content(200, "sync", "text/plain")
+
+    def do_POST(
+        self, request: http.AbstractHTTPServletRequest, response: http.AbstractHTTPServletResponse
+    ) -> None:
+        response.send_content(200, "sync", "text/plain")
+
+
+class DualServletTest(unittest.TestCase):
+    """
+    Tests a servlet providing both specifications on the synchronous path property
+    """
+
+    def setUp(self) -> None:
+        self.framework = FrameworkFactory.get_framework()
+        self.framework.start()
+        ipopo = install_ipopo(self.framework)
+        self.framework.install_bundle("pelix.http.basic_async").start()
+        self.svc = instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-dual", DEFAULT_HOST, 0)
+        self.framework.get_bundle_context().register_service(
+            [http.HTTP_SERVLET, http.HTTP_SERVLET_ASYNC], DualServlet(), {http.HTTP_SERVLET_PATH: "/dual"}
+        )
+
+    def tearDown(self) -> None:
+        FrameworkFactory.delete_framework()
+
+    def test_dispatch(self) -> None:
+        """
+        The coroutines answer when they exist, the synchronous methods otherwise
+        """
+        servlet = self.svc.get_servlet("/dual")
+        assert servlet is not None
+        self.assertEqual(servlet[3], http.ServletType.ASYNC)
+        port = self.svc.get_access()[1]
+        for method, body in (("GET", b"async"), ("POST", b"sync")):
+            with self.subTest(method=method):
+                conn = httplib.HTTPConnection(DEFAULT_HOST, port, timeout=10)
+                try:
+                    conn.request(method, "/dual", body=b"" if method == "POST" else None)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), body)
+                finally:
+                    conn.close()
+
+
 class ExecutorSizeTest(unittest.TestCase):
     """
     Tests the size of the executor running the synchronous servlets
@@ -408,6 +467,25 @@ class ExecutorSizeTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         FrameworkFactory.delete_framework()
+
+    def test_write_queue_size(self) -> None:
+        """
+        Tests the normalization of the size of the write queue
+        """
+        default = http.DEFAULT_WRITE_QUEUE_SIZE
+        for size, expected in ((None, default), (1024, 1024), ("2048", 2048), (0, default), ("x", default)):
+            with self.subTest(size=size):
+                properties: dict[str, Any] = {
+                    http.HTTP_SERVICE_ADDRESS: DEFAULT_HOST,
+                    http.HTTP_SERVICE_PORT: 0,
+                }
+                if size is not None:
+                    properties[http.HTTP_WRITE_QUEUE_SIZE] = size
+                svc = self.ipopo.instantiate(http.FACTORY_HTTP_ASYNC, "test-queue", properties)
+                try:
+                    self.assertEqual(svc._write_queue_size, expected)
+                finally:
+                    self.ipopo.kill("test-queue")
 
     def test_executor_size(self) -> None:
         """

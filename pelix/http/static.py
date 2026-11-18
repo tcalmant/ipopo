@@ -28,7 +28,6 @@ documents...) and a component factory to configure it with properties.
     limitations under the License.
 """
 
-import asyncio
 import datetime
 import email.utils
 import http.client as http_client
@@ -460,9 +459,10 @@ class StaticFilesServlet:
         """
         path = request.get_path()
         headers = {name: await request.get_header(name) for name in _REQUEST_HEADERS}
-        # Opening and checking the file can block (network file systems...):
-        # out of the event loop, as aiohttp's FileResponse does
-        answer = await asyncio.to_thread(self._resolve, path, request.get_sub_path(), headers.get, with_body)
+        # Opened in the event loop: a thread round trip per request costs more
+        # than the open and stat of a local file (it blocks the loop on a slow
+        # network file system, unlike aiohttp's FileResponse)
+        answer = self._resolve(path, request.get_sub_path(), headers.get, with_body)
         try:
             await self._start_async(response, answer)
             if answer.file is not None:

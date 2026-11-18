@@ -385,7 +385,8 @@ Unreleased
   and only announced one of them
 * Async HTTP service: once streamed, the writes of a synchronous servlet are
   queued for the event loop, which sends them while the servlet goes on, up to
-  256 KiB: the servlet thread no longer waits for each write to be sent. A write
+  256 KiB by default (new `pelix.http.write_queue_size` property): the servlet
+  thread no longer waits for each write to be sent. A write
   failing in the event loop is reported by the next one, by `flush()` or when
   the servlet returns
 * Async HTTP service: the new `pelix.http.executor_size` property sets the
@@ -401,9 +402,13 @@ Unreleased
 * `AbstractAsyncHTTPServletResponse.send_file()` sends a part of a file; the
   async HTTP service uses the `sendfile` system call when the connection allows
   it, and writes from a thread otherwise (TLS, chunked encoding)
-* The static files component is also an asynchronous servlet, registered with
-  `pelix.http.path.async`: on the async HTTP service, it sends the files from
-  the event loop with `send_file()`, without holding a thread of the service
+* Async HTTP service: a service providing both the synchronous and the
+  asynchronous servlet specifications is handled as an asynchronous servlet on
+  the paths of `pelix.http.path` too, its synchronous methods answering the
+  verbs it has no coroutine for
+* The static files component is also an asynchronous servlet: on the async HTTP
+  service, it opens the files and sends them from the event loop with
+  `send_file()`, without holding a thread of the service
 
 ### Services
 

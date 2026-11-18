@@ -54,6 +54,7 @@ __version__ = ".".join(str(x) for x in __version_info__)
 __docformat__ = "restructuredtext en"
 
 __all__ = [
+    "DEFAULT_WRITE_QUEUE_SIZE",
     "FACTORY_HTTP_ASYNC",
     "FACTORY_HTTP_AUTH_BASIC",
     "FACTORY_HTTP_BASIC",
@@ -104,6 +105,7 @@ __all__ = [
     "HTTP_USES_SSL",
     "HTTP_WEBSOCKET_HANDLER",
     "HTTP_WEBSOCKET_PATH",
+    "HTTP_WRITE_QUEUE_SIZE",
     "JSON_CONTENT_TYPES",
     "PARAM_ADDRESS",
     "PARAM_ASYNC",
@@ -236,6 +238,21 @@ different resources. Setting this property to False restores the folding of
 earlier versions, in which they were the same one: it is provided only to give
 an existing deployment time to spell its paths as it registers them.
 """
+
+# ... bytes a synchronous servlet streaming on the asynchronous server can write ahead
+HTTP_WRITE_QUEUE_SIZE = "pelix.http.write_queue_size"
+"""
+Bytes a synchronous servlet streaming its response on the asynchronous HTTP
+service can write ahead of the event loop before waiting for it (integer,
+256 KiB by default).
+
+A round trip between the servlet thread and the event loop per write costs
+more than the write itself: the queue spares it, and its size bounds the
+memory held for a slow client.
+"""
+
+DEFAULT_WRITE_QUEUE_SIZE = 256 * 1024
+""" Default value of :data:`HTTP_WRITE_QUEUE_SIZE` """
 
 # ... threads of the asynchronous server running the synchronous servlets
 HTTP_EXECUTOR_SIZE = "pelix.http.executor_size"

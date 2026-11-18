@@ -379,8 +379,8 @@ Property                        Default    Description
 =============================== ========== ======================================
 pelix.http.path                 (none)     Path of the servlet
 pelix.http.path.async           (none)     Path of the servlet as an asynchronous
-                                           servlet: only the asynchronous HTTP
-                                           service handles it
+                                           servlet only: the synchronous HTTP
+                                           service ignores it
 pelix.http.static.root          (none)     Folder to serve. The component is not
                                            valid without it
 pelix.http.static.index         index.html File served for a request on a folder.
@@ -441,13 +441,16 @@ variants is never served stale. The answers then carry a
 ``Vary: Accept-Encoding`` header, and each variant has its own entity tag.
 The servlet never compresses a file itself.
 
-Files are sent by blocks, as they are stored. On the asynchronous HTTP service,
-the servlet registered with ``pelix.http.path.async`` opens the file in a thread
-then lets the event loop send it with the ``sendfile`` system call
+The component is both a synchronous and an asynchronous servlet, so
+``pelix.http.path`` is enough on both HTTP services. On the asynchronous one,
+it opens the file in the event loop (a file system that is slow to open files,
+like a network one, delays the other requests meanwhile) then lets the loop send
+it with the ``sendfile`` system call
 (:meth:`~pelix.http.AbstractAsyncHTTPServletResponse.send_file`), without
-copying it and without holding a thread of the service; with
-``pelix.http.path`` it runs as any synchronous servlet. Set only one of the two
-paths: if both name the same path, the synchronous servlet is kept.
+copying it and without holding a thread of the service. On the synchronous one,
+the file is sent the same way from the thread of the request
+(:meth:`~pelix.http.AbstractHTTPServletResponse.send_file`). Both fall back to
+blocks copied by Python when ``sendfile`` can't be used, as over TLS.
 
 The responses carry a strong
 ``ETag``, built from the modification time in nanoseconds and the size of the

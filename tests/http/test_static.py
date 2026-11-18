@@ -623,18 +623,10 @@ class AsyncStaticTest(_StaticServerTests, unittest.TestCase):
     # Its responses to the synchronous servlets copy the files by blocks
     uses_sendfile = False
 
-
-@unittest.skipUnless(HAS_AIOHTTP, "aiohttp not installed")
-class NativeAsyncStaticTest(AsyncStaticTest):
-    """
-    Static files on the async HTTP service, with the asynchronous servlet
-    """
-
-    path_property = http.HTTP_SERVLET_ASYNC_PATH
-
-    def test_not_on_sync_path(self) -> None:
+    def test_servlet_type(self) -> None:
         """
-        The asynchronous servlet is only registered on its own path property
+        The component provides both servlet specifications: the async service
+        runs it as an asynchronous servlet, whichever path property is used
         """
         self.serve()
         context = self.framework.get_bundle_context()
@@ -643,6 +635,15 @@ class NativeAsyncStaticTest(AsyncStaticTest):
         servlet = context.get_service(reference).get_servlet("/static/index.html")
         assert servlet is not None
         self.assertEqual(servlet[3], http.ServletType.ASYNC)
+
+
+@unittest.skipUnless(HAS_AIOHTTP, "aiohttp not installed")
+class NativeAsyncStaticTest(AsyncStaticTest):
+    """
+    Static files on the async HTTP service, with the asynchronous servlet
+    """
+
+    path_property = http.HTTP_SERVLET_ASYNC_PATH
 
 
 @unittest.skipUnless(HAS_AIOHTTP, "aiohttp not installed")

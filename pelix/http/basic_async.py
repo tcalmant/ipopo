@@ -261,31 +261,31 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
     answers keep their computed Content-Length and an error page can still
     replace them. From that size, or on ``flush()``, the response is streamed from
     the servlet thread through the event loop: the next writes are queued for the
-    loop, which sends them while the servlet goes on, up to ``_PIPELINE_SIZE``
-    bytes waiting in the queue.
+    loop, which sends them while the servlet goes on, up to the write queue
+    size of the service (``pelix.http.write_queue_size``) waiting in the queue.
     """
 
     _STREAM_THRESHOLD = 64 * 1024
     """ Size of the buffered body before streaming it: the size aiohttp itself buffers before draining """
 
-    _PIPELINE_SIZE = 256 * 1024
-    """
-    Bytes the servlet can write ahead of the event loop before waiting for it:
-    a round trip per write between the threads costs more than the write itself,
-    and this bounds the memory held for a slow client
-    """
-
     _WAIT_STEP = 0.5
     """ Seconds between two checks of the end of the request while waiting for the event loop """
 
-    def __init__(self, request: aiohttp.web.Request, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        request: aiohttp.web.Request,
+        loop: asyncio.AbstractEventLoop,
+        queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE,
+    ) -> None:
         """
         Sets up the response helper
 
         :param request: The aiohttp Request object
         :param loop: The asyncio event loop
+        :param queue_size: Bytes the servlet can write ahead of the event loop
         """
         self._request = request
+        self._queue_size = queue_size
         self._loop = loop
         self._headers: CIMultiDict[str] = CIMultiDict()
         self._headers_set: bool = False
@@ -476,7 +476,7 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
             raise OSError("The response has already been sent")
 
         with self._condition:
-            self._wait(lambda: self._pending_size < self._PIPELINE_SIZE)
+            self._wait(lambda: self._pending_size < self._queue_size)
             self._pending.append(data)
             self._pending_size += len(data)
             if self._draining:
@@ -519,7 +519,7 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
                     self._pending.popleft()
                     before = self._pending_size
                     self._pending_size -= len(data)
-                    if before >= self._PIPELINE_SIZE // 2 > self._pending_size:
+                    if before >= self._queue_size // 2 > self._pending_size:
                         # Wake the servlet once half of the queue is sent, not on each write
                         self._condition.notify_all()
         except BaseException as ex:
@@ -1041,6 +1041,7 @@ class WSSession(http.WebSocketSession):
 @Requires("_cors_handler", http.CorsHandler, optional=True)
 @Requires("_http_authenticators", http.HttpAuthenticator, aggregate=True, optional=True)
 @Property("_executor_size", http.HTTP_EXECUTOR_SIZE, _DEFAULT_EXECUTOR_SIZE)
+@Property("_write_queue_size", http.HTTP_WRITE_QUEUE_SIZE, http.DEFAULT_WRITE_QUEUE_SIZE)
 class AsyncHttpServiceImpl(AbstractHttpService):
     """
     Asynchronous HTTP service component
@@ -1063,6 +1064,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         self._thread: threading.Thread | None = None
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._executor_size: int = _DEFAULT_EXECUTOR_SIZE
+        self._write_queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE
         # Open WebSockets, closed at stop: aiohttp waits for the end of a handler
         # which never ends by itself
         self._ws_responses: set[aiohttp.web.WebSocketResponse] = set()
@@ -1086,6 +1088,16 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         if self._executor_size <= 0:
             self.log(logging.WARNING, "Invalid executor size: using %d threads", _DEFAULT_EXECUTOR_SIZE)
             self._executor_size = _DEFAULT_EXECUTOR_SIZE
+
+        try:
+            self._write_queue_size = int(self._write_queue_size)
+        except (TypeError, ValueError):
+            self._write_queue_size = 0
+        if self._write_queue_size <= 0:
+            self.log(
+                logging.WARNING, "Invalid write queue size: using %d bytes", http.DEFAULT_WRITE_QUEUE_SIZE
+            )
+            self._write_queue_size = http.DEFAULT_WRITE_QUEUE_SIZE
 
         self.log(
             logging.INFO,
@@ -1415,7 +1427,8 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                             await handler_method(servlet_request, servlet_response)
                             return servlet_response.to_aiohttp_response()
 
-                        case http.ServletType.SYNC if hasattr(servlet, sync_name):
+                        # Also the methods an asynchronous servlet only has in synchronous form
+                        case http.ServletType.SYNC | http.ServletType.ASYNC if hasattr(servlet, sync_name):
                             # Read the request content
                             # FIXME: find a better way to handle the content, wrapping the request
                             #        in a file-like object
@@ -1430,7 +1443,9 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                             servlet_request = _SyncHTTPServletRequest(
                                 request, path, prefix, content, remote, sessions
                             )
-                            servlet_response = _SyncHTTPServletResponse(request, self._loop)
+                            servlet_response = _SyncHTTPServletResponse(
+                                request, self._loop, self._write_queue_size
+                            )
 
                             # Copy the context here: unlike asyncio.to_thread, run_in_executor does not carry it
                             handler_method = getattr(servlet, sync_name)
@@ -1644,8 +1659,10 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         """
         spec = cast(list[str], service_reference.get_property(fw_constants.OBJECTCLASS))
         if http.HTTP_SERVLET in spec:
-            # Servlet bound
+            # Servlet bound: when it also provides the asynchronous specification,
+            # its coroutines run in the event loop, sparing a thread per request
             sync_servlet = service
+            sync_type = http.ServletType.ASYNC if http.HTTP_SERVLET_ASYNC in spec else http.ServletType.SYNC
             paths = service_reference.get_property(http.HTTP_SERVLET_PATH)
             if utilities.is_string(paths):
                 # Register the servlet to a single path
@@ -1653,7 +1670,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                     paths,
                     sync_servlet,
                     self._get_servlet_parameters(service_reference),
-                    http.ServletType.SYNC,
+                    sync_type,
                 )
             elif isinstance(paths, (list, tuple)):
                 # Register the servlet to multiple paths
@@ -1662,7 +1679,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                         path,
                         sync_servlet,
                         self._get_servlet_parameters(service_reference),
-                        http.ServletType.SYNC,
+                        sync_type,
                     )
 
         # No else here: a service could implement both specifications
