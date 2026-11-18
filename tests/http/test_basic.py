@@ -540,9 +540,12 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
         """
         Test server information methods
         """
-        # Given a valid address
+        # Given a valid address and a port free right now: a fixed port fails
+        # when another process (or a parallel test run) holds it
         address = "127.0.0.1"
-        port = 8090
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((address, 0))
+            port = probe.getsockname()[1]
 
         self.kill_server()
         http_svc = self.instantiate_server(address, port)
