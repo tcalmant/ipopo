@@ -101,6 +101,45 @@ jobs:
           file: coverage.xml
           format: cobertura
 
+  test-freethreaded:
+    # The free-threaded build of the latest Python is a target. grpcio (RSA),
+    # pycares (XMPP) and bcrypt have no free-threaded wheels yet, and zeroconf
+    # 0.153 enables the GIL when it is imported: their extras are left out and
+    # their tests skip
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+          python-version: "3.15t"
+
+      - name: Install dependencies
+        run: >-
+          uv sync --python "3.15t" --locked
+          --extra aiohttp --extra MQTT --extra Redis --extra yaml --extra ZooKeeper
+
+      - name: Start test infrastructure
+        run: |
+          sh ./tests-infra/mqtt/prepare.sh
+          docker compose -f tests-infra/compose.yaml up -d
+          sh ./tests-infra/xmpp/docker_register_users.sh
+
+      # An extension module without free-threading support enables the GIL
+      # when it is imported, with a mere warning: check it stays off
+      - name: Check the GIL stays disabled
+        run: >-
+          uv run --no-sync python -c "import sys, aiohttp, paho.mqtt.client, redis, yaml, kazoo,
+          pelix.framework, pelix.ipopo.core, pelix.http.basic, pelix.http.basic_async;
+          assert not sys._is_gil_enabled(), 'GIL enabled'"
+
+      - name: Run unit tests
+        run: uv run --no-sync python -m pytest tests
+
   test-windows:
     # Run the latest Python only: this job checks the differences between
     # Linux and Windows. Versions coverage is Linux-only.

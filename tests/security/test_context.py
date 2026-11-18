@@ -9,6 +9,7 @@ get_current_subject() and run_as().
 
 import asyncio
 import contextvars
+import sys
 import threading
 import unittest
 
@@ -79,7 +80,9 @@ class PropagationTest(unittest.TestCase):
     def test_a_bare_thread_starts_anonymous(self) -> None:
         """
         A new thread starts with an empty context, so code crossing that boundary copies
-        it explicitly. Stated as a test, because the failure is silent otherwise
+        it explicitly. Stated as a test, because the failure is silent otherwise.
+        Free-threaded builds set sys.flags.thread_inherit_context by default: their
+        threads start with a copy of the context of their creator instead
         """
         seen: list[Subject] = []
 
@@ -88,7 +91,7 @@ class PropagationTest(unittest.TestCase):
             thread.start()
             thread.join()
 
-        self.assertIs(seen[0], ANONYMOUS)
+        self.assertIs(seen[0], ALICE if sys.flags.thread_inherit_context else ANONYMOUS)
 
     def test_a_thread_running_a_copied_context_carries_it(self) -> None:
         """

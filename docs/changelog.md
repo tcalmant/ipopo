@@ -10,6 +10,9 @@ Unreleased
 
 ### Project
 
+* The free-threaded build of Python 3.15 (3.15t) is a target: CI runs the tests
+  on it, without the RSA, XMPP and zeroconf extras (no free-threaded wheels of
+  grpcio, pycares and bcrypt yet, zeroconf enables the GIL)
 * Dropped support for Python 3.10, which reached its end of life: iPOPO now
   requires Python 3.11 or newer. Use iPOPO 3.2.x with Python 3.10
 * Removed the `tomli` dependency, replaced by the standard `tomllib`
