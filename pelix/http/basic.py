@@ -82,6 +82,10 @@ __docformat__ = "restructuredtext en"
 # Kept for backward compatibility: those constants are now defined in _base
 __all__ = ["DEFAULT_BIND_ADDRESS", "HTTP_SERVICE_EXTRA", "LOCALHOST_ADDRESS", "HttpServiceImpl"]
 
+# Seconds given to the requests being handled to end when the server stops,
+# before their connections are cut
+_STOP_GRACE = 5.0
+
 # ------------------------------------------------------------------------------
 
 
@@ -309,6 +313,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
     # Override the default HTTP version
     default_request_version = "HTTP/1.0"
 
+    # True while waiting for a request line: the stop of the server cuts such
+    # a connection at once instead of waiting for the socket timeout
+    idle = True
+
     def __init__(self, http_svc: AbstractHttpService, *args: Any, **kwargs: Any) -> None:
         """
         Sets up the request handler (called for each request)
@@ -337,13 +345,43 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if timeout is not None:
             self.connection.settimeout(timeout)
 
+        if isinstance(self.server, _HttpServerFamily):
+            self.server.track(self)
+
+    def finish(self) -> None:
+        """
+        Ends the handling of the connection
+        """
+        try:
+            super().finish()
+        finally:
+            if isinstance(self.server, _HttpServerFamily):
+                self.server.untrack(self)
+
+    def handle_one_request(self) -> None:
+        """
+        Waits for a request line, then handles the request
+        """
+        self.idle = True
+        super().handle_one_request()
+
+        # Idle again before the flag is read, so that the stop either cuts
+        # this connection or is seen here, never neither
+        self.idle = True
+        if isinstance(self.server, _HttpServerFamily) and self.server.stopping:
+            # No keep-alive while stopping, whatever the servlet asked for
+            self.close_connection = True
+
     def parse_request(self) -> bool:
         """
         Parses the request line and headers, refusing a request which declares
-        both a Transfer-Encoding and a Content-Length (RFC 9112, section 6.1)
+        both a Transfer-Encoding and a Content-Length (RFC 9112, section 6.1).
+        Called once the request line has been read: the connection is not idle
+        any more, the stop of the server waits for its request
 
         :return: True if the request can be handled
         """
+        self.idle = False
         if not super().parse_request():
             return False
 
@@ -456,8 +494,17 @@ class _RequestHandler(BaseHTTPRequestHandler):
             """
             No servlet for this request
             """
-            # Don't tell an unauthenticated client which paths exist
-            if self._authenticate(routing) is not None:
+            # Don't tell an unauthenticated client which paths exist, not even
+            # with the 503 of a stop
+            if self._authenticate(routing) is None:
+                return
+
+            if servlet is None and isinstance(self.server, _HttpServerFamily) and self.server.stopping:
+                # The servlet may be gone because the server stops: the client
+                # must not take it for an unknown path. The flag is read after
+                # the lookup, and set before the servlets are unregistered
+                self.send_unavailable_response()
+            else:
                 self.send_no_servlet_response(routing.path)
 
         return not_found
@@ -517,6 +564,16 @@ class _RequestHandler(BaseHTTPRequestHandler):
         # Use the helper to send the error page
         response = _HTTPServletResponse(self)
         response.send_content(404, self._service.make_not_found_page(path))
+
+    def send_unavailable_response(self) -> None:
+        """
+        Response sent to a request which came too late, as the server stops:
+        it has not been handled and can be sent again, after the restart
+        """
+        # The connection header also ends the connection
+        response = _HTTPServletResponse(self)
+        response.set_header("Connection", "close")
+        response.send_content(503, "<html><body><h1>Service Unavailable</h1></body></html>")
 
     def send_preflight_response(self, headers: dict[str, str] | None) -> None:
         """
@@ -651,6 +708,13 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         :param request_queue_size: The size of the request queue (clients waiting for treatment)
         :param logger: An optional logger, in case of ignored error
         """
+        # Set when the server stops: a missing servlet is then a late request
+        self.stopping = False
+
+        # The connections being handled, with the thread of each
+        self._handlers: dict[BaseHTTPRequestHandler, threading.Thread] = {}
+        self._handlers_changed = threading.Condition()
+
         # Determine the address family
         addr_info = socket.getaddrinfo(server_address[0], server_address[1], 0, 0, socket.SOL_TCP)
 
@@ -696,6 +760,77 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
             # Use the local host name in case of error, like CPython does
             self.server_name = socket.gethostname()
 
+    def server_close(self) -> None:
+        """
+        Closes the listening socket. Unlike ThreadingMixIn, it does not join
+        the request threads: that has no limit, and the thread of a servlet
+        which stops the server would join itself. See wait_handlers()
+        """
+        HTTPServer.server_close(self)
+
+    def track(self, handler: BaseHTTPRequestHandler) -> None:
+        """
+        Registers a connection, from the thread which handles it
+        """
+        with self._handlers_changed:
+            self._handlers[handler] = threading.current_thread()
+
+    def untrack(self, handler: BaseHTTPRequestHandler) -> None:
+        """
+        Forgets a connection which has ended
+        """
+        with self._handlers_changed:
+            self._handlers.pop(handler, None)
+            self._handlers_changed.notify_all()
+
+    def _other_handlers(self) -> list[BaseHTTPRequestHandler]:
+        """
+        Lists the connections handled by other threads than the current one: a
+        servlet which stops the server must not wait for itself
+        """
+        with self._handlers_changed:
+            me = threading.current_thread()
+            return [handler for handler, thread in self._handlers.items() if thread is not me]
+
+    @staticmethod
+    def _cut(handler: BaseHTTPRequestHandler) -> None:
+        """
+        Shuts a connection down, which wakes up its thread
+        """
+        try:
+            # Not SSLSocket.shutdown: it drops the TLS object, which a thread
+            # still in its handshake would then fail on with an AttributeError
+            socket.socket.shutdown(handler.connection, socket.SHUT_RDWR)
+        except OSError:
+            # Already closed by the client
+            pass
+
+    def cut_idle_connections(self) -> None:
+        """
+        Cuts the connections which have not sent a request line: they are not
+        requests to wait for
+        """
+        for handler in self._other_handlers():
+            if getattr(handler, "idle", False):
+                self._cut(handler)
+
+    def wait_handlers(self, timeout: float) -> int:
+        """
+        Waits for the requests being handled to end, then cuts the connections
+        of those which are still running
+
+        :param timeout: Seconds to wait
+        :return: The number of connections which had to be cut
+        """
+        with self._handlers_changed:
+            self._handlers_changed.wait_for(lambda: not self._other_handlers(), timeout)
+
+        remaining = self._other_handlers()
+        for handler in remaining:
+            self._cut(handler)
+
+        return len(remaining)
+
     def process_request_thread(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
     ) -> None:
@@ -734,8 +869,10 @@ class HttpServiceImpl(AbstractHttpService):
         self._servlets_services: list[http.Servlet] = []
 
         # Server control
-        self._server: HTTPServer | None = None
+        self._server: _HttpServerFamily | None = None
         self._thread: threading.Thread | None = None
+        # Kept at validation: the socket is closed before the servlets are told
+        self._access: tuple[str, int] | None = None
 
     def _check_servlet_type(self, servlet_type: http.ServletType) -> None:
         """
@@ -802,11 +939,8 @@ class HttpServiceImpl(AbstractHttpService):
         """
         Retrieves the (address, port) tuple to access the server
         """
-        assert self._server is not None
-        sock_info = self._server.socket.getsockname()
-
-        # Only keep the address and the port information
-        return sock_info[0], sock_info[1]
+        assert self._access is not None
+        return self._access
 
     @Validate
     def validate(self, _: "BundleContext") -> None:
@@ -861,6 +995,9 @@ class HttpServiceImpl(AbstractHttpService):
 
         # Property update (if port was 0)
         self._port = self._server.server_port
+        # Only keep the address and the port information
+        sock_info = self._server.socket.getsockname()
+        self._access = (sock_info[0], sock_info[1])
 
         # Run it in a separate thread
         self._thread = threading.Thread(
@@ -886,8 +1023,11 @@ class HttpServiceImpl(AbstractHttpService):
         """
         Component invalidation
         """
-        # Refuse new registrations and notify the bound servlets
-        self._unregister_all_servlets()
+        server = self._server
+        if server is not None:
+            # From now on, a request which finds no servlet is a late request,
+            # not an unknown path. Set before the servlets are unregistered
+            server.stopping = True
 
         self.log(
             logging.INFO,
@@ -896,9 +1036,9 @@ class HttpServiceImpl(AbstractHttpService):
             self._port,
         )
 
-        # Shutdown server (if active)
-        if self._server is not None:
-            self._server.shutdown()
+        if server is not None:
+            # No more connection to accept
+            server.shutdown()
 
             # Wait for the thread to stop...
             self.log(
@@ -911,8 +1051,23 @@ class HttpServiceImpl(AbstractHttpService):
             if self._thread is not None:
                 self._thread.join(2)
 
-            # Close the server
-            self._server.server_close()
+            # New clients are refused, instead of waiting in the queue
+            server.socket.close()
+            server.cut_idle_connections()
+
+        try:
+            # Refuse new registrations and notify the bound servlets, which
+            # end their streams: waiting for the streams first would never end
+            self._unregister_all_servlets()
+        finally:
+            if server is not None:
+                # The requests being handled can end, up to a limit
+                cut = server.wait_handlers(_STOP_GRACE)
+                if cut:
+                    self.log(logging.WARNING, "Cut %d connection(s) still running at the stop", cut)
+
+                # Close the server
+                server.server_close()
 
         self.log(
             logging.INFO,

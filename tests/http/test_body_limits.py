@@ -666,9 +666,9 @@ class RequestThreadsTest(unittest.TestCase):
 
     def test_threads_are_tracked(self) -> None:
         """
-        The server must use the bookkeeping of ThreadingMixIn, else
-        server_close() can neither wait for nor account for the requests being
-        handled
+        The server must use the bookkeeping of ThreadingMixIn: the request
+        threads are accounted for there, even if server_close() does not join
+        them (see wait_handlers())
         """
         port = self.service.get_access()[1]
         server = cast(Any, self.service)._server

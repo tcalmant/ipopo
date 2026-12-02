@@ -10,9 +10,12 @@ import http.client as httplib
 import logging
 import shutil
 import socket
+import ssl
 import sys
+import threading
 import unittest
 from typing import Any
+from unittest import mock
 
 from pelix import http
 from pelix.framework import Framework, FrameworkFactory
@@ -124,7 +127,7 @@ class BasicHTTPSTest(unittest.TestCase):
         self.ipopo = install_ipopo(self.framework)
 
         # Install HTTP service
-        install_bundle(self.framework, self.http_bundle)
+        self.http_module = install_bundle(self.framework, self.http_bundle)
 
         # Install test bundle
         self.servlets = install_bundle(self.framework, "tests.http.servlets_bundle")
@@ -188,6 +191,41 @@ class BasicHTTPSTest(unittest.TestCase):
         port = srv.get_access()[1]
         with socket.create_connection((DEFAULT_HOST, port)):
             self.assertEqual(get_https_code(port=port), 404, "Received something other than a 404")
+
+    def testIdleClientDoesNotDelayStop(self) -> None:
+        """
+        A client which never starts the TLS handshake does not delay the stop
+        """
+        if self.http_factory != http.FACTORY_HTTP_BASIC:
+            self.skipTest("Only the basic HTTP service cuts the idle connections")
+
+        srv = self.instantiate_server(cert_file="server.crt", key_file="server.key")
+        port = srv.get_access()[1]
+        stopper = threading.Thread(target=self.kill_server)
+        with socket.create_connection((DEFAULT_HOST, port)) as idle:
+            self.assertEqual(get_https_code(port=port), 404, "Received something other than a 404")
+            # The cut must not go through SSLSocket.shutdown, which drops the
+            # TLS object a handshaking thread would then fail on
+            tls_shutdowns: list[int] = []
+            original = ssl.SSLSocket.shutdown
+
+            def spy(sock: ssl.SSLSocket, how: int) -> None:
+                # The server also uses SHUT_WR itself, once a request is served
+                if how == socket.SHUT_RDWR:
+                    tls_shutdowns.append(how)
+
+                original(sock, how)
+
+            with (
+                mock.patch.object(self.http_module, "_STOP_GRACE", 30, create=True),
+                mock.patch.object(ssl.SSLSocket, "shutdown", spy),
+            ):
+                stopper.start()
+                stopper.join(10)
+
+            self.assertEqual([], tls_shutdowns)
+            self.assertFalse(stopper.is_alive(), "The server did not stop")
+            self.assertEqual(b"", idle.recv(1))
 
 
 # ------------------------------------------------------------------------------

@@ -360,6 +360,11 @@ Unreleased
   address of its host name, like the basic one. It listened on each address of
   the name (`::1` and `127.0.0.1` for `localhost`), on a different port each,
   and only announced one of them
+* Basic HTTP service: while it stops, a request which finds no servlet gets a
+  503 error and not a 404. The stop no longer accepts connections, cuts the
+  ones which sent nothing, tells the servlets that they are unbound, then
+  waits up to 5 seconds for the running requests. A servlet can stop the
+  service which runs it
 
 ### Services
 
