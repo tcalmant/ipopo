@@ -191,7 +191,7 @@ class RedisDiscovery(pelix.remote.RemoteServiceExportEndpointListener):
             "pelix/remote/services/*": self._handle_endpoint_event,
         }
 
-        self._pubsub = cast(redis.client.PubSub, self._redis.pubsub())
+        self._pubsub = self._redis.pubsub()
         self._pubsub.psubscribe(**{f"{keyspace}:{pattern}": handler for pattern, handler in patterns.items()})
 
         # Start the event thread

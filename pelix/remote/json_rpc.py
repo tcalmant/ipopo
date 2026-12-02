@@ -244,11 +244,11 @@ class JsonRpcServiceExporter(commons.AbstractRpcServiceExporter):
 
 
 # jsonrpclib doesn't follow the signatures of the xmlrpc.client stubs
-class _JsonRpcTransport(LimitedTransportMixIn, jsonrpclib.jsonrpc.Transport):  # ty: ignore[invalid-method-override]
+class _JsonRpcTransport(LimitedTransportMixIn, jsonrpclib.jsonrpc.Transport):  # ty: ignore[incompatible-method-override]
     pass
 
 
-class _JsonRpcSafeTransport(LimitedTransportMixIn, jsonrpclib.jsonrpc.SafeTransport):  # ty: ignore[invalid-method-override]
+class _JsonRpcSafeTransport(LimitedTransportMixIn, jsonrpclib.jsonrpc.SafeTransport):  # ty: ignore[incompatible-method-override]
     pass
 
 

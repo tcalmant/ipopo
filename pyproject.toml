@@ -94,9 +94,11 @@ include = ["tests/**"]
 [tool.ty.overrides.rules]
 invalid-assignment = "ignore"
 invalid-argument-type = "ignore"
-invalid-method-override = "ignore"
-unresolved-attribute = "ignore"
-call-non-callable = "ignore"
+incompatible-method-override = "ignore"
+lost-keyword-for-regular-parameter = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
+not-callable = "ignore"
 unused-type-ignore-comment = "ignore"
 
 [tool.ty.src]

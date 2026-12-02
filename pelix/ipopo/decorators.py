@@ -159,7 +159,7 @@ def get_method_description(method: Callable[..., Any]) -> str:
     :raise AttributeError: Given object has no __name__ attribute
     """
     # Let it raise an AttributeError if the method has no __name__ attribute
-    method_name = method.__name__  # ty: ignore[unresolved-attribute]
+    method_name = method.__name__  # ty: ignore[missing-attribute]
     try:
         try:
             line_no = inspect.getsourcelines(method)[1]

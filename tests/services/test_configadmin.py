@@ -2117,6 +2117,12 @@ class _RecordingFactory(services.IManagedServiceFactory):
         """
         self.configurations: dict[str, Any] = {}
 
+    def get_name(self) -> str:
+        """
+        Returns the name of the factory
+        """
+        return "recording-factory"
+
     def updated(self, pid: str, properties: dict[str, Any] | None) -> None:
         """
         Called by the ConfigurationAdmin service

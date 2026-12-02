@@ -840,7 +840,7 @@ def _compared_value(secret: Secret[_T]) -> _T:
     :param secret: A secret
     :return: Its value
     """
-    return secret._Secret__value  # ty: ignore[unresolved-attribute]
+    return secret._Secret__value  # ty: ignore[missing-attribute]
 
 
 def to_secret(value: _T | Secret[_T] | None, owner: str | None = None) -> Secret[_T] | None:
