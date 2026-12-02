@@ -114,7 +114,7 @@ class XMPPBotClient(ClientXMPP):
             ctx.verify_mode = ssl.CERT_REQUIRED
         return ctx
 
-    def connect(  # type: ignore[override] # ty: ignore[invalid-method-override]
+    def connect(  # type: ignore[override] # ty: ignore[incompatible-method-override]
         self,
         host: str,
         port: int = 5222,
