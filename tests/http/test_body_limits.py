@@ -719,8 +719,8 @@ class RequestThreadsTest(unittest.TestCase):
         # The flag of the server is applied, whatever its value...
         self.assertIs(thread.daemon, server.daemon_threads)
 
-        # ... and its value is the one which lets server_close() wait for the
-        # requests being handled
+        # ... and its value keeps the interpreter alive until the requests
+        # being handled end
         self.assertFalse(thread.daemon, "The request threads must not be daemons")
 
     def test_no_thread_left_after_shutdown(self) -> None:
@@ -735,6 +735,13 @@ class RequestThreadsTest(unittest.TestCase):
                 self.assertTrue(sock.recv(4096), "No answer from the server")
 
         self.ipopo.kill("test-http-threads")
+
+        # The stop returns once the handlers are untracked, which is before
+        # the thread ends (socketserver.process_request_thread calls
+        # shutdown_request() after finish_request()): join, with a limit
+        for thread in threading.enumerate():
+            if thread.name.startswith(THREAD_NAME_PREFIX):
+                thread.join(10)
 
         self.assertListEqual(list_request_threads(), [], "A request thread is still alive")
 
