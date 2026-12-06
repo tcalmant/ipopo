@@ -492,6 +492,15 @@ Unreleased
   `manipulate()`, see `DependencyHandler`. The proxy of `@RequiresBroadcast` now calls the
   services without holding any lock, on a copy of the bound services: a service may wait for
   another thread injecting a service in the caller component
+* A killed component no longer leaves its provided service registered: the
+  `@Provides` handler unregisters it once all handlers are stopped, in case a
+  callback run during the kill (e.g. `@Validate` re-entered from `@Invalidate`
+  or from the unbinding of a stopped dependency) registered it again
+* The `@Provides` handler no longer leaves the service of an invalid component
+  registered, nor registers it twice, when the component is invalidated (and
+  possibly validated again) by a listener of its own registration, e.g. the
+  `@Bind` of a consumer. Likewise, a component validated again by a listener
+  of its service unregistration now registers it anew
 
 ### Shell
 
