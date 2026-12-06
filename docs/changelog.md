@@ -512,6 +512,13 @@ Unreleased
   handlers locks, held while components are killed or started.
   The read methods can see the intermediate states of an ongoing change (e.g. a component
   `INVALID` before its start, or briefly absent while a handler factory is removed)
+* Added the "Threads and Component Callbacks" reference card: the locks held
+  during a component callback, the three known deadlocks (an iPOPO call in a
+  callback while another thread mutates, a cycle in the dependency graph, a
+  property field set from another thread) and the risky patterns, with their
+  alternatives. The tests have a lock order recorder (`tests/lock_order.py`)
+  which reports the cycles in the order the threads acquire the Pelix locks,
+  even without a deadlock
 
 ### Shell
 

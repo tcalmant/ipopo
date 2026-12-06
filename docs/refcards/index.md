@@ -11,6 +11,7 @@ services
 state_store
 ipopo
 ipopo_decorators
+ipopo_threading
 ipopo_configadmin
 init_config
 log

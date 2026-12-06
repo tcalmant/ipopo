@@ -66,6 +66,10 @@ removes a required dependency that its ``@Invalidate`` brings back is validated
 a second time at most, then stays ``INVALID`` with a warning until the next
 event.
 
+The callbacks run in the thread which caused the change, with the lock of the
+component held: see :ref:`refcard_ipopo_threading` for what they can safely do
+when several threads use the framework.
+
 Why a component is not valid
 ****************************
 
