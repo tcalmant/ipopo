@@ -30,7 +30,7 @@ import inspect
 import re
 import uuid
 from collections.abc import Callable, Iterable
-from re import Pattern
+from re import Match, Pattern
 from typing import Any
 
 from pelix.http import AbstractHTTPServletRequest, AbstractHTTPServletResponse, Servlet
@@ -53,6 +53,7 @@ __all__ = [
     "HttpDelete",
     "HttpGet",
     "HttpHead",
+    "HttpPatch",
     "HttpPost",
     "HttpPut",
     "RestDispatcher",
@@ -219,6 +220,18 @@ class HttpDelete(Http):
         super().__init__(route, methods=["DELETE"])
 
 
+class HttpPatch(Http):
+    """
+    Decorates a method handling PATCH requests
+    """
+
+    def __init__(self, route: str) -> None:
+        """
+        :param route: Path handled by the method (beginning with a '/')
+        """
+        super().__init__(route, methods=["PATCH"])
+
+
 # ------------------------------------------------------------------------------
 
 
@@ -274,26 +287,31 @@ class RestDispatcher(Servlet):
         """
         self._rest_dispatch(request, response)
 
-    def _rest_dispatch(
-        self, request: AbstractHTTPServletRequest, response: AbstractHTTPServletResponse
-    ) -> None:
+    def do_PATCH(self, request: AbstractHTTPServletRequest, response: AbstractHTTPServletResponse) -> None:
         """
-        Dispatches the request
-
-        :param request: Request bean
-        :param response: Response bean
+        Handles a PATCH request
         """
-        # Extract request information
-        http_verb = request.get_command()
-        sub_path = request.get_sub_path()
+        self._rest_dispatch(request, response)
 
-        # Find the best matching method, according to the number of
-        # readable arguments
+    def do_OPTIONS(self, request: AbstractHTTPServletRequest, response: AbstractHTTPServletResponse) -> None:
+        """
+        Handles an OPTIONS request (the CORS preflight requests are answered by the server)
+        """
+        self._rest_dispatch(request, response)
+
+    def __find_route(
+        self, http_verb: str, sub_path: str
+    ) -> tuple[Callable[..., None], dict[str, Callable[[str], Any] | None], Match[str]] | None:
+        """
+        Finds the best method to handle a request, according to the number of
+        readable arguments
+
+        :param http_verb: HTTP verb of the request
+        :param sub_path: Request path, relative to the servlet
+        :return: A (method, argument converters, path match) tuple, or None
+        """
         max_valid_args = -1
-        best_method: Callable[..., None] | None = None
-        best_args = None
-        best_match = None
-
+        best = None
         for route, method in self.__routes.get(http_verb, {}).items():
             # Parse the request path
             match = route.match(sub_path)
@@ -331,17 +349,50 @@ class RestDispatcher(Servlet):
             if nb_valid_args > max_valid_args:
                 # Found a better match
                 max_valid_args = nb_valid_args
-                best_method = method
-                best_args = method_args
-                best_match = match
+                best = method, method_args, match
 
+        return best
+
+    def _rest_dispatch(
+        self, request: AbstractHTTPServletRequest, response: AbstractHTTPServletResponse
+    ) -> None:
+        """
+        Dispatches the request
+
+        :param request: Request bean
+        :param response: Response bean
+        """
+        # Extract request information
+        http_verb = request.get_command()
+        sub_path = request.get_sub_path()
+
+        found = self.__find_route(http_verb, sub_path)
+        if found is None and http_verb == "HEAD":
+            # An explicit HEAD route wins, else HEAD is a GET without body (RFC 9110, 9.3.2)
+            found = self.__find_route("GET", sub_path)
+
+        best_method, best_args, best_match = found or (None, None, None)
         if best_method is None:
-            # No match: return a 404 plain text error
-            response.send_content(
-                404,
-                f"No method to handle path {sub_path}",
-                "text/plain",
-            )
+            allowed = {verb for verb in self.__routes if self.__find_route(verb, sub_path)}
+            if not allowed:
+                # No match: return a 404 plain text error
+                response.send_content(
+                    404,
+                    f"No method to handle path {sub_path}",
+                    "text/plain",
+                )
+                return
+
+            # The path is handled, but not with this verb (RFC 9110, 15.5.6)
+            if "GET" in allowed:
+                allowed.add("HEAD")
+            allowed.add("OPTIONS")
+            response.set_header("Allow", ", ".join(sorted(allowed)))
+            if http_verb == "OPTIONS":
+                response.set_response(204)
+                response.end_headers()
+            else:
+                response.send_content(405, f"Method {http_verb} not allowed on {sub_path}", "text/plain")
         else:
             # Found a method
             # ... convert arguments
