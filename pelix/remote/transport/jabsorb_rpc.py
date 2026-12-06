@@ -36,12 +36,21 @@ import pelix.http
 import pelix.remote
 from pelix.framework import BundleContext
 from pelix.internals.registry import ServiceReference
-from pelix.ipopo.decorators import ComponentFactory, Invalidate, Property, Provides, Requires, Validate
+from pelix.ipopo.decorators import (
+    ComponentFactory,
+    Invalidate,
+    Property,
+    Provides,
+    Requires,
+    RequiresBest,
+    Validate,
+)
 from pelix.misc import jabsorb
 from pelix.remote import security
 from pelix.remote.beans import ImportEndpoint
 from pelix.remote.json_rpc import make_client_transport
 from pelix.remote.transport import commons
+from pelix.remote.transport.http_client import ClientGetter, HttpClient, HttpClientUser
 from pelix.security import SecurityError
 from pelix.utilities import to_str
 
@@ -284,7 +293,14 @@ class _ServiceCallProxy:
     Service call proxy
     """
 
-    def __init__(self, name: str, url: str, limits: commons.ClientLimits, headers: dict[str, str]) -> None:
+    def __init__(
+        self,
+        name: str,
+        url: str,
+        limits: commons.ClientLimits,
+        headers: dict[str, str],
+        client: ClientGetter | None = None,
+    ) -> None:
         """
         Sets up the call proxy
 
@@ -292,11 +308,13 @@ class _ServiceCallProxy:
         :param url: End point URL
         :param limits: Limits of the calls
         :param headers: Authentication headers
+        :param client: Gives the HTTP client to use at the time of a call
         """
         self.__name = name
         self.__url = url
         self.__limits = limits
         self.__headers = headers
+        self.__client = client
 
     def __getattr__(self, name: str) -> Any:
         """
@@ -308,7 +326,9 @@ class _ServiceCallProxy:
         # it means sending a request before retrieving a result
         proxy = jsonrpclib.ServerProxy(
             self.__url,
-            transport=make_client_transport(self.__url, self.__limits, self.__headers),
+            transport=make_client_transport(
+                self.__url, self.__limits, self.__headers, self.__client() if self.__client else None
+            ),
         )
 
         def wrapped_call(*args: Any, **kwargs: Any) -> Any:
@@ -338,7 +358,8 @@ class _ServiceCallProxy:
     pelix.remote.PROP_REMOTE_CONFIGS_SUPPORTED,
     (JABSORB_CONFIG, "jabsorb-rpc"),
 )
-class JabsorbRpcServiceImporter(commons.AbstractRpcServiceImporter):
+@RequiresBest("_http_client", HttpClient, optional=True)
+class JabsorbRpcServiceImporter(commons.AbstractRpcServiceImporter, HttpClientUser):
     """
     JABSORB-RPC Remote Services importer
     """
@@ -379,7 +400,9 @@ class JabsorbRpcServiceImporter(commons.AbstractRpcServiceImporter):
         headers = security.get_auth_headers(
             self._context, "remote.jabsorbrpc", access_url, endpoint.properties
         )
-        return _ServiceCallProxy(name, access_url, commons.get_client_limits(self._context), headers)
+        return _ServiceCallProxy(
+            name, access_url, commons.get_client_limits(self._context), headers, self._get_http_client
+        )
 
     def clear_service_proxy(self, endpoint: ImportEndpoint) -> None:
         """

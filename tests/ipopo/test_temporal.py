@@ -6,7 +6,9 @@ Tests the iPOPO @Provides decorator.
 :author: Thomas Calmant
 """
 
+import asyncio
 import random
+import threading
 import time
 import unittest
 from typing import Any
@@ -233,6 +235,137 @@ class TemporalTest(unittest.TestCase):
         # Check state
         self.assertListEqual([IPopoEvent.INVALIDATED, IPopoEvent.UNBOUND], consumer.states)
         consumer.reset()
+
+
+class TemporalWaitTest(unittest.IsolatedAsyncioTestCase):
+    """
+    Tests the asynchronous wait of the proxy, __pelix_wait__()
+    """
+
+    async def test_wait(self) -> None:
+        from pelix.ipopo.handlers.temporal import TemporalException, _TemporalProxy
+
+        service = object()
+        loop = asyncio.get_running_loop()
+        for name, arrival, timeout in (
+            ("already there", lambda proxy: proxy.set_service(service), 1.0),
+            ("from the loop", lambda proxy: loop.call_later(0.02, proxy.set_service, service), 1.0),
+            (
+                "from a thread",
+                lambda proxy: threading.Timer(0.02, proxy.set_service, (service,)).start(),
+                1.0,
+            ),
+            ("never, given timeout", None, 0.05),
+            ("never, proxy timeout", None, None),
+        ):
+            with self.subTest(name):
+                proxy = _TemporalProxy(0.05)
+                if arrival is None:
+                    start = loop.time()
+                    with self.assertRaises(TemporalException):
+                        await proxy.__pelix_wait__(timeout)
+                    self.assertGreaterEqual(loop.time() - start, 0.04)
+                else:
+                    arrival(proxy)
+                    self.assertIs(await proxy.__pelix_wait__(timeout), service)
+
+    async def test_reserved_name(self) -> None:
+        """
+        A service attribute named __pelix_wait__ is hidden by the proxy, the others are forwarded
+        """
+        from pelix.ipopo.handlers.temporal import _TemporalProxy
+
+        class Service:
+            def __pelix_wait__(self) -> str:
+                return "service"
+
+            def hello(self) -> str:
+                return "hello"
+
+        service = Service()
+        proxy = _TemporalProxy(0.05)
+        proxy.set_service(service)
+        self.assertIs(await proxy.__pelix_wait__(), service)
+        self.assertEqual(proxy.hello(), "hello")
+
+
+class TemporalLoopModeTest(unittest.IsolatedAsyncioTestCase):
+    """
+    Tests the unbind timer without threads (pelix.threads.available set to false)
+    """
+
+    async def asyncSetUp(self) -> None:
+        import pelix.constants
+        from pelix.framework import create_framework
+        from pelix.ipopo.constants import use_ipopo
+        from pelix.ipopo.decorators import ComponentFactory
+
+        self.framework = create_framework(
+            ("pelix.ipopo.core",), {pelix.constants.PROP_THREADS_AVAILABLE: "false"}
+        )
+        self.framework.start()
+        self.context = self.framework.get_bundle_context()
+
+        @ComponentFactory("loop-temporal")
+        @Temporal("_svc", "loop.temporal", timeout=0.1)
+        class Consumer:
+            _svc: Any
+
+        self.events: list[int] = []
+        self.invalidated = asyncio.Event()
+        threads: list[threading.Thread] = []
+
+        class Listener:
+            def handle_ipopo_event(_, event: IPopoEvent) -> None:
+                if event.get_component_name() == "consumer":
+                    self.events.append(event.get_kind())
+                    threads.append(threading.current_thread())
+                    if event.get_kind() == IPopoEvent.INVALIDATED:
+                        self.invalidated.set()
+
+        self.threads = threads
+        with use_ipopo(self.context) as ipopo:
+            ipopo.add_listener(Listener())
+            ipopo.register_factory(self.context, Consumer)
+            ipopo.instantiate("loop-temporal", "consumer")
+
+    async def asyncTearDown(self) -> None:
+        FrameworkFactory.delete_framework()
+
+    async def test_unbind_after_the_delay(self) -> None:
+        reg = self.context.register_service("loop.temporal", object(), {})
+        reg.unregister()
+        self.assertNotIn(IPopoEvent.INVALIDATED, self.events)
+        await asyncio.wait_for(self.invalidated.wait(), 2)
+        # Invalidated by a callback of this loop, in this thread
+        self.assertIs(self.threads[-1], threading.current_thread())
+
+    async def test_replacement_before_the_deadline(self) -> None:
+        reg = self.context.register_service("loop.temporal", object(), {})
+        reg.unregister()
+        self.context.register_service("loop.temporal", object(), {})
+        # The cancelled timer must not fire: wait past its deadline
+        await asyncio.sleep(0.2)
+        self.assertNotIn(IPopoEvent.INVALIDATED, self.events)
+
+    async def test_start_without_loop(self) -> None:
+        """
+        Instantiated outside of a loop, the component can't start its dependency: iPOPO logs
+        the error of the handler, and the component stays invalid
+        """
+        from pelix.ipopo.constants import use_ipopo
+        from pelix.ipopo.instance import StoredInstance
+
+        def instantiate() -> int:
+            with use_ipopo(self.context) as ipopo:
+                ipopo.instantiate("loop-temporal", "outside")
+                self.context.register_service("loop.temporal", object(), {})
+                return ipopo.get_instance_details("outside")["state"]
+
+        with self.assertLogs("InstanceManager-outside", "ERROR") as logs:
+            state = await asyncio.to_thread(instantiate)
+        self.assertEqual(state, StoredInstance.INVALID)
+        self.assertIn("must be started from its event loop", "\n".join(logs.output))
 
 
 class TemporalConfigurationTest(unittest.TestCase):

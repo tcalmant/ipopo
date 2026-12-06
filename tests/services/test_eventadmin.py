@@ -6,6 +6,7 @@ Tests the EventAdmin service
 :author: Thomas Calmant
 """
 
+import asyncio
 import random
 import threading
 import time
@@ -127,6 +128,41 @@ class EventAdminTest(unittest.TestCase):
         # Stop the framework
         pelix.framework.FrameworkFactory.delete_framework(self.framework)
         self.framework = None  # type: ignore
+
+    def testPostOnTheLoopWhenThreadsAreDisabled(self) -> None:
+        """
+        pelix.threads.available set to "false": post() delivers on the event loop which
+        started EventAdmin
+        """
+        pelix.framework.FrameworkFactory.delete_framework(self.framework)
+        threads: list[threading.Thread] = []
+
+        async def post() -> None:
+            # Started from the loop: its thread pool is bound to it
+            self.framework = pelix.framework.create_framework(
+                ("pelix.ipopo.core", "pelix.services.eventadmin"),
+                {pelix.constants.PROP_THREADS_AVAILABLE: "false"},
+            )
+            self.framework.start()
+            context = self.framework.get_bundle_context()
+            with use_ipopo(context) as ipopo:
+                self.eventadmin = ipopo.instantiate(pelix.services.FACTORY_EVENT_ADMIN, "evtadmin", {})
+            handler, _ = self._register_handler("/loop")
+            delivered = asyncio.Event()
+
+            def handle(topic: str, props: dict[str, Any]) -> None:
+                threads.append(threading.current_thread())
+                delivered.set()
+
+            handler.handle_event = handle
+            self.eventadmin.post("/loop", {})
+            self.assertEqual(threads, [])
+            await asyncio.wait_for(delivered.wait(), 1)
+            # Stopped from the loop too, as it is bound to it
+            self.framework.stop()
+
+        asyncio.run(post())
+        self.assertEqual(threads, [threading.current_thread()])
 
     def assertDictContains(
         self, subset: dict[str, Any], tested: dict[str, Any] | None, msg: Any = None

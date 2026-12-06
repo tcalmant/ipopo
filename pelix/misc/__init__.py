@@ -26,9 +26,9 @@ Pelix miscellaneous modules
 """
 
 import logging
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from types import TracebackType
-from typing import Any, Protocol, Self, TypeAlias
+from typing import Any, Protocol, Self, TypeAlias, runtime_checkable
 
 from pelix.constants import Specification
 from pelix.framework import Bundle
@@ -47,6 +47,7 @@ __all__ = [
     "LOG_SERVICE",
     "PROPERTY_LOG_LEVEL",
     "PROPERTY_LOG_MAX_ENTRIES",
+    "AsyncLogStream",
     "LogEntry",
     "LogListener",
     "LogReader",
@@ -194,6 +195,29 @@ class LogStream(Protocol):
     def close(self) -> None:
         """
         Stops the stream: it doesn't receive new entries
+        """
+        ...
+
+
+@runtime_checkable
+class AsyncLogStream(Protocol):
+    """
+    The asynchronous side of a :class:`LogStream`, for a consumer on an event loop,
+    as in a Pyodide page: it waits for the entries without blocking that loop.
+
+    The streams given by the log reader of Pelix provide it: check with
+    ``isinstance(stream, AsyncLogStream)``.
+    """
+
+    async def get_async(self, timeout: float | None = None) -> LogEntry | None:
+        """
+        Returns the next entry, or None on timeout or when the stream is closed and drained
+        """
+        ...
+
+    def __aiter__(self) -> AsyncIterator[LogEntry]:
+        """
+        Iterates over the entries, until the stream is closed and drained
         """
         ...
 

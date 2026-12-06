@@ -25,6 +25,7 @@ Implementation of the OSGi LogService, based on Python standard logging
     limitations under the License.
 """
 
+import asyncio
 import collections
 import datetime
 import logging
@@ -32,17 +33,19 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from types import ModuleType
 from typing import Any, Self, cast
 
 from pelix.constants import ActivatorProto, BundleActivator
 from pelix.framework import Bundle, BundleContext
 from pelix.internals.registry import ServiceReference, ServiceRegistration
+from pelix.internals.waiters import LoopWaiters
 from pelix.misc import (
     LOG_SERVICE,
     PROPERTY_LOG_LEVEL,
     PROPERTY_LOG_MAX_ENTRIES,
+    AsyncLogStream,
     LogEntry,
     LogListener,
     LogReader,
@@ -266,7 +269,7 @@ class LogEntryImpl(LogEntry):
         return record
 
 
-class LogStreamImpl(LogStream):
+class LogStreamImpl(LogStream, AsyncLogStream):
     """
     Thread-safe bounded buffer of log entries, filled by the log reader
     """
@@ -281,6 +284,7 @@ class LogStreamImpl(LogStream):
         self.__cond = threading.Condition()
         self.__queue = collections.deque[LogEntry](history, maxlen=max(1, max_size))
         self.__closed = False
+        self.__waiters = LoopWaiters()
 
     def __iter__(self) -> Iterator[LogEntry]:
         return self
@@ -304,6 +308,7 @@ class LogStreamImpl(LogStream):
         with self.__cond:
             self.__queue.append(entry)
             self.__cond.notify()
+        self.__waiters.notify_all()
 
     def get(self, timeout: float | None = None) -> LogEntry | None:
         """
@@ -321,6 +326,28 @@ class LogStreamImpl(LogStream):
         with self.__cond:
             self.__closed = True
             self.__cond.notify_all()
+        self.__waiters.notify_all()
+
+    async def get_async(self, timeout: float | None = None) -> LogEntry | None:
+        """
+        Returns the next entry, or None on timeout or when the stream is closed and drained,
+        without blocking the event loop of the caller
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        while True:
+            remaining = None if deadline is None else max(deadline - loop.time(), 0)
+            await self.__waiters.wait_for(lambda: bool(self.__queue) or self.__closed, remaining)
+            with self.__cond:
+                if self.__queue:
+                    return self.__queue.popleft()
+                if self.__closed or (deadline is not None and loop.time() >= deadline):
+                    return None
+            # Another consumer took the entry: wait for the next one
+
+    async def __aiter__(self) -> AsyncIterator[LogEntry]:
+        while (entry := await self.get_async()) is not None:
+            yield entry
 
 
 class LogReaderImpl(LogReader):

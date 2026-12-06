@@ -94,6 +94,21 @@ must be closed (``with`` block or :meth:`~LogStream.close`).
 .. autoclass:: LogStream
    :members: get, close
 
+A coroutine on an event loop (a component task, a Pyodide page) reads the
+stream without blocking that loop through its asynchronous side,
+:class:`AsyncLogStream`, provided by the streams of the Pelix log reader:
+
+.. code-block:: python
+
+   stream = reader.stream()
+   if isinstance(stream, AsyncLogStream):
+       async for entry in stream:  # ends when the stream is closed
+           send(entry)
+       # or: entry = await stream.get_async(timeout=5)  (None on timeout)
+
+.. autoclass:: AsyncLogStream
+   :members: get_async
+
 
 .. note:: ``LogEntry`` is a read-only bean which can't be un-marshalled by
    Pelix Remote Services transport providers. As a consequence, it is not

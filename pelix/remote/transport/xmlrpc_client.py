@@ -32,6 +32,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from pelix.remote.transport.commons import ClientLimits, read_response
+from pelix.remote.transport.http_client import HttpClient, HttpClientTransport, StdlibHttpClient
 
 # ------------------------------------------------------------------------------
 
@@ -79,7 +80,7 @@ class _XmlRpcSafeTransport(LimitedTransportMixIn, xmlrpclib.SafeTransport):
 
 
 def make_client_transport(
-    url: str, limits: ClientLimits, headers: Mapping[str, str] | None = None
+    url: str, limits: ClientLimits, headers: Mapping[str, str] | None = None, client: HttpClient | None = None
 ) -> xmlrpclib.Transport:
     """
     Prepares the transport of an XML-RPC server proxy, applying the client limits
@@ -87,8 +88,14 @@ def make_client_transport(
     :param url: URL of the server
     :param limits: The client limits
     :param headers: Headers to add to the requests (see :func:`pelix.remote.security.get_auth_headers`)
+    :param client: The HTTP client to use; None or the one of the standard library for the
+                   transport of ``xmlrpc.client``
     :return: A transport for the ``ServerProxy`` of ``xmlrpc.client``
     """
+    if client is not None and type(client) is not StdlibHttpClient:
+        # Exact type: a subclass registered as a service has its own behavior to apply
+        return HttpClientTransport(url, client, limits, headers)
+
     # The proxies ignore their own headers argument when given a transport
     transport_class = _XmlRpcSafeTransport if url.lower().startswith("https:") else _XmlRpcTransport
     return transport_class(limits, headers=list((headers or {}).items()))

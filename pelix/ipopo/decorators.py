@@ -28,7 +28,7 @@ Defines the iPOPO decorators classes to manipulate component factory classes
 import inspect
 import logging
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from typing import (
     Any,
     Generic,
@@ -55,6 +55,7 @@ UpdateT = TypeVar("UpdateT", bound=Callable[[Any, Any, ServiceReference[Any], di
 ContextCallbackT = TypeVar("ContextCallbackT", bound=Callable[[Any, BundleContext], None])
 ModifiedT = TypeVar("ModifiedT", bound=Callable[[Any, dict[str, Any], dict[str, Any]], None])
 # Keeps the exact type of the method decorated by @ErrorHandler
+TaskT = TypeVar("TaskT", bound=Callable[[Any, Callable[[], Awaitable[bool]]], Coroutine[Any, Any, None]])
 ErrorHandlerT = TypeVar("ErrorHandlerT", bound=Callable[[Any, BaseException, str], bool | None])
 RegistrationT = TypeVar("RegistrationT", bound=Callable[[Any, ServiceReference[Any]], None])
 
@@ -71,6 +72,7 @@ __all__ = [
     "Bind",
     "BindField",
     "ComponentFactory",
+    "ComponentTask",
     "ErrorHandler",
     "FactoryManipulationError",
     "HiddenProperty",
@@ -278,6 +280,25 @@ def _ipopo_setup_callback(cls: type[Any], context: FactoryContext) -> None:
     # Update the factory context
     context.callbacks.clear()
     context.callbacks.update(callbacks)
+
+
+def _ipopo_setup_task(cls: type[Any], context: FactoryContext) -> None:
+    """
+    Sets up the task handler for the task method declared by the class
+    itself, which replaces the inherited one, if any
+
+    :param cls: The class to handle
+    :param context: The factory class context, its inherited handlers merged
+    :raise FactoryManipulationError: The class declares more than one task
+    """
+    names = [
+        name for name, member in vars(cls).items() if getattr(member, constants.IPOPO_METHOD_TASK, False)
+    ]
+    if len(names) > 1:
+        raise FactoryManipulationError(f"{cls.__name__} declares more than one @ComponentTask: {names}")
+    elif names:
+        # Called by name: an undecorated override in a child class runs instead
+        context.set_handler(constants.HANDLER_COMPONENT_TASK, {"method": names[0]})
 
 
 def _ipopo_setup_field_callback(cls, context):
@@ -603,6 +624,8 @@ class ComponentFactory:
             # Find callbacks
             _ipopo_setup_callback(factory_class, context)
             _ipopo_setup_field_callback(factory_class, context)
+
+            _ipopo_setup_task(factory_class, context)
 
             # Store the factory context in its field
             setattr(factory_class, constants.IPOPO_FACTORY_CONTEXT, context)
@@ -1628,6 +1651,13 @@ class Temporal(Requires):
     hold and blocks until a new service is injected or until the timeout is
     reached. In the latter case, a ``TemporalException`` is raised.
 
+    A coroutine on an event loop (a component task, a Pyodide page) waits for
+    the service without blocking that loop with
+    ``service = await self._hello.__pelix_wait__(timeout)``: it gives the service,
+    or raises a ``TemporalException`` after ``timeout`` seconds (by default, the
+    timeout of the dependency). The proxy keeps this name for itself: an
+    attribute of the service with that exact name is hidden.
+
     :Handler ID: :py:const:`pelix.ipopo.constants.HANDLER_TEMPORAL`
 
     :Example:
@@ -1797,6 +1827,66 @@ class RequiresConfiguration:
         )
 
         return clazz
+
+
+# ------------------------------------------------------------------------------
+
+
+def ComponentTask(method: TaskT) -> TaskT:
+    """
+    The ``@ComponentTask`` decorator declares the ``async def`` method of the
+    component which is run as its task, on the loop of an
+    :class:`~pelix.ipopo.runners.AsyncRunner` service.
+
+    The task starts once the dependencies of the component are injected. The
+    component stays invalid until the task calls the ``ready`` function it is
+    given, or returns. The task can go on after that: it is cancelled, without
+    waiting for its end, when the component is invalidated or killed. A task
+    which raises an exception makes its component erroneous.
+
+    The next task of a component with the same name starts only once the
+    previous one has ended, clean up included.
+
+    A component has one task: a class can't decorate two methods. A task
+    declared by a child class replaces the one of its parent, and a child
+    excluding the ``ipopo.task`` handler doesn't inherit the task of its
+    parent. The task method is called by its name: an override in a child
+    class, decorated or not, is the one which runs.
+
+    It requires the ``pelix.ipopo.handlers.task`` bundle to be installed,
+    else the components of the decorated factory stay in the waiting list.
+
+    :Handler ID: :py:const:`pelix.ipopo.constants.HANDLER_COMPONENT_TASK`
+
+    :Example:
+
+      .. code-block:: python
+
+          @ComponentFactory()
+          @Provides("sample.session")
+          class Bar:
+              @ComponentTask
+              async def _run(self, ready):
+                  session = await open_session()
+                  try:
+                      # The service is registered once the validation is over
+                      await ready()
+                      await session.read_forever()
+                  finally:
+                      # Runs after the invalidation, without the dependencies
+                      await session.close()
+
+    :param method: The ``async def method(self, ready)`` to run
+    :return: The decorated method
+    :raise TypeError: The decorated element is not a coroutine function
+                      accepting (self, ready)
+    """
+    if not inspect.iscoroutinefunction(method):
+        raise TypeError("@ComponentTask can only be applied on 'async def' methods")
+
+    validate_method_arity(method, "ready")
+    setattr(method, constants.IPOPO_METHOD_TASK, True)
+    return method
 
 
 # ------------------------------------------------------------------------------

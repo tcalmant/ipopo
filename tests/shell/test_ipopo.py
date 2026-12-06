@@ -13,7 +13,7 @@ from typing import Any
 import pelix.framework
 import pelix.shell
 from pelix.ipopo.constants import use_ipopo
-from pelix.ipopo.decorators import ComponentFactory, Requires
+from pelix.ipopo.decorators import ComponentFactory, ComponentTask, Requires
 from pelix.shell import beans
 
 # ------------------------------------------------------------------------------
@@ -156,6 +156,34 @@ class IPopoShellTest(unittest.TestCase):
         for command in ("factory", "instance"):
             output = self._run_command("{0} <unknown>", command)
             self.assertIn("error", output.lower())
+
+    def testWaitingReasons(self) -> None:
+        """
+        Tests the reasons given by the activation handlers in the instance details
+        """
+        context = self.framework.get_bundle_context()
+        context.install_bundle("pelix.ipopo.handlers.task").start()
+
+        class Task:
+            @ComponentTask
+            async def run(self, ready: Any) -> None:
+                await ready()
+
+        # Component name -> expected reasons (none, no section)
+        cases: dict[str, list[str]] = {"shell-task": ["no runner service"], "shell-no-task": []}
+        with use_ipopo(context) as ipopo:
+            ipopo.register_factory(context, ComponentFactory("shell-task-factory")(Task))
+            ipopo.register_factory(context, ComponentFactory("shell-no-task-factory")(type("NoTask", (), {})))
+            for name, reasons in cases.items():
+                with self.subTest(name=name):
+                    ipopo.instantiate(f"{name}-factory", name)
+                    output = self._run_command("instance {0}", name)
+                    if reasons:
+                        self.assertIn(
+                            "Waiting for:\n" + "".join(f"\t{reason}\n" for reason in reasons), output
+                        )
+                    else:
+                        self.assertNotIn("Waiting for:", output)
 
     def testLifeCycle(self) -> None:
         """

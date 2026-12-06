@@ -46,6 +46,7 @@ __all__ = [
     "ARG_BUNDLE_CONTEXT",
     "ARG_COMPONENT_CONTEXT",
     "ARG_PROPERTIES",
+    "HANDLER_COMPONENT_TASK",
     "HANDLER_CONFIGADMIN",
     "HANDLER_PROPERTY",
     "HANDLER_PROVIDES",
@@ -78,10 +79,13 @@ __all__ = [
     "IPOPO_INSTANCE_NAME",
     "IPOPO_METHOD_CALLBACKS",
     "IPOPO_METHOD_FIELD_CALLBACKS",
+    "IPOPO_METHOD_TASK",
     "IPOPO_PROPERTY_PREFIX",
     "IPOPO_REQUIRES_FILTERS",
     "IPOPO_SERVICE_SPECIFICATION",
     "IPOPO_SETTER_SUFFIX",
+    "IPOPO_TASK_DEFAULT_GRACE",
+    "IPOPO_TASK_GRACE",
     "IPOPO_TEMPORAL_TIMEOUTS",
     "IPOPO_VALIDATE_ARGS",
     "SERVICE_IPOPO",
@@ -137,11 +141,17 @@ HANDLER_PROPERTY = "ipopo.properties"
 HANDLER_CONFIGADMIN = "ipopo.configadmin"
 """ The @RequiresConfiguration handler ID """
 
+HANDLER_COMPONENT_TASK = "ipopo.task"
+""" The @ComponentTask handler ID """
+
 # ------------------------------------------------------------------------------
 
 # Injected class fields
 IPOPO_METHOD_CALLBACKS = "__ipopo_callbacks__"
 """ Contains the list of callback types this method is decorated for """
+
+IPOPO_METHOD_TASK = "__ipopo_task__"
+""" Flag of a method decorated with @ComponentTask """
 
 IPOPO_METHOD_FIELD_CALLBACKS = "__ipopo_field_callbacks__"
 """ Contains a list of tuples (field, callback type) """
@@ -233,6 +243,7 @@ Post-Unregistration: called when a service of the component has been
 unregistered.
 """
 
+
 # Properties
 IPOPO_INSTANCE_NAME = "instance.name"
 """ Name of the component instance """
@@ -242,6 +253,16 @@ IPOPO_REQUIRES_FILTERS = "requires.filters"
 
 IPOPO_TEMPORAL_TIMEOUTS = "temporal.timeouts"
 """ Dictionary (field → timeout) to override @Temporal timeouts """
+
+IPOPO_TASK_GRACE = "task.grace"
+"""
+Component property: seconds left to the @ComponentTask task of the component
+to end once it has been cancelled, before the runner complains and cancels it
+again (a number >= 0, ``inf`` to never complain)
+"""
+
+IPOPO_TASK_DEFAULT_GRACE = "pelix.ipopo.task.grace"
+""" Framework property: default value of :py:const:`IPOPO_TASK_GRACE` """
 
 IPOPO_AUTO_RESTART = "pelix.ipopo.auto_restart"
 """

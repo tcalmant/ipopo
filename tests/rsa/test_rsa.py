@@ -7,7 +7,9 @@ Tests the RSA basic methods
 """
 
 import tempfile
+import threading
 import unittest
+import xmlrpc.client
 from typing import cast
 
 import pelix.constants
@@ -187,6 +189,83 @@ class RSABasicFeatures(unittest.TestCase):
                     break
         else:
             self.fail("No imported service")
+
+    def test_calls_in_place_without_threads(self):
+        """
+        pelix.threads.available set to "false": the exported service runs in the request handling
+        """
+        context = self.framework.get_bundle_context()
+        context.install_bundle("pelix.http.basic").start()
+        with use_ipopo(context) as ipopo:
+            ipopo.instantiate(
+                "pelix.http.service.basic.factory",
+                "http-server",
+                {"pelix.http.address": "localhost", "pelix.http.port": 0},
+            )
+        self.framework.add_property("ecf.xmlrpc.server.hostname", "localhost")
+        self.framework.add_property(pelix.constants.PROP_THREADS_AVAILABLE, "false")
+        context.install_bundle("pelix.rsa.providers.distribution.xmlrpc").start()
+
+        class Service:
+            thread_name = ""
+
+            def hello(self, name):
+                Service.thread_name = threading.current_thread().name
+                return f"hello {name}"
+
+        svc_reg = context.register_service("test.svc", Service(), {})
+        export_regs = self.rsa.export_service(
+            svc_reg.get_reference(),
+            {rsa.SERVICE_EXPORTED_INTERFACES: "*", rsa.SERVICE_EXPORTED_CONFIGS: "ecf.xmlrpc.server"},
+        )
+        self.assertIsNone(export_regs[0].get_exception())
+        props = export_regs[0].get_description().get_properties()
+        url = next(value for value in props.values() if isinstance(value, str) and value.startswith("http"))
+
+        proxy = xmlrpc.client.ServerProxy(url)
+        self.assertEqual(getattr(proxy, f"{props['ecf.rsvc.id']}.hello")("rsa"), "hello rsa")
+        self.assertFalse(Service.thread_name.startswith("ThreadPoolExecutor"), Service.thread_name)
+
+    def test_import_uses_the_http_client_service(self):
+        """
+        The proxies of the XML-RPC import container send their calls through the HTTP client service
+        """
+        from pelix.remote.transport.http_client import StdlibHttpClient
+
+        context = self.framework.get_bundle_context()
+        context.install_bundle("pelix.http.basic").start()
+        with use_ipopo(context) as ipopo:
+            ipopo.instantiate(
+                "pelix.http.service.basic.factory",
+                "http-server",
+                {"pelix.http.address": "localhost", "pelix.http.port": 0},
+            )
+        self.framework.add_property("ecf.xmlrpc.server.hostname", "localhost")
+        context.install_bundle("pelix.rsa.providers.distribution.xmlrpc").start()
+
+        requests = []
+
+        class Client:
+            def request(self, method, url, body, headers, limits):
+                requests.append(method)
+                return StdlibHttpClient().request(method, url, body, headers, limits)
+
+        context.register_service("pelix.remote.http_client", Client(), {})
+
+        class Service:
+            def hello(self, name):
+                return f"hello {name}"
+
+        svc_reg = context.register_service("test.svc", Service(), {})
+        export_regs = self.rsa.export_service(
+            svc_reg.get_reference(),
+            {rsa.SERVICE_EXPORTED_INTERFACES: "*", rsa.SERVICE_EXPORTED_CONFIGS: "ecf.xmlrpc.server"},
+        )
+        import_reg = self.rsa.import_service(export_regs[0].get_description())
+        self.assertIsNone(import_reg.get_exception())
+        ref = import_reg.get_import_reference().get_reference()
+        self.assertEqual(context.get_service(ref).hello("rsa"), "hello rsa")
+        self.assertEqual(requests, ["POST"])
 
     def test_export_import_update(self):
         """

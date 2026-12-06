@@ -11,6 +11,8 @@ services
 state_store
 ipopo
 ipopo_decorators
+component_tasks
+browser
 ipopo_configadmin
 init_config
 log

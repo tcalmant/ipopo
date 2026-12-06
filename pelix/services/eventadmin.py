@@ -353,7 +353,13 @@ class EventAdmin(pelix.services.EventAdmin):
             self._nb_threads = 10
 
         # Create the thread pool
-        self._pool = pelix.threadpool.ThreadPool(self._nb_threads, logname="eventadmin-pool")
+        self._pool = pelix.threadpool.ThreadPool(
+            self._nb_threads,
+            logname="eventadmin-pool",
+            threads=pelix.threadpool.threads_available(
+                context.get_property(pelix.constants.PROP_THREADS_AVAILABLE)
+            ),
+        )
         self._pool.start()
         self._delivery = OrderedDelivery(self._pool)
 

@@ -47,12 +47,14 @@ __version__ = ".".join(str(x) for x in __version_info__)
 __docformat__ = "restructuredtext en"
 
 __all__ = [
+    "KIND_ACTIVATION",
     "KIND_CONFIGURATION",
     "KIND_DEPENDENCY",
     "KIND_PROPERTIES",
     "KIND_SERVICE_PROVIDER",
     "PROP_HANDLER_ID",
     "SERVICE_IPOPO_HANDLER_FACTORY",
+    "ActivationHandler",
     "DependencyHandler",
     "Handler",
     "HandlerException",
@@ -108,6 +110,17 @@ It should also implement the following ones:
   set to False.
 * on_property_change(): Called when a component property has been modified.
   The provided service properties should be modified accordingly.
+"""
+
+KIND_ACTIVATION = "activation"
+"""
+Represents the 'activation' kind of handler, which keeps its component invalid
+until an activation of its own is over (see ActivationHandler).
+Those handlers must implement the following methods:
+
+* on_others_validity(): Called at each life cycle check with the validity of
+  the handlers of the other kinds
+* get_waiting_reason(): Tells what the component is waiting for
 """
 
 # ------------------------------------------------------------------------------
@@ -285,6 +298,34 @@ class DependencyHandler(Handler, ABC):
     def get_value(self) -> Any:
         """
         Returns the value to inject
+        """
+        return None
+
+
+# ------------------------------------------------------------------------------
+
+
+@Specification(SERVICE_IPOPO_HANDLER_FACTORY)
+class ActivationHandler(Handler, ABC):
+    """
+    Activation handler abstract class: its ``is_valid()`` must be free of side
+    effects, it acts from ``on_others_validity()`` only
+    """
+
+    @abstractmethod
+    def on_others_validity(self, others_valid: bool) -> None:
+        """
+        Called before each life cycle check, under the lock of the component
+
+        :param others_valid: True if the handlers of the other kinds are all valid
+        """
+        ...
+
+    def get_waiting_reason(self) -> str | None:
+        """
+        Returns a short description of what this handler is waiting for
+
+        :return: None if the handler is valid, else what keeps it invalid
         """
         return None
 

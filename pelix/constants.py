@@ -153,6 +153,16 @@ in ``sys.path``, where a module of that folder hides an installed one.
 True by default.
 """
 
+PROP_THREADS_AVAILABLE = "pelix.threads.available"
+"""
+Framework property: can the services start threads? Not set, it is detected
+(see :data:`pelix.threadpool.CAN_START_THREADS`); ``false`` forces the thread pools
+and timers to run on the asyncio event loop, as under Pyodide; ``true`` forces
+threads. Accepted values: the booleans, and the strings ``true``, ``false``, ``1`` and
+``0``, whatever their case and surrounding spaces; any other value is ignored with a
+warning. Read with :func:`pelix.threadpool.threads_available`.
+"""
+
 # ------------------------------------------------------------------------------
 
 SCOPE_SINGLETON = "singleton"

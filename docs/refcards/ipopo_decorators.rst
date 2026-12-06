@@ -207,6 +207,15 @@ The exception is also available through
    is the ``ERRONEOUS`` state, with ``error`` in ``get_instance_details()`` and
    ``get_instance_error()``.
 
+Component task
+^^^^^^^^^^^^^^
+
+A component can run an ``async def`` method as its task, on an event loop,
+and stay invalid until this task says it is ready. See
+:ref:`refcard_component_tasks` for the bundles to install and the details.
+
+.. autofunction:: ComponentTask
+
 Injections
 ^^^^^^^^^^
 

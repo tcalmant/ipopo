@@ -537,6 +537,70 @@ class DecoratorsTest(unittest.TestCase):
         for invalid in (None, method, 123):
             self.assertRaises(TypeError, decorators.RequiresMap("field", "spec", "key"), invalid)
 
+    def test_component_task(self):
+        """
+        Tests the @ComponentTask decorator and the inheritance of the task
+        """
+
+        def sync(self, ready):
+            pass
+
+        async def no_ready(self):
+            pass
+
+        # Only a coroutine method taking the ready function is accepted
+        for invalid in (None, 12, "run", sync, no_ready):
+            with self.subTest(invalid=invalid):
+                self.assertRaises(TypeError, decorators.ComponentTask, invalid)
+
+        async def task(self, ready):
+            pass
+
+        def make(name, bases=(), excluded=None, **members):
+            # Applies @ComponentFactory to a new class
+            return decorators.ComponentFactory(name, excluded)(type(name, bases, members))
+
+        parent = make("Parent", _run=decorators.ComponentTask(task))
+        excluded_child = make("ExcludedChild", (parent,), constants.HANDLER_COMPONENT_TASK)
+
+        # Factory class -> name of the task method (None: no task)
+        cases = {
+            "own task": (parent, "_run"),
+            "inherited": (make("Child", (parent,)), "_run"),
+            "inherited, excluded": (excluded_child, None),
+            "grandchild of an excluded child": (make("GrandChild", (excluded_child,)), None),
+            "grandchild declaring its task": (
+                make("OwnGrandChild", (excluded_child,), _own=decorators.ComponentTask(task)),
+                "_own",
+            ),
+            "replaced, excluded": (
+                make(
+                    "Child2",
+                    (parent,),
+                    constants.HANDLER_COMPONENT_TASK,
+                    _a_task=decorators.ComponentTask(task),
+                ),
+                "_a_task",
+            ),
+            "replaced": (make("Child3", (parent,), _a_task=decorators.ComponentTask(task)), "_a_task"),
+            # Called by name: the undecorated override runs
+            "undecorated override": (make("Child4", (parent,), _run=task), "_run"),
+            "no task": (make("NoTask"), None),
+        }
+        for case, (factory, method) in cases.items():
+            with self.subTest(case=case):
+                config = decorators.get_factory_context(factory).get_handler(constants.HANDLER_COMPONENT_TASK)
+                self.assertEqual(config, {"method": method} if method else None)
+
+        # One task per class
+        self.assertRaises(
+            decorators.FactoryManipulationError,
+            make,
+            "TwoTasks",
+            first=decorators.ComponentTask(task),
+            second=decorators.ComponentTask(task),
+        )
+
     def test_temporal(self):
         """
         @Temporal specific tests

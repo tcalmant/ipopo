@@ -259,6 +259,43 @@ Property                                  Default value Description
    The calls had no timeout and read responses of any size. A compressed
    response is no longer accepted.
 
+HTTP client
+^^^^^^^^^^^
+
+Those calls, and the ones of the RSA XML-RPC provider, are sent by an HTTP
+client: the :class:`~pelix.remote.transport.http_client.HttpClient` service with
+the best ranking (specification ``pelix.remote.http_client``), or, without any,
+the default client of the platform:
+
+* :class:`~pelix.remote.transport.http_client.StdlibHttpClient`, over
+  ``http.client``: with it, the XML-RPC and JSON-RPC proxies keep the transports
+  of ``xmlrpc.client`` and ``jsonrpclib``;
+* :class:`~pelix.remote.transport.http_client.XhrHttpClient` under Pyodide: a
+  synchronous ``XMLHttpRequest``, so that the proxies keep their synchronous
+  methods (see :ref:`refcard_browser`).
+
+A host registers its own client to change the way the requests are sent (a
+gateway, extra headers, another library). The client is looked up at each call:
+the limits above are given to it, it applies them.
+
+.. code-block:: python
+
+    from pelix.constants import SERVICE_RANKING
+    from pelix.remote.transport.http_client import HttpClient, HttpReply, StdlibHttpClient
+
+    class GatewayClient(HttpClient):
+        def request(self, method, url, body, headers, limits) -> HttpReply:
+            url = url.replace("http://", "http://gateway.local/forward/", 1)
+            return StdlibHttpClient().request(method, url, body, headers, limits)
+
+    context.register_service(HttpClient, GatewayClient(), {SERVICE_RANKING: 10})
+
+.. autoclass:: pelix.remote.transport.http_client.HttpClient
+   :members: request
+
+.. autoclass:: pelix.remote.transport.http_client.HttpReply
+   :members:
+
 
 .. _remote_services_security:
 

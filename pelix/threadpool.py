@@ -25,14 +25,17 @@ Pelix Utilities: Cached thread pool
     limitations under the License.
 """
 
+import asyncio
 import contextvars
 import logging
 import queue
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from pelix.internals.waiters import LoopWaiters
 from pelix.utilities import EventData
 
 # ------------------------------------------------------------------------------
@@ -44,7 +47,46 @@ __docformat__ = "restructuredtext en"
 __version_info__ = (3, 3, 0)
 __version__ = ".".join(str(x) for x in __version_info__)
 
-__all__ = ["EventData", "FutureResult", "ThreadPool"]
+__all__ = ["CAN_START_THREADS", "EventData", "FutureResult", "ThreadPool", "threads_available"]
+
+_logger = logging.getLogger(__name__)
+
+CAN_START_THREADS = not (
+    sys.platform == "emscripten" and not getattr(getattr(sys, "_emscripten_info", None), "pthreads", False)
+)
+"""
+False on an Emscripten build without pthreads (Pyodide), where ``Thread.start()``
+raises ``RuntimeError``: there, a :class:`ThreadPool` runs its tasks on the
+asyncio event loop instead
+"""
+
+
+def threads_available(value: Any = None) -> bool:
+    """
+    Interprets the ``pelix.threads.available`` framework property
+    (:data:`pelix.constants.PROP_THREADS_AVAILABLE`), as given by ``get_property()``
+
+    :param value: The property value: None to detect, a boolean, or "true"/"false"
+    :return: True if threads can be used
+    """
+    if value is None:
+        return CAN_START_THREADS
+    if isinstance(value, bool):
+        return value
+
+    text = str(value).strip().lower()
+    if text in ("true", "1"):
+        return True
+    if text in ("false", "0"):
+        return False
+
+    _logger.warning(
+        "Invalid value of pelix.threads.available: %r (expected true or false). Threads detected as %s",
+        value,
+        "available" if CAN_START_THREADS else "unavailable",
+    )
+    return CAN_START_THREADS
+
 
 # ------------------------------------------------------------------------------
 
@@ -54,7 +96,7 @@ class FutureResult:
     An object to wait for the result of a threaded execution
     """
 
-    __slots__ = ("__callback", "__extra", "_done_event", "_logger")
+    __slots__ = ("__callback", "__extra", "__waiters", "_done_event", "_logger")
 
     def __init__(self, logger: logging.Logger | None = None) -> None:
         """
@@ -66,11 +108,13 @@ class FutureResult:
         self._done_event: EventData[Any] = EventData()
         self.__callback: Callable[[Any, BaseException | None, Any], None] | None = None
         self.__extra: Any = None
+        self.__waiters = LoopWaiters()
 
     def __notify(self) -> None:
         """
         Notify the given callback about the result of the execution
         """
+        self.__waiters.notify_all()
         if self.__callback is not None:
             try:
                 self.__callback(
@@ -152,6 +196,21 @@ class FutureResult:
         else:
             raise OSError("Timeout raised")
 
+    async def wait(self, timeout: float | None = None) -> Any:
+        """
+        Waits up to timeout for the result of the job, without blocking the event
+        loop: the asynchronous variant of :meth:`result`, for a caller on an event
+        loop, as in a Pyodide page. The job can end in a thread or on any loop.
+
+        :param timeout: The maximum time to wait for a result (in seconds, None: no limit)
+        :return: The result of the job
+        :raise TimeoutError: The timeout raised before the job finished
+        :raise Exception: The exception encountered during the call, if any
+        """
+        if not await self.__waiters.wait_for(self._done_event.is_set, timeout):
+            raise TimeoutError("Timeout raised")
+        return self.result(0)
+
 
 # ------------------------------------------------------------------------------
 
@@ -187,6 +246,7 @@ class ThreadPool:
         queue_size: int = 0,
         timeout: float = 60,
         logname: str | None = None,
+        threads: bool | None = None,
     ) -> None:
         """
         Sets up the thread pool.
@@ -198,6 +258,8 @@ class ThreadPool:
         :param queue_size: Size of the task queue (0 for infinite)
         :param timeout: Queue timeout (in seconds, 60s by default)
         :param logname: Name of the logger
+        :param threads: False to run the tasks on the asyncio event loop instead of
+                        threads, None to detect it (see :func:`threads_available`)
         :raise ValueError: Invalid number of threads
         """
         # Validate parameters
@@ -249,12 +311,21 @@ class ThreadPool:
         self.__nb_active_threads = 0
         self.__nb_pending_task = 0
 
+        # Without threads, the tasks are run by callbacks of the event loop
+        self._loop_mode = not (CAN_START_THREADS if threads is None else threads)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.__drain_handle: asyncio.Handle | None = None
+
     def start(self) -> None:
         """
         Starts the thread pool. Does nothing if the pool is already started.
         """
         if not self._done_event.is_set():
             # Stop event not set: we're running
+            return
+
+        if self._loop_mode:
+            self.__start_loop_mode()
             return
 
         # Clear the stop event
@@ -276,6 +347,25 @@ class ThreadPool:
             self.__start_thread()
         for _ in range(nb_threads - nb_pending_tasks):
             self.__start_thread()
+
+    def __start_loop_mode(self) -> None:
+        """
+        Loop mode: binds the pool to the event loop running in the caller thread
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Checked before any change: the pool stays stopped
+            raise RuntimeError(
+                "A thread pool without threads must be started from its event loop (no running loop here)"
+            ) from None
+
+        with self.__lock:
+            self._loop = loop
+            self._done_event.clear()
+            if not self._queue.empty():
+                # Tasks queued before the start
+                self.__schedule_drain()
 
     def __start_thread(self) -> bool:
         """
@@ -317,6 +407,10 @@ class ThreadPool:
         self._done_event.set()
 
         with self.__lock:
+            if self.__drain_handle is not None:
+                self.__drain_handle.cancel()
+                self.__drain_handle = None
+
             # Add something in the queue (to unlock the join())
             try:
                 for _ in self._threads:
@@ -367,6 +461,15 @@ class ThreadPool:
         with self.__lock:
             # Copy the caller context: a reused pool thread must not inherit the previous task's
             task = _QueuedTask(method, args, kwargs, future, contextvars.copy_context())
+            if self._loop_mode:
+                # Scheduled before being queued: on failure, nothing is queued. The drain can't
+                # look at the queue before the task is in it, as it takes this lock first.
+                # Nothing drains while the loop thread waits here: don't wait for a free slot
+                self.__schedule_drain()
+                self._queue.put_nowait(task)
+                self.__nb_pending_task += 1
+                return future
+
             self._queue.put(task, True, self._timeout)
             self.__nb_pending_task += 1
 
@@ -396,11 +499,20 @@ class ThreadPool:
 
     def join(self, timeout: float | None = None) -> bool:
         """
-        Waits for all the tasks to be executed
+        Waits for all the tasks to be executed.
 
-        :param timeout: Maximum time to wait (in seconds)
+        Without threads (loop mode), runs the pending tasks itself, whatever the
+        timeout: nothing else could run them while it waits.
+
+        :param timeout: Maximum time to wait (in seconds), ignored in loop mode
         :return: True if the queue has been emptied, else False
         """
+        if self._loop_mode:
+            # Nothing else could run the tasks while we wait: run them now.
+            # Called from a task, that task is still unfinished
+            self.__drain(self._queue.qsize())
+            return not self._queue.unfinished_tasks
+
         # Check unfinished_tasks instead of empty(): a task taken by a worker
         # thread is out of the queue but still not done
         if not self._queue.unfinished_tasks:
@@ -415,6 +527,72 @@ class ThreadPool:
             with self._queue.all_tasks_done:
                 self._queue.all_tasks_done.wait(timeout)
                 return not bool(self._queue.unfinished_tasks)
+
+    def __execute(self, task: _QueuedTask) -> None:
+        """
+        Runs a task in the context of its caller, logging its exception
+        """
+        try:
+            if task.context is not None:
+                task.context.run(task.future.execute, task.method, task.args, task.kwargs)
+            else:
+                task.future.execute(task.method, task.args, task.kwargs)
+        except Exception:
+            self._logger.exception("Error executing %s", getattr(task.method, "__name__", repr(task.method)))
+
+    def __schedule_drain(self) -> None:
+        """
+        Loop mode: makes the event loop of the pool run the queued tasks soon, if it is
+        started. Called with the lock held.
+
+        :raise RuntimeError: The event loop is closed
+        """
+        if self.__drain_handle is not None or self._done_event.is_set() or self._loop is None:
+            return
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+
+        # call_soon() is only allowed in the thread of its loop: it skips the thread
+        # check outside the debug mode, and doesn't wake up a loop waiting for its
+        # selector; call_soon_threadsafe() does both (CPython 3.14, asyncio/base_events.py:817-882)
+        if running is self._loop:
+            self.__drain_handle = self._loop.call_soon(self.__drain_callback)
+        else:
+            self.__drain_handle = self._loop.call_soon_threadsafe(self.__drain_callback)
+
+    def __drain_callback(self) -> None:
+        """
+        Loop mode: runs the tasks queued before this turn of the event loop
+        """
+        with self.__lock:
+            self.__drain_handle = None
+            count = self._queue.qsize()
+        self.__drain(count)
+        with self.__lock:
+            if not self._queue.empty():
+                # Tasks queued by the tasks run at the next turn: the page stays responsive
+                self.__schedule_drain()
+
+    def __drain(self, count: int) -> None:
+        """
+        Loop mode: runs at most ``count`` queued tasks, in order
+        """
+        for _ in range(count):
+            if self._done_event.is_set():
+                return
+            try:
+                task = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self.__execute(task)
+            finally:
+                self._queue.task_done()
+                with self.__lock:
+                    self.__nb_pending_task -= 1
 
     def __run(self) -> None:
         """
@@ -437,15 +615,7 @@ class ThreadPool:
                     with self.__lock:
                         self.__nb_active_threads += 1
                     try:
-                        # Call the method
-                        if task.context is not None:
-                            task.context.run(task.future.execute, task.method, task.args, task.kwargs)
-                        else:
-                            task.future.execute(task.method, task.args, task.kwargs)
-                    except Exception:
-                        self._logger.exception(
-                            "Error executing %s", getattr(task.method, "__name__", repr(task.method))
-                        )
+                        self.__execute(task)
                     finally:
                         # Mark the action as executed
                         self._queue.task_done()

@@ -9,7 +9,10 @@ Tests iPOPO handlers, using the sample logger handler
 import unittest
 
 from pelix.framework import FrameworkFactory
+from pelix.ipopo.constants import IPopoEvent
+from pelix.ipopo.decorators import ComponentFactory, Invalidate, Requires, get_factory_context
 from pelix.ipopo.handlers import constants
+from pelix.ipopo.instance import StoredInstance
 from tests.ipopo import install_bundle, install_ipopo
 
 # ------------------------------------------------------------------------------
@@ -49,6 +52,54 @@ class DummyHandlerFactory:
         """
         self.called = True
         return []
+
+
+class ActivationHandler(constants.ActivationHandler, constants.HandlerFactory):
+    """
+    An activation handler, and its own factory, which records what it is told
+    """
+
+    def __init__(self):
+        """
+        Sets up members
+        """
+        self.valid = False
+        self.others = []
+
+    def get_handlers(self, component_context, instance):
+        """
+        Called by iPOPO to generate handlers
+        """
+        return [self]
+
+    def get_kinds(self):
+        """
+        Returns the kinds of this handler
+        """
+        return (constants.KIND_ACTIVATION,)
+
+    def manipulate(self, stored_instance, component_instance):
+        """
+        Nothing to manipulate
+        """
+
+    def is_valid(self):
+        """
+        Checks this handler is valid
+        """
+        return self.valid
+
+    def on_others_validity(self, others_valid):
+        """
+        Called at each life cycle check
+        """
+        self.others.append(others_valid)
+
+    def get_waiting_reason(self):
+        """
+        Tells what the handler waits for
+        """
+        return None if self.valid else "test"
 
 
 # ------------------------------------------------------------------------------
@@ -245,6 +296,80 @@ class LifeCycleTest(unittest.TestCase):
         else:
             # Component not found
             self.fail("Component not in the waiting handler list")
+
+    def testActivationHandler(self):
+        """
+        Tests the notification of the activation handlers and the erroneous
+        state they can set
+        """
+        assert self.framework is not None, "Framework not found"
+        ipopo = install_ipopo(self.framework)
+        context = self.framework.get_bundle_context()
+
+        handler = ActivationHandler()
+        context.register_service(
+            constants.SERVICE_IPOPO_HANDLER_FACTORY, handler, {constants.PROP_HANDLER_ID: HANDLER_ID}
+        )
+
+        events = []
+
+        class Listener:
+            def handle_ipopo_event(self, event):
+                events.append(event.get_kind())
+
+        ipopo.add_listener(Listener())
+
+        class Component:
+            @Invalidate
+            def invalidate(self, _):
+                events.append("@Invalidate")
+
+        get_factory_context(Component).set_handler(HANDLER_ID, True)
+        factory = ComponentFactory("activation-factory")(Requires("_dep", "activation.dependency")(Component))
+        ipopo.register_factory(context, factory)
+        ipopo.instantiate("activation-factory", COMPONENT_NAME)
+        stored = ipopo._IPopoService__instances[COMPONENT_NAME]
+
+        def state():
+            return ipopo.get_instance_details(COMPONENT_NAME)["state"]
+
+        # The handler is told about the others at each check, valid or not
+        self.assertEqual(handler.others, [False])
+        registration = context.register_service("activation.dependency", object(), {})
+        self.assertEqual(handler.others, [False, True])
+        self.assertEqual(state(), StoredInstance.INVALID)
+        self.assertEqual(ipopo.get_instance_details(COMPONENT_NAME)["waiting"], ["test"])
+
+        handler.valid = True
+        stored.check_lifecycle()
+        self.assertEqual(state(), StoredInstance.VALID)
+        self.assertEqual(ipopo.get_instance_details(COMPONENT_NAME)["waiting"], [])
+
+        # State of the component, result, expected events
+        error = ValueError("failed")
+        del events[:]
+        for label, result, expected in (
+            ("valid", True, ["@Invalidate", IPopoEvent.INVALIDATED, IPopoEvent.ERRONEOUS]),
+            ("erroneous", False, []),
+            ("invalid", True, [IPopoEvent.ERRONEOUS]),
+        ):
+            with self.subTest(label):
+                if label == "invalid":
+                    handler.valid = False
+                    self.assertEqual(ipopo.retry_erroneous(COMPONENT_NAME), StoredInstance.INVALID)
+
+                self.assertEqual(stored.set_erroneous(error), result)
+                self.assertEqual(state(), StoredInstance.ERRONEOUS)
+                self.assertIs(ipopo.get_instance_error(COMPONENT_NAME), error)
+                self.assertEqual(events, expected)
+                del events[:]
+
+        # Like after a failed validation, nothing moves without a retry
+        registration.unregister()
+        self.assertEqual(state(), StoredInstance.ERRONEOUS)
+
+        ipopo.kill(COMPONENT_NAME)
+        self.assertFalse(stored.set_erroneous(error))
 
 
 # ------------------------------------------------------------------------------

@@ -8,11 +8,13 @@ Cached thread pool tests
 
 # ------------------------------------------------------------------------------
 
+import asyncio
 import contextvars
 import threading
 import time
 import unittest
 from typing import Any, TypeVar
+from unittest import mock
 
 from pelix import threadpool
 from pelix.utilities import EventData
@@ -610,6 +612,190 @@ class ThreadPoolContextTest(unittest.TestCase):
 
         self.pool._queue.put(task)
         self.assertEqual(task.future.result(2), "unset")
+
+
+class FutureWaitTest(unittest.IsolatedAsyncioTestCase):
+    """
+    Tests FutureResult.wait(), awaited on the loop while the job runs in a thread or on the loop
+    """
+
+    async def testWait(self) -> None:
+        for threads in (True, False):
+            pool = threadpool.ThreadPool(1, threads=threads)
+            pool.start()
+            try:
+                blocker = threading.Event()
+                for name, method, check in (
+                    ("result", lambda: 42, lambda future: self.assertEqual(future, 42)),
+                    ("exception", lambda: 1 / 0, None),
+                ):
+                    with self.subTest(threads=threads, case=name):
+                        future = pool.enqueue(method)
+                        if check is None:
+                            with self.assertRaises(ZeroDivisionError):
+                                await future.wait(2)
+                        else:
+                            check(await future.wait(2))
+
+                with self.subTest(threads=threads, case="timeout"):
+                    # A job which can't end: blocked in its thread, or never run on the loop
+                    future = pool.enqueue(blocker.wait, 5) if threads else threadpool.FutureResult()
+                    with self.assertRaises(TimeoutError):
+                        await future.wait(0.05)
+                    blocker.set()
+            finally:
+                pool.stop()
+
+    async def testWaitDoesNotBlockTheLoop(self) -> None:
+        """
+        Other coroutines run while a coroutine waits for a job
+        """
+        pool = threadpool.ThreadPool(1, threads=False)
+        pool.start()
+        try:
+            ticks: list[int] = []
+
+            async def tick() -> None:
+                for i in range(3):
+                    ticks.append(i)
+                    await asyncio.sleep(0)
+
+            future = pool.enqueue(lambda: len(ticks))
+            _, result = await asyncio.gather(tick(), future.wait(1))
+            self.assertEqual(ticks, [0, 1, 2])
+            self.assertIsInstance(result, int)
+        finally:
+            pool.stop()
+
+
+class ThreadPoolLoopModeTest(unittest.IsolatedAsyncioTestCase):
+    """
+    Tests the pool where no thread can start (Pyodide): its tasks run on the event loop
+    """
+
+    async def asyncSetUp(self) -> None:
+        with mock.patch.object(threadpool, "CAN_START_THREADS", False):
+            self.pool = threadpool.ThreadPool(2)
+        self.pool.start()
+
+    async def asyncTearDown(self) -> None:
+        self.pool.stop()
+
+    async def testTasksRunOnTheLoop(self) -> None:
+        """
+        Tasks run in order on later turns of the loop, never in the caller nor in a thread
+        """
+        calls: list[tuple[int, threading.Thread]] = []
+        futures = [
+            self.pool.enqueue(lambda i=i: calls.append((i, threading.current_thread()))) for i in range(3)
+        ]
+        failing = self.pool.enqueue(lambda: 1 / 0)
+        self.assertEqual(calls, [])
+
+        await futures[-1].wait(1)
+        self.assertEqual(calls, [(i, threading.current_thread()) for i in range(3)])
+        self.assertTrue(all(future.done() for future in futures))
+        self.assertRaises(ZeroDivisionError, failing.result, 0)
+        self.assertEqual(self.pool._threads, [])
+
+    async def testJoinRunsPendingTasks(self) -> None:
+        """
+        Nothing else could run the tasks while join() waits: it runs them itself
+        """
+        calls: list[int] = []
+        for i in range(3):
+            self.pool.enqueue(calls.append, i)
+        self.assertTrue(self.pool.join(0))
+        self.assertEqual(calls, [0, 1, 2])
+
+    async def testThreadsProperty(self) -> None:
+        """
+        The pelix.threads.available property: booleans, "true"/"false", else the detection
+        """
+        for value, expected in (
+            (None, threadpool.CAN_START_THREADS),
+            (False, False),
+            (True, True),
+            ("false", False),
+            (" FALSE ", False),
+            ("0", False),
+            ("true", True),
+            ("1", True),
+        ):
+            with self.subTest(value=value):
+                self.assertIs(threadpool.threads_available(value), expected)
+
+        with self.assertLogs("pelix.threadpool", "WARNING"):
+            self.assertIs(threadpool.threads_available("maybe"), threadpool.CAN_START_THREADS)
+
+    async def testThreadsArgumentForcesTheMode(self) -> None:
+        """
+        threads=False gives the loop mode even where threads can start, and threads=True the threads
+        """
+        calls: list[threading.Thread] = []
+        for threads, in_loop in ((False, True), (True, False)):
+            with self.subTest(threads=threads):
+                pool = threadpool.ThreadPool(1, threads=threads)
+                pool.start()
+                try:
+                    future = pool.enqueue(lambda: calls.append(threading.current_thread()))
+                    await future.wait(2)
+                    self.assertIs(calls[-1] is threading.current_thread(), in_loop)
+                finally:
+                    pool.stop()
+
+    async def testStopDropsPendingTasks(self) -> None:
+        """
+        Tasks still queued when the pool stops are never executed
+        """
+        calls: list[int] = []
+        self.pool.enqueue(calls.append, 1)
+        self.pool.stop()
+        # The drain was cancelled with the pool: give it the turn it would have had
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(calls, [])
+
+    async def testEnqueueFromAnyThread(self) -> None:
+        """
+        Tasks queued from the loop thread or from another thread run on the loop of the pool
+        """
+        loop_thread = threading.current_thread()
+        for source in ("loop", "thread"):
+            with self.subTest(source=source):
+                if source == "loop":
+                    future = self.pool.enqueue(threading.current_thread)
+                else:
+                    future = await asyncio.to_thread(self.pool.enqueue, threading.current_thread)
+                self.assertIs(await future.wait(1), loop_thread)
+
+    async def testFailures(self) -> None:
+        """
+        No running loop at start, or a closed loop at enqueue: an error, and nothing queued
+        """
+        with mock.patch.object(threadpool, "CAN_START_THREADS", False):
+            pool = threadpool.ThreadPool(1)
+
+        # Not started from a loop: the pool stays stopped, and can be started from its loop later
+        with self.assertRaises(RuntimeError):
+            await asyncio.to_thread(pool.start)
+        future = pool.enqueue(lambda: 42)
+        pool.start()
+        self.assertEqual(await future.wait(1), 42)
+        pool.stop()
+
+        # Bound to a loop which closed since
+        other = asyncio.new_event_loop()
+
+        async def start() -> None:
+            pool.start()
+
+        await asyncio.to_thread(other.run_until_complete, start())
+        other.close()
+        with self.assertRaises(RuntimeError):
+            pool.enqueue(lambda: None)
+        self.assertEqual(pool._queue.qsize(), 0)
+        pool.stop()
 
 
 # ------------------------------------------------------------------------------
