@@ -102,6 +102,8 @@ class F:
         wait_interleaved(app_waiting)
         if validate_call == "instantiate":
             ipopo.instantiate("Child", "child", {})
+        elif validate_call == "reconfigure":
+            ipopo.reconfigure("c", {"answer": 42})
         else:
             ipopo.get_instances()
 
@@ -574,8 +576,9 @@ class LockOrderTest(unittest.TestCase):
     def test_registry_readers_vs_validate(self):
         """
         Reading the registry from an application thread must not deadlock with a @Validate calling
-        iPOPO. kill() and invalidate() still deadlock with an instantiate() from @Validate: they hold the
-        lock serializing the registry changes while waiting for the component, so that case is not tested.
+        iPOPO (reading it, or reconfiguring a component). kill() and invalidate() still deadlock with an
+        instantiate() from @Validate: they hold the lock serializing the registry changes while waiting for
+        the component, so that case is not tested.
         """
         for app_call, validate_call in (
             ("details", "get_instances"),
@@ -584,6 +587,8 @@ class LockOrderTest(unittest.TestCase):
             ("properties", "instantiate"),
             ("kill", "get_instances"),
             ("invalidate", "get_instances"),
+            ("kill", "reconfigure"),
+            ("invalidate", "reconfigure"),
         ):
             with self.subTest(app=app_call, validate=validate_call):
                 self.assertEqual(run_isolated(D4_SCRIPT, app_call, validate_call), "OK")

@@ -182,9 +182,9 @@ class _IPopoService(IPopoService):
         # Registries locks
         self.__factories_lock = threading.RLock()
         # Serializes the operations which change the instances registry: they call components (taking
-        # their locks) while holding it. Known limit: a callback calling such an operation (e.g. instantiate()
-        # from @Validate) still deadlocks with another thread holding this lock and waiting for that component
-        # (e.g. kill() or invalidate() of it)
+        # their locks) while holding it. reconfigure() does not take it. Known limit: a callback
+        # calling such an operation (e.g. instantiate() from @Validate) still deadlocks with another
+        # thread holding this lock and waiting for that component (e.g. kill() or invalidate() of it)
         self.__instances_lock = threading.RLock()
         # Guards only the __instances and __waiting_handlers dictionaries: never held while calling out, so
         # that the readers can be called from component callbacks (which hold their component lock). Readers
@@ -772,14 +772,17 @@ class _IPopoService(IPopoService):
         :param properties: The properties to update
         :raise ValueError: Invalid component name
         """
-        with self.__instances_lock:
+        # Look up under the leaf lock only, like the readers: a callback can reconfigure a component while
+        # another thread kills or invalidates it
+        with self.__registry_lock:
             try:
                 stored_instance = self.__instances[name]
             except KeyError:
                 raise ValueError(f"Unknown component instance '{name}'")
 
         # Reconfigure outside of the registry lock: the callbacks it triggers
-        # can call back into the iPOPO service, which would take that lock
+        # can call back into the iPOPO service, which would take that lock.
+        # A component killed meanwhile is ignored
         stored_instance.reconfigure(properties)
 
     def retry_erroneous(self, name: str, properties_update: dict[str, Any] | None = None) -> int:
