@@ -1102,6 +1102,9 @@ class _IPopoService(IPopoService):
           dictionary with the keys ``field``, ``specification``,
           ``specifications``, ``filter``, ``optional`` and ``aggregate``, as in
           ``dependencies``
+        * ``waiting``: List of what the activation handlers of the component
+          are waiting for (strings), i.e. the other reasons why the component
+          is not validated
         * ``error``: ``None``, or for a component whose last validation failed
           with an exception, a dictionary with the strings ``type`` (module
           qualified exception class) and ``message``. The exception itself is
@@ -1186,6 +1189,16 @@ class _IPopoService(IPopoService):
                     {"field": field, **{key: info.get(key) for key in _UNSATISFIED_KEYS}}
                     for field, info in result["dependencies"].items()
                     if not info["valid"]
+                ]
+
+                # Activations preventing the validation
+                result["waiting"] = [
+                    reason
+                    for handler in cast(
+                        list[handlers_const.ActivationHandler],
+                        stored_instance.get_handlers(handlers_const.KIND_ACTIVATION),
+                    )
+                    if (reason := handler.get_waiting_reason()) is not None
                 ]
 
                 # Properties

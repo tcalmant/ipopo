@@ -413,6 +413,19 @@ class StoredInstance:
                 StoredInstance.VALID,
             )
 
+            # Tell the activation handlers if the other ones are valid: they
+            # can't see it from is_valid(), which stops on the first invalid one
+            followers = self._handlers.get(handlers_const.KIND_ACTIVATION)
+            if followers:
+                others_valid = all(
+                    handler.is_valid() for handler in self.__all_handlers if handler not in followers
+                )
+                for handler in cast(list[handlers_const.ActivationHandler], followers):
+                    try:
+                        handler.on_others_validity(others_valid)
+                    except Exception:
+                        self._logger.exception("Error calling handler '%s'", handler)
+
             # Test the validity of all handlers, stop on first invalid one
             handlers_valid = all(handler.is_valid() for handler in self.__all_handlers)
 
@@ -489,6 +502,36 @@ class StoredInstance:
 
             # Check if the component is still erroneous
             return self.state
+
+    def set_erroneous(self, error: BaseException) -> bool:
+        """
+        Called by a handler when the component failed outside of its
+        validation callbacks: invalidates it if needed, then marks it as
+        erroneous until ``retry_erroneous()`` is called.
+
+        :param error: The exception which made the component fail
+        :return: False if the component was killed, validating or already erroneous
+        """
+        with self._lock:
+            if self._ipopo_service is None or self.state in (
+                StoredInstance.KILLED,
+                StoredInstance.VALIDATING,
+                StoredInstance.ERRONEOUS,
+            ):
+                return False
+
+            self.invalidate(True)
+            if self._ipopo_service is None:
+                # Killed by a FrameworkException in its invalidation callback
+                return False
+
+            self.error = error
+            self.error_trace = "".join(traceback.format_exception(error))
+            self.state = StoredInstance.ERRONEOUS
+            self._ipopo_service._fire_ipopo_event(
+                constants.IPopoEvent.ERRONEOUS, self.factory_name, self.name
+            )
+            return True
 
     def invalidate(self, callback: bool = True) -> bool:
         """
