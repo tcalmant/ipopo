@@ -75,6 +75,8 @@ class StoredInstance:
     # Try to reduce memory footprint (stored instances)
     __slots__ = (
         "__all_handlers",
+        "__pending_check",
+        "__replaying",
         "__warned_hidden",
         "_controllers_state",
         "_handlers",
@@ -154,6 +156,12 @@ class StoredInstance:
         # Hidden properties an update has already been refused for: the
         # configuration of a component is resent as a whole on every update
         self.__warned_hidden: set[str] = set()
+
+        # Life cycle checks requested during a transition (validation,
+        # invalidation, kill): None outside of one, True if a check was
+        # requested, to be run (or dropped) once it is over
+        self.__pending_check: bool | None = None
+        self.__replaying = False
 
         # Store the bundle context
         self.bundle_context: BundleContext = self.context.get_bundle_context()
@@ -249,8 +257,14 @@ class StoredInstance:
         update the component life cycle.
         """
         with self._lock:
-            # Invalidate first (if needed)
-            self.check_lifecycle()
+            # Invalidate first (if needed), without replaying the checks
+            # requested by @Invalidate: a replacement bound meanwhile must not
+            # validate the component before the @Unbind of the old service,
+            # the check below does it once the binding is cleaned up
+            self.check_lifecycle(replay=False)
+            if self._ipopo_service is None:
+                # Killed by its invalidation callback
+                return
 
             # Call unbind() and remove the injection
             self.__unset_binding(dependency, svc, svc_ref)
@@ -409,14 +423,25 @@ class StoredInstance:
 
             return list(self.__all_handlers)
 
-    def check_lifecycle(self) -> None:
+    def check_lifecycle(self, replay: bool = True) -> None:
         """
         Tests if the state of the component must be updated, based on its own
         state and on the state of its dependencies
+
+        :param replay: If False, an invalidation done here drops the checks
+                       requested during it (see ``invalidate()``)
         """
         with self._lock:
             if self._ipopo_service is None:
                 raise ValueError("iPOPO service missing")
+
+            if self.__pending_check is not None:
+                # Re-entered from a transition (e.g. @Invalidate changed a
+                # dependency): acting now would run @Validate inside
+                # @Invalidate, or validate a dying component. The transition
+                # decides once it is over
+                self.__pending_check = True
+                return
 
             # Validation flags
             was_valid = self.state == StoredInstance.VALID
@@ -430,7 +455,7 @@ class StoredInstance:
 
             if was_valid and not handlers_valid:
                 # A dependency is missing
-                self.invalidate(True)
+                self.invalidate(True, replay=replay)
             elif can_validate and handlers_valid and self._ipopo_service.running:
                 # We're all good
                 self.validate(True)
@@ -502,11 +527,25 @@ class StoredInstance:
             # Check if the component is still erroneous
             return self.state
 
-    def invalidate(self, callback: bool = True) -> bool:
+    def invalidate(self, callback: bool = True, replay: bool = False) -> bool:
         """
         Applies the component invalidation.
 
+        The life cycle checks requested while the component is invalidated
+        (by its handlers or by its ``@Invalidate`` callback) are delayed until
+        the end of the invalidation, like the state changes requested during a
+        transition in iPOJO. The delayed check is replayed only if ``replay``
+        is True and the handlers are all valid at the end of the invalidation.
+
         :param callback: If True, call back the component before the invalidation
+        :param replay: True only when the handlers were invalid when the
+                       invalidation started (``check_lifecycle()`` found a
+                       requirement unsatisfied): the delayed check then
+                       validates the component again if the dependency came
+                       back. The other callers (explicit invalidation,
+                       ``kill()``, failed validation...) decide of the next
+                       state and must not be undone by what ``@Invalidate``
+                       changes
         :return: False if the component wasn't valid
         """
         with self._lock:
@@ -517,25 +556,52 @@ class StoredInstance:
                 # Instance is not running...
                 return False
 
-            # Change the state
+            # Change the state. The invalidation can be nested in a validation
+            # (explicit or failed): restore its pending flag afterwards
             self.state = StoredInstance.INVALID
+            outer, self.__pending_check = self.__pending_check, False
+            try:
+                # Call the handlers
+                self.__safe_handlers_callback(handlers_const.Handler.pre_invalidate)
 
-            # Call the handlers
-            self.__safe_handlers_callback(handlers_const.Handler.pre_invalidate)
+                # Call the component
+                if callback:
+                    self.__safe_validation_callback(constants.IPOPO_CALLBACK_INVALIDATE)
 
-            # Call the component
-            if callback:
-                self.__safe_validation_callback(constants.IPOPO_CALLBACK_INVALIDATE)
+                    # Trigger an "Invalidated" event
+                    self._ipopo_service._fire_ipopo_event(
+                        constants.IPopoEvent.INVALIDATED,
+                        self.factory_name,
+                        self.name,
+                    )
 
-                # Trigger an "Invalidated" event
-                self._ipopo_service._fire_ipopo_event(
-                    constants.IPopoEvent.INVALIDATED,
-                    self.factory_name,
-                    self.name,
-                )
+                # Call the handlers
+                self.__safe_handlers_callback(handlers_const.Handler.post_invalidate)
+            finally:
+                pending, self.__pending_check = self.__pending_check, outer
 
-            # Call the handlers
-            self.__safe_handlers_callback(handlers_const.Handler.post_invalidate)
+            # The component may have been killed by its callback
+            if (
+                pending
+                and replay
+                and self._ipopo_service is not None
+                and all(handler.is_valid() for handler in self.__all_handlers)
+            ):
+                if self.__replaying:
+                    # Checks are deferred during a transition, so a validation
+                    # comes either from a check outside of any (once per
+                    # external event or call) or from a replay. The deferred
+                    # check after validate() runs on a VALID component, so it
+                    # can only invalidate: one replay per external trigger
+                    # bounds the loop of a component removing in its
+                    # validation what its @Invalidate brings back
+                    self._logger.warning("%s: invalidated while revalidating, not validated again", self.name)
+                else:
+                    self.__replaying = True
+                    try:
+                        self.check_lifecycle()
+                    finally:
+                        self.__replaying = False
             return True
 
     def kill(self) -> bool:
@@ -559,6 +625,10 @@ class StoredInstance:
                 self.invalidate(True)
             except:  # noqa: E722
                 self._logger.exception("%s: Error invalidating the instance", self.name)
+
+            # Stopping the handlers can unbind or bind services: never
+            # validate the dying component again
+            self.__pending_check = False
 
             # Now that we are nearly clean, be sure we were in a good registry
             # state
@@ -619,42 +689,68 @@ class StoredInstance:
             self.error_trace = None
             self.error = None
 
-            # Call the handlers
-            self.__safe_handlers_callback(handlers_const.Handler.pre_validate)
+            # Checks requested by the callbacks are run once the validation is
+            # over: only a check outside of any transition validates
+            self.__pending_check = False
+            try:
+                if not self.__validate_steps(safe_callback):
+                    return False
+            finally:
+                pending, self.__pending_check = self.__pending_check, None
 
-            if safe_callback:
-                # Safe call back needed and not yet passed
-                self.state = StoredInstance.VALIDATING
+            # A dependency lost during the validation was ignored. Only while
+            # still VALID: a listener or a consumer may have invalidated (or
+            # killed) the component meanwhile, which must not be undone here
+            if pending and self.state == StoredInstance.VALID:
+                self.check_lifecycle()
+        return True
 
-                # Call @ValidateComponent first, then @Validate
-                if not self.__safe_validation_callback(constants.IPOPO_CALLBACK_VALIDATE):
-                    if self._ipopo_service is None:
-                        # Killed by a FrameworkException: nothing left to invalidate
-                        return False
+    def __validate_steps(self, safe_callback: bool) -> bool:
+        """
+        Calls the handlers and the component during the validation
 
-                    # Stop there if the callback failed
-                    self.state = StoredInstance.VALID
-                    self.invalidate(True)
+        :param safe_callback: If True, calls the component validation callback
+        :return: False if the validation failed
+        """
+        assert self._ipopo_service is not None
 
-                    # Consider the component has erroneous
-                    self.state = StoredInstance.ERRONEOUS
-                    self._ipopo_service._fire_ipopo_event(
-                        constants.IPopoEvent.ERRONEOUS, self.factory_name, self.name
-                    )
+        # Call the handlers
+        self.__safe_handlers_callback(handlers_const.Handler.pre_validate)
+
+        if safe_callback:
+            # Safe call back needed and not yet passed
+            self.state = StoredInstance.VALIDATING
+
+            # Call @ValidateComponent first, then @Validate
+            if not self.__safe_validation_callback(constants.IPOPO_CALLBACK_VALIDATE):
+                if self._ipopo_service is None:
+                    # Killed by a FrameworkException: nothing left to invalidate
                     return False
 
-            # All good
-            self.state = StoredInstance.VALID
+                # Stop there if the callback failed
+                self.state = StoredInstance.VALID
+                self.invalidate(True)
 
-            # Call the handlers
-            self.__safe_handlers_callback(handlers_const.Handler.post_validate)
-
-            # We may have caused a framework error, so check if iPOPO is active
-            if self._ipopo_service is not None:
-                # Trigger the iPOPO event (after the service _registration)
+                # Consider the component has erroneous
+                self.state = StoredInstance.ERRONEOUS
                 self._ipopo_service._fire_ipopo_event(
-                    constants.IPopoEvent.VALIDATED, self.factory_name, self.name
+                    constants.IPopoEvent.ERRONEOUS, self.factory_name, self.name
                 )
+                return False
+
+        # All good
+        self.state = StoredInstance.VALID
+
+        # Call the handlers
+        self.__safe_handlers_callback(handlers_const.Handler.post_validate)
+
+        # We may have caused a framework error, so check if iPOPO is active,
+        # and the component may have been invalidated during post_validate
+        if self._ipopo_service is not None and self.state == StoredInstance.VALID:
+            # Trigger the iPOPO event (after the service _registration)
+            self._ipopo_service._fire_ipopo_event(
+                constants.IPopoEvent.VALIDATED, self.factory_name, self.name
+            )
         return True
 
     def __callback(self, event: str, *args: Any, **kwargs: Any) -> Any:

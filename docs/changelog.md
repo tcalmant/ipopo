@@ -467,6 +467,20 @@ Unreleased
 * Fixed `@Requires(aggregate=True)` on a specification that the component provides itself: the
   registry scan was skipped when the component's own service was injected first, so the
   providers registered before it were never bound
+* Fixed `@Validate` called in the middle of `@Invalidate` when the invalidation
+  changed a dependency of the component (e.g. `@Invalidate` unregistering a
+  service it consumes): the life cycle checks requested during a validation,
+  an invalidation or a kill are now delayed to its end, like iPOJO does. After
+  an invalidation, the check is replayed only for an invalidation caused by
+  unsatisfied requirements which are all satisfied again at its end, never
+  when the component is killed or explicitly invalidated. A component killed
+  this way could keep its provided services registered, or be validated again
+  while its handlers were stopped. A dependency replaced during `@Invalidate`
+  now unbinds the old service before the component is validated again. A
+  component losing a required dependency during its own `@Validate` is now
+  invalidated right after, instead of staying `VALID` with an unset field, and
+  a component invalidated during its validation (e.g. by a listener of its
+  `VALIDATED` event) is no longer validated again, nor announced `VALIDATED`
 * The dependency handlers (`@Requires`, `@RequiresBest`, `@RequiresVarFilter`, `@Temporal`,
   `@RequiresMap`, `@RequiresBroadcast`) now use the lock of their component instead of their
   own. This fixes a `@Validate` called before the injection of a required field, when another

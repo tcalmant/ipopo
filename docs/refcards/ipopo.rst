@@ -34,6 +34,38 @@ KILLED       The component has been invalidated and won't be usable again
 ERRONEOUS    The component raised an error during its validation. It is not destroyed and a validation can be retried manually
 ============ ==================================================================
 
+A state transition is never interrupted: if a callback or a handler changes a
+dependency of the component during its validation, its invalidation or its
+destruction (e.g. ``@Invalidate`` unregisters a service the component consumes,
+or a lost dependency is replaced), the life cycle check it causes is delayed
+until the end of the transition: ``@Validate`` never runs inside
+``@Invalidate``, and a component being killed is never validated again.
+
+At the end of a validation, the delayed check can only invalidate the component,
+if it lost a required dependency during ``@Validate`` (or
+``@PostRegistration``) and is still ``VALID``. A component invalidated during
+its validation, e.g. by a listener of its ``VALIDATED`` event or by a consumer
+of its service, stays ``INVALID``, and the ``VALIDATED`` event is only sent if
+the component is still valid once its services are registered.
+
+When the service of a dependency goes away and a replacement is bound during
+``@Invalidate``, the old service is unbound first (``@Unbind``), then the
+component is validated again with the replacement.
+
+In the other cases, the check delayed during an invalidation is replayed only
+if iPOPO invalidated the component because its requirements were not all
+satisfied, and they all are at the end of the invalidation (the dependency came
+back). The component is then validated again right after ``@Invalidate``
+returned. The check is never replayed after an explicit invalidation
+(``ipopo.invalidate()``), which leaves the component ``INVALID`` whatever its
+``@Invalidate`` changes, nor when the component is being killed or fails its
+validation.
+
+A replayed check is not replayed again: a component whose validation always
+removes a required dependency that its ``@Invalidate`` brings back is validated
+a second time at most, then stays ``INVALID`` with a warning until the next
+event.
+
 Why a component is not valid
 ****************************
 
