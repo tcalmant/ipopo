@@ -7,19 +7,25 @@ consistent order, and that a component validates only once its fields are inject
 :author: Thomas Calmant
 """
 
+import inspect
+import os
 import subprocess
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
+from types import ModuleType
 from unittest import mock
 
+import pelix.ipopo.core
+import pelix.ipopo.instance
 from pelix.framework import FrameworkFactory
 from pelix.ipopo import decorators
 from pelix.ipopo.constants import IPopoEvent, use_ipopo
 from pelix.ipopo.instance import StoredInstance
 from tests.ipopo import install_ipopo
+from tests.lock_order import PELIX_DIR, LockCycle, LockOrderRecorder
 
 # ------------------------------------------------------------------------------
 
@@ -293,6 +299,28 @@ def run_isolated(script: str, *args: str) -> str:
     except subprocess.TimeoutExpired:
         return "DEADLOCK"
     return (result.stdout + result.stderr if result.returncode else result.stdout).strip()
+
+
+def lock_site(module: ModuleType, assignment: str) -> str:
+    """
+    Returns the creation site of a lock, as the recorder labels it
+
+    :param module: Module creating the lock
+    :param assignment: Start of the statement creating the lock
+    :return: The site of the lock
+    """
+    filename = inspect.getsourcefile(module)
+    assert filename is not None
+    with open(filename, encoding="utf-8") as source:
+        for line_no, line in enumerate(source, 1):
+            if line.strip().startswith(assignment):
+                return "pelix/" + os.path.relpath(filename, PELIX_DIR).replace(os.sep, "/") + f":{line_no}"
+    raise ValueError(f"{assignment} not found in {filename}")
+
+
+# Locks of the iPOPO instances registry and of a component
+INSTANCES_LOCK = lock_site(pelix.ipopo.core, "self.__instances_lock = ")
+COMPONENT_LOCK = lock_site(pelix.ipopo.instance, "self._lock = ")
 
 
 class LockOrderTest(unittest.TestCase):
@@ -608,6 +636,214 @@ class LockOrderTest(unittest.TestCase):
         ):
             with self.subTest(label):
                 self.assertEqual(run_isolated(script), "OK")
+
+
+class LockOrderRecorderTest(unittest.TestCase):
+    """
+    Checks the lock acquisition orders of the iPOPO life cycle, without needing a deadlock to happen
+    """
+
+    def setUp(self):
+        # The recorder only tracks the locks created after it started: a framework left running by an
+        # earlier test (e.g. a deadlocked one) would hide them
+        self.assertFalse(FrameworkFactory.is_framework_running(), "a framework is still running")
+        self.recorder = LockOrderRecorder()
+        self.recorder.start()
+        self.addCleanup(self.recorder.stop)
+        self.framework = FrameworkFactory.get_framework()
+        self.framework.start()
+        self.context = self.framework.get_bundle_context()
+        self.ipopo = install_ipopo(self.framework)
+
+    def tearDown(self):
+        self.framework.stop()
+        FrameworkFactory.delete_framework()
+
+    def find_cycle(self, kind: str, sites: list[str]) -> LockCycle | None:
+        """
+        Returns the first recorded cycle of the given kind involving the given sites (with repetitions)
+        """
+        for cycle in self.recorder.cycles():
+            if cycle.kind == kind and all(cycle.sites.count(site) >= sites.count(site) for site in sites):
+                return cycle
+        return None
+
+    def test_recorder_rules(self):
+        """
+        RLock re-entry, non-blocking and timed acquires add no edge; Condition.wait() restores the held
+        levels and records the edge of its re-acquire; stop() restores the constructors imported by the
+        Pelix modules and refuses an out-of-order stop
+        """
+        self.recorder.stop()
+        natives = (threading.Lock, threading.RLock)
+
+        def reentry(rlock, other, cond):
+            with rlock, other, rlock:
+                pass
+
+        def not_waiting(**kwargs):
+            def scenario(rlock, other, cond):
+                with rlock, other:
+                    pass
+                with other:
+                    self.assertTrue(rlock.acquire(**kwargs))
+                    rlock.release()
+
+            return scenario
+
+        def wait_levels(rlock, other, cond):
+            with rlock:
+                with rlock:
+                    cond.wait(0)
+                # One level is still held: records rlock -> other
+                with other:
+                    pass
+            with other, rlock:
+                pass
+
+        def wait_reacquire(rlock, other, cond):
+            # The re-acquire of rlock with other held records other -> rlock
+            with rlock, other:
+                cond.wait(0)
+
+        for label, scenario, has_cycle in (
+            ("re-entry", reentry, False),
+            ("non-blocking", not_waiting(blocking=False), False),
+            ("timed", not_waiting(timeout=WAIT), False),
+            ("wait levels", wait_levels, True),
+            ("wait re-acquire", wait_reacquire, True),
+        ):
+            # Track the locks created by this test module
+            with (
+                self.subTest(label),
+                mock.patch("tests.lock_order.PELIX_DIR", os.path.dirname(__file__) + os.sep),
+            ):
+                recorder = LockOrderRecorder()
+                recorder.start()
+                rlock = threading.RLock()
+                other = threading.RLock()
+                recorder.stop()
+                scenario(rlock, other, threading.Condition(rlock))
+                self.assertEqual(bool(recorder.cycles()), has_cycle)
+
+        with self.subTest("module attribute"):
+            recorder = LockOrderRecorder()
+            recorder.start()
+            # As a "from threading import RLock" in a Pelix module imported while started
+            module = ModuleType("lock_order_probe")
+            module.__file__ = PELIX_DIR + "lock_order_probe.py"
+            module.RLock = threading.RLock
+            with mock.patch.dict(sys.modules, {module.__name__: module}):
+                recorder.stop()
+            self.assertIs(module.RLock, natives[1])
+
+        with self.subTest("out-of-order stop"):
+            first, second = LockOrderRecorder(), LockOrderRecorder()
+            first.start()
+            second.start()
+            self.assertRaises(RuntimeError, first.stop)
+            second.stop()
+            first.stop()
+            self.assertEqual((threading.Lock, threading.RLock), natives)
+
+    def test_life_cycle(self):
+        """
+        Instantiation, service events and kill of a provider and its consumer.
+        A single thread is enough: the recorder sees the orders without needing a deadlock.
+        """
+
+        @decorators.ComponentFactory("provider-factory")
+        @decorators.Provides("lock.order.provided")
+        @decorators.Requires("_dep", "lock.order.dep")
+        class Provider:
+            pass
+
+        @decorators.ComponentFactory("consumer-factory")
+        @decorators.Requires("_svc", "lock.order.provided", aggregate=True, optional=True)
+        class Consumer:
+            pass
+
+        for cls in (Provider, Consumer):
+            self.ipopo.register_factory(self.context, cls)
+
+        for idx in range(2):
+            self.ipopo.instantiate("consumer-factory", f"consumer-{idx}")
+            self.ipopo.instantiate("provider-factory", f"provider-{idx}")
+            reg = self.context.register_service("lock.order.dep", object(), {})
+            reg.set_properties({"rank": 1})
+            reg.unregister()
+            self.ipopo.kill(f"provider-{idx}")
+            self.ipopo.kill(f"consumer-{idx}")
+
+        self.recorder.assert_no_cycle()
+
+    def test_mutation_in_callback(self):
+        """
+        A @Validate instantiating a component and an @Invalidate killing it, both run on a service
+        event, close a cycle with kill() (cycle class 1 of the threading reference card)
+        """
+
+        @decorators.ComponentFactory("parent-factory")
+        @decorators.Requires("_dep", "lock.order.dep")
+        class Parent:
+            @decorators.Validate
+            def validate(self, context):
+                with use_ipopo(context) as ipopo:
+                    ipopo.instantiate("child-factory", "child")
+
+            @decorators.Invalidate
+            def invalidate(self, context):
+                with use_ipopo(context) as ipopo:
+                    ipopo.kill("child")
+
+        @decorators.ComponentFactory("child-factory")
+        class Child:
+            pass
+
+        for cls in (Parent, Child):
+            self.ipopo.register_factory(self.context, cls)
+
+        self.ipopo.instantiate("parent-factory", "parent")
+        reg = self.context.register_service("lock.order.dep", object(), {})
+        reg.unregister()
+        self.ipopo.kill("parent")
+
+        cycle = self.find_cycle("sites", [INSTANCES_LOCK, COMPONENT_LOCK])
+        self.assertIsNotNone(cycle, "cycle not detected")
+        assert cycle is not None
+        report = cycle.format()
+        self.assertIn(f"{COMPONENT_LOCK} -> {INSTANCES_LOCK}", report)
+        # The first stack of that edge points at the callback
+        self.assertIn('ipopo.instantiate("child-factory", "child")', report)
+
+    def test_mutual_dependency(self):
+        """
+        Two components requiring each other's service, even optionally, close a cycle between their
+        locks (cycle class 2 of the threading reference card)
+        """
+
+        @decorators.ComponentFactory("a-factory")
+        @decorators.Provides("lock.order.a")
+        @decorators.Requires("_b", "lock.order.b", optional=True)
+        class A:
+            pass
+
+        @decorators.ComponentFactory("b-factory")
+        @decorators.Provides("lock.order.b")
+        @decorators.Requires("_a", "lock.order.a", optional=True)
+        class B:
+            pass
+
+        for cls in (A, B):
+            self.ipopo.register_factory(self.context, cls)
+
+        self.ipopo.instantiate("a-factory", "a")
+        self.ipopo.instantiate("b-factory", "b")
+        self.ipopo.kill("a")
+
+        self.assertIsNotNone(
+            self.find_cycle("instances", [COMPONENT_LOCK, COMPONENT_LOCK]), "cycle not detected"
+        )
 
 
 if __name__ == "__main__":
