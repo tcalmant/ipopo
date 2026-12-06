@@ -6,6 +6,7 @@ Tests the log service
 :author: Thomas Calmant
 """
 
+import asyncio
 import logging
 import sys
 import threading
@@ -405,6 +406,34 @@ class LogServiceTest(unittest.TestCase):
         self.assertEqual(logging.Formatter("%(levelname)s|%(message)s").format(record), "WARNING|formatted")
         # Given to the log service: no logger
         self.assertIsNone(self.reader.get_log()[-1].logger_name)
+
+    def test_stream_async(self):
+        """
+        Tests the asynchronous side of the log stream: entries logged from the loop or from a
+        thread, timeout, and the end of the iteration on close
+        """
+
+        async def scenario() -> None:
+            loop = asyncio.get_running_loop()
+            stream = self.reader.stream()
+            self.assertIsInstance(stream, pelix.misc.AsyncLogStream)
+            assert isinstance(stream, pelix.misc.AsyncLogStream)
+            for source, log in (
+                ("loop", lambda: loop.call_later(0.02, self.logger.log, logging.INFO, "loop")),
+                ("thread", lambda: threading.Timer(0.02, self.logger.log, (logging.INFO, "thread")).start()),
+            ):
+                with self.subTest(source=source):
+                    log()
+                    entry = await stream.get_async(1)
+                    self.assertEqual(entry and entry.message, source)
+
+            self.assertIsNone(await stream.get_async(0.01))
+
+            self.logger.log(logging.INFO, "last")
+            loop.call_later(0.05, stream.close)
+            self.assertEqual([entry.message async for entry in stream], ["last"])
+
+        asyncio.run(scenario())
 
     def test_stream(self):
         """

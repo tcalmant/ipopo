@@ -37,6 +37,7 @@ from pelix import utilities
 from pelix.constants import PROP_THREADS_AVAILABLE, ActivatorProto, BundleActivator
 from pelix.framework import BundleContext
 from pelix.internals.registry import ServiceReference, ServiceRegistration
+from pelix.internals.waiters import LoopWaiters
 from pelix.ipopo.contexts import ComponentContext, Requirement
 from pelix.ipopo.handlers import constants, requires
 from pelix.threadpool import threads_available
@@ -209,7 +210,12 @@ class TemporalException(constants.HandlerException):
 
 class _TemporalProxy(Generic[T]):
     """
-    The injected proxy
+    The injected proxy.
+
+    Its own attributes hide those of the service: ``set_service``, ``unset_service``
+    and ``__pelix_wait__``. The dunder name of the latter can't hide a normal
+    attribute of a service, and isn't forwarded by ``__getattr__``, which Python
+    only calls for the names the proxy doesn't have.
     """
 
     def __init__(self, timeout: float) -> None:
@@ -218,6 +224,7 @@ class _TemporalProxy(Generic[T]):
         """
         self.__event = utilities.EventData[T]()
         self.__timeout = timeout
+        self.__waiters = LoopWaiters()
 
     def set_service(self, service: T) -> None:
         """
@@ -226,6 +233,31 @@ class _TemporalProxy(Generic[T]):
         :param service: The injected service, or None
         """
         self.__event.set(service)
+        self.__waiters.notify_all()
+
+    async def __pelix_wait__(self, timeout: float | None = None) -> T:
+        """
+        Waits for the service without blocking the event loop: the asynchronous
+        variant of the wait done by the attributes of the proxy, for a caller on an
+        event loop, as in a Pyodide page
+
+        :param timeout: Maximum time to wait, in seconds; None for the timeout of the
+                        ``@Temporal`` dependency
+        :return: The service
+        :raise TemporalException: No service before the timeout
+        """
+        found: list[T] = []
+
+        def ready() -> bool:
+            # Taken with the check: the service may go away before the coroutine resumes
+            if self.__event.is_set():
+                found[:] = [cast(T, self.__event.data)]
+                return True
+            return False
+
+        if not await self.__waiters.wait_for(ready, self.__timeout if timeout is None else timeout):
+            raise TemporalException("No service found before timeout")
+        return found[0]
 
     def unset_service(self) -> None:
         """

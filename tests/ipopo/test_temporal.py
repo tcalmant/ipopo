@@ -237,6 +237,58 @@ class TemporalTest(unittest.TestCase):
         consumer.reset()
 
 
+class TemporalWaitTest(unittest.IsolatedAsyncioTestCase):
+    """
+    Tests the asynchronous wait of the proxy, __pelix_wait__()
+    """
+
+    async def test_wait(self) -> None:
+        from pelix.ipopo.handlers.temporal import TemporalException, _TemporalProxy
+
+        service = object()
+        loop = asyncio.get_running_loop()
+        for name, arrival, timeout in (
+            ("already there", lambda proxy: proxy.set_service(service), 1.0),
+            ("from the loop", lambda proxy: loop.call_later(0.02, proxy.set_service, service), 1.0),
+            (
+                "from a thread",
+                lambda proxy: threading.Timer(0.02, proxy.set_service, (service,)).start(),
+                1.0,
+            ),
+            ("never, given timeout", None, 0.05),
+            ("never, proxy timeout", None, None),
+        ):
+            with self.subTest(name):
+                proxy = _TemporalProxy(0.05)
+                if arrival is None:
+                    start = loop.time()
+                    with self.assertRaises(TemporalException):
+                        await proxy.__pelix_wait__(timeout)
+                    self.assertGreaterEqual(loop.time() - start, 0.04)
+                else:
+                    arrival(proxy)
+                    self.assertIs(await proxy.__pelix_wait__(timeout), service)
+
+    async def test_reserved_name(self) -> None:
+        """
+        A service attribute named __pelix_wait__ is hidden by the proxy, the others are forwarded
+        """
+        from pelix.ipopo.handlers.temporal import _TemporalProxy
+
+        class Service:
+            def __pelix_wait__(self) -> str:
+                return "service"
+
+            def hello(self) -> str:
+                return "hello"
+
+        service = Service()
+        proxy = _TemporalProxy(0.05)
+        proxy.set_service(service)
+        self.assertIs(await proxy.__pelix_wait__(), service)
+        self.assertEqual(proxy.hello(), "hello")
+
+
 class TemporalLoopModeTest(unittest.IsolatedAsyncioTestCase):
     """
     Tests the unbind timer without threads (pelix.threads.available set to false)

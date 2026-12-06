@@ -1651,6 +1651,13 @@ class Temporal(Requires):
     hold and blocks until a new service is injected or until the timeout is
     reached. In the latter case, a ``TemporalException`` is raised.
 
+    A coroutine on an event loop (a component task, a Pyodide page) waits for
+    the service without blocking that loop with
+    ``service = await self._hello.__pelix_wait__(timeout)``: it gives the service,
+    or raises a ``TemporalException`` after ``timeout`` seconds (by default, the
+    timeout of the dependency). The proxy keeps this name for itself: an
+    attribute of the service with that exact name is hidden.
+
     :Handler ID: :py:const:`pelix.ipopo.constants.HANDLER_TEMPORAL`
 
     :Example:
