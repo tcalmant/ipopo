@@ -28,6 +28,7 @@ Core iPOPO implementation
 import copy
 import inspect
 import logging
+import math
 import sys
 import threading
 from typing import Any, cast
@@ -149,6 +150,30 @@ def _load_bundle_factories(bundle: Bundle) -> list[tuple[FactoryContext, type]]:
 # ------------------------------------------------------------------------------
 
 
+def _parse_lock_wait_warning(value: Any) -> float:
+    """
+    Converts the value of the lock wait warning framework property
+
+    :param value: Value of the framework property, None if absent
+    :return: The threshold in seconds, 0 (disabled) if the value is absent or invalid
+    """
+    if value is None:
+        return 0.0
+
+    try:
+        # A bool is a number for float(), not a duration
+        threshold = math.nan if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError, OverflowError):
+        threshold = math.nan
+
+    if math.isnan(threshold):
+        _logger.warning("Invalid %s: %r, diagnostic disabled", constants.IPOPO_LOCK_WAIT_WARNING, value)
+        return 0.0
+
+    # acquire() rejects larger timeouts, infinity included
+    return min(threshold, threading.TIMEOUT_MAX)
+
+
 class _IPopoService(IPopoService):
     """
     The iPOPO registry and service.
@@ -178,6 +203,11 @@ class _IPopoService(IPopoService):
 
         # Service state
         self.running = False
+
+        # Seconds of wait for a component lock before logging the stacks
+        self._lock_wait_warning = _parse_lock_wait_warning(
+            bundle_context.get_property(constants.IPOPO_LOCK_WAIT_WARNING)
+        )
 
         # Registries locks
         self.__factories_lock = threading.RLock()

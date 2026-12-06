@@ -7,7 +7,10 @@ consistent order, and that a component validates only once its fields are inject
 :author: Thomas Calmant
 """
 
+import copy
 import inspect
+import logging
+import math
 import os
 import subprocess
 import sys
@@ -22,8 +25,9 @@ import pelix.ipopo.core
 import pelix.ipopo.instance
 from pelix.framework import FrameworkFactory
 from pelix.ipopo import decorators
-from pelix.ipopo.constants import IPopoEvent, use_ipopo
-from pelix.ipopo.instance import StoredInstance
+from pelix.ipopo.constants import IPOPO_LOCK_WAIT_WARNING, IPopoEvent, use_ipopo
+from pelix.ipopo.core import _parse_lock_wait_warning
+from pelix.ipopo.instance import StoredInstance, _WatchedLock
 from tests.ipopo import install_ipopo
 from tests.lock_order import PELIX_DIR, LockCycle, LockOrderRecorder
 
@@ -312,10 +316,12 @@ def lock_site(module: ModuleType, assignment: str) -> str:
     filename = inspect.getsourcefile(module)
     assert filename is not None
     with open(filename, encoding="utf-8") as source:
-        for line_no, line in enumerate(source, 1):
-            if line.strip().startswith(assignment):
-                return "pelix/" + os.path.relpath(filename, PELIX_DIR).replace(os.sep, "/") + f":{line_no}"
-    raise ValueError(f"{assignment} not found in {filename}")
+        # The last match: the watched lock wrapper of instance.py creates its inner lock before the
+        # plain lock of StoredInstance
+        found = [line_no for line_no, line in enumerate(source, 1) if line.strip().startswith(assignment)]
+    if not found:
+        raise ValueError(f"{assignment} not found in {filename}")
+    return "pelix/" + os.path.relpath(filename, PELIX_DIR).replace(os.sep, "/") + f":{found[-1]}"
 
 
 # Locks of the iPOPO instances registry and of a component
@@ -844,6 +850,257 @@ class LockOrderRecorderTest(unittest.TestCase):
         self.assertIsNotNone(
             self.find_cycle("instances", [COMPONENT_LOCK, COMPONENT_LOCK]), "cycle not detected"
         )
+
+
+class _EventHandler(logging.Handler):
+    """
+    Keeps the records and signals the first one
+    """
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+        self.logged = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+        self.logged.set()
+
+
+class LockWaitDiagnosticTest(unittest.TestCase):
+    """
+    A long wait for the lock of a component logs the stacks once, without abandoning the wait
+    """
+
+    def test_long_wait(self):
+        """
+        A @Bind callback blocks while holding the component lock, another thread asks for the details
+        of the component: past the threshold, one warning with both stacks, then the wait completes
+        """
+        for threshold, expected in ((0.2, 1), (0, 0)):
+            with self.subTest(threshold=threshold):
+                self._check_long_wait(threshold, expected)
+
+    def test_threshold_property(self):
+        """
+        Conversion of the framework property: absent or invalid values disable the diagnostic
+        """
+        for value, expected in (
+            (None, 0.0),
+            (2, 2.0),
+            ("0.5", 0.5),
+            (0, 0.0),
+            (-1, -1.0),
+            ("abc", 0.0),
+            ("nan", 0.0),
+            ([], 0.0),
+            (math.inf, threading.TIMEOUT_MAX),
+            (10**400, 0.0),
+            (True, 0.0),
+            (False, 0.0),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_parse_lock_wait_warning(value), expected)
+
+    def test_rlock_methods(self):
+        """
+        The watched lock behaves as an RLock for the handlers using acquire() and release()
+        """
+        lock = _WatchedLock("watched", logging.getLogger("InstanceManager-watched"), 10)
+        self.assertTrue(lock.acquire())
+        self.assertTrue(lock.acquire(False))
+        lock.release()
+        lock.release()
+
+        held = threading.Event()
+        done = threading.Event()
+
+        def hold():
+            with lock:
+                held.set()
+                done.wait(JOIN_TIMEOUT)
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        try:
+            self.assertTrue(held.wait(JOIN_TIMEOUT))
+            for blocking, timeout in ((False, -1), (True, 0.05)):
+                with self.subTest(blocking=blocking, timeout=timeout):
+                    self.assertFalse(lock.acquire(blocking, timeout))
+
+            # Same errors as an RLock for the timeouts it refuses
+            for blocking, timeout in ((True, -2), (False, 1)):
+                with self.subTest(blocking=blocking, timeout=timeout):
+                    with self.assertRaises(ValueError):
+                        threading.RLock().acquire(blocking, timeout)
+                    with self.assertRaises(ValueError):
+                        lock.acquire(blocking, timeout)
+        finally:
+            done.set()
+            holder.join(JOIN_TIMEOUT)
+
+        self.assertTrue(lock.acquire(True, 1))
+        lock.release()
+
+        # Not copyable, as an RLock: a copy would share the inner lock
+        for copier in (copy.copy, copy.deepcopy):
+            with self.subTest(copier=copier.__name__):
+                with self.assertRaises(TypeError):
+                    copier(threading.RLock())
+                with self.assertRaises(TypeError):
+                    copier(lock)
+
+    def test_diagnostic_failures(self):
+        """
+        A raising log filter neither abandons the wait nor leaks the lock, and the lock taken again
+        while logging the diagnostic (on the waiting thread) is not watched: one warning only
+        """
+        for level, reenter in ((logging.WARNING, False), (logging.INFO, False), (logging.WARNING, True)):
+            with self.subTest(level=logging.getLevelName(level), reenter=reenter):
+                self._check_diagnostic_failure(level, reenter)
+
+    def test_condition(self):
+        """
+        A Condition on the watched lock waits and is notified across threads, re-entry held before wait
+        """
+        lock = _WatchedLock("watched", logging.getLogger("InstanceManager-watched"), 10)
+        condition = threading.Condition(lock)
+        ready: list[bool] = []
+        notified: list[bool] = []
+
+        def waiter():
+            with lock, condition:
+                ready.append(True)
+                notified.append(condition.wait_for(lambda: len(ready) > 1, JOIN_TIMEOUT))
+                # Re-entry level restored after the wait
+                lock.release()
+                notified.append(lock._is_owned())
+                lock.acquire()
+
+        with condition:
+            self.assertTrue(lock._is_owned())
+        self.assertFalse(lock._is_owned())
+
+        thread = threading.Thread(target=waiter, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + JOIN_TIMEOUT
+        while not ready and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with condition:
+            ready.append(True)
+            condition.notify()
+        thread.join(JOIN_TIMEOUT)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(notified, [True, True])
+
+    def _check_diagnostic_failure(self, level: int, reenter: bool) -> None:
+        logger = logging.getLogger(f"InstanceManager-diag-{level}-{reenter}")
+        logger.propagate = False
+        logger.setLevel(logging.INFO)
+        logger.addHandler(logging.NullHandler())
+        lock = _WatchedLock("diag", logger, 0.05)
+        logged: list[int] = []
+
+        def diag_filter(record: logging.LogRecord) -> bool:
+            logged.append(record.levelno)
+            if record.levelno != level:
+                return True
+            if not reenter:
+                raise ValueError("filter bug")
+            # Waits for the holder: watched, it would log again, recursively
+            with lock:
+                return False
+
+        logger.addFilter(diag_filter)
+        holding = threading.Event()
+
+        def hold():
+            with lock:
+                holding.set()
+                time.sleep(0.2)
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.assertTrue(holding.wait(JOIN_TIMEOUT))
+        with lock:
+            self.assertTrue(lock._is_owned())
+        holder.join(JOIN_TIMEOUT)
+        self.assertFalse(lock._is_owned())
+        self.assertEqual(logged, [logging.WARNING, logging.INFO])
+
+        # Released by the with statement
+        taken: list[bool] = []
+        other = threading.Thread(target=lambda: taken.append(lock.acquire(timeout=1)), daemon=True)
+        other.start()
+        other.join(JOIN_TIMEOUT)
+        self.assertEqual(taken, [True])
+
+    def _check_long_wait(self, threshold: float, expected: int) -> None:
+        framework = FrameworkFactory.get_framework({IPOPO_LOCK_WAIT_WARNING: threshold})
+        framework.start()
+        handler = _EventHandler()
+        logger = logging.getLogger("InstanceManager-watched")
+        logger.addHandler(handler)
+        try:
+            ipopo = install_ipopo(framework)
+            context = framework.get_bundle_context()
+            in_bind = threading.Event()
+            release = threading.Event()
+
+            @decorators.ComponentFactory("watched-factory")
+            @decorators.Requires("_svc", "test.lock_wait", optional=True)
+            class Watched:
+                @decorators.Bind
+                def bind_blocking(self, svc, svc_ref):
+                    in_bind.set()
+                    release.wait(JOIN_TIMEOUT)
+
+            ipopo.register_factory(context, Watched)
+            ipopo.instantiate("watched-factory", "watched")
+
+            holder = threading.Thread(
+                name="holder",
+                target=context.register_service,
+                args=("test.lock_wait", object(), {}),
+                daemon=True,
+            )
+            holder.start()
+            self.assertTrue(in_bind.wait(JOIN_TIMEOUT))
+
+            details: list[dict] = []
+            waiter = threading.Thread(
+                name="waiter",
+                target=lambda: details.append(ipopo.get_instance_details("watched")),
+                daemon=True,
+            )
+            waiter.start()
+
+            # Past the threshold, the wait is still on
+            self.assertEqual(handler.logged.wait(JOIN_TIMEOUT if expected else 1), bool(expected))
+            self.assertTrue(waiter.is_alive())
+
+            release.set()
+            holder.join(JOIN_TIMEOUT)
+            waiter.join(JOIN_TIMEOUT)
+            self.assertFalse(waiter.is_alive() or holder.is_alive(), "wait not completed")
+            self.assertEqual(len(details), 1)
+
+            self.assertEqual(len(handler.records), expected)
+            if expected:
+                message = handler.records[0].getMessage()
+                for part in (
+                    "waiter",
+                    "held by holder (",
+                    "'watched'",
+                    "get_instance_details",
+                    "bind_blocking",
+                ):
+                    self.assertIn(part, message)
+                self.assertNotIn("unknown", message)
+        finally:
+            logger.removeHandler(handler)
+            framework.stop()
+            FrameworkFactory.delete_framework()
 
 
 if __name__ == "__main__":

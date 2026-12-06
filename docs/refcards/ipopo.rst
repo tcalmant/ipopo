@@ -100,6 +100,35 @@ to that state.
 components of a factory. The shell commands ``ipopo.instance`` and
 ``ipopo.factory`` print the same information.
 
+Long waits on component locks
+*****************************
+
+The transitions and callbacks of a component run under a lock of their own.
+Two threads can block each other on those locks (for example two components
+which require each other's services, while their other dependencies change in
+two threads), or a callback can wait for a thread which waits for the
+component: the threads then hang without any error.
+
+The ``pelix.ipopo.lock_wait_warning`` framework property makes such a case
+visible. It is disabled by default: set it to a number of seconds, e.g. ``5``
+(the default lock timeout of Apache Felix SCR). A thread which then waits for
+the lock of a component longer than that logs a single warning on the logger
+of the component (``InstanceManager-<name>``): the waiting thread, the
+component name, the thread holding the lock and the stacks of both threads
+(of all the other threads if the holder is unknown). The thread then keeps
+waiting: nothing is abandoned, and an info message tells when it finally got
+the lock. While the diagnostic is on, logging handlers must neither take
+component locks nor call iPOPO: the waiting thread holds the lock of the handler
+while logging, so a holder logging through it would never release the component.
+
+The property is read when the iPOPO service starts: a number of seconds, as an
+integer, a float or a string. An absent, ``0`` or negative value disables the
+diagnostic. A non-numeric value (a boolean included), ``NaN`` or an integer
+too large for a float is ignored with a warning, and the diagnostic stays
+disabled. When enabled, a free lock is still taken without any timeout: the
+diagnostic adds a few tenths of a microsecond each time the lock is taken
+(about twice the cost of the plain lock), and nothing when it is disabled.
+
 API
 ---
 

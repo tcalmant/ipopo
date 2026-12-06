@@ -25,9 +25,13 @@ Instance manager class definition
     limitations under the License.
 """
 
+import contextlib
 import logging
+import sys
 import threading
+import time
 import traceback
+from _thread import get_ident
 from collections.abc import Callable, Iterable
 from typing import (
     TYPE_CHECKING,
@@ -65,6 +69,144 @@ __docformat__ = "restructuredtext en"
 __all__ = ["StoredInstance"]
 
 # ------------------------------------------------------------------------------
+
+
+# Set while a thread logs a lock wait diagnostic
+_diagnosing = threading.local()
+
+
+class _WatchedLock:
+    """
+    A reentrant lock which logs the stacks of the waiting thread and of the
+    holder when a wait lasts longer than a threshold, then keeps waiting.
+    A free lock is taken by a plain non-blocking acquire.
+    The holder is the last thread which took the lock (best effort).
+    """
+
+    __slots__ = ("_lock", "_logger", "_name", "_owner", "_threshold")
+
+    def __init__(self, name: str, logger: logging.Logger, threshold: float) -> None:
+        """
+        :param name: Name of the component, for the log
+        :param logger: Logger of the component
+        :param threshold: Seconds of wait before logging the stacks (strictly positive)
+        """
+        self._lock = threading.RLock()
+        self._name = name
+        self._logger = logger
+        self._threshold = threshold
+        # Ident of the last thread which took the lock: after the threshold,
+        # it is the holder unless the lock was released in the meantime
+        self._owner = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        """
+        Same as ``RLock.acquire()``: only a blocking wait without timeout is watched
+        """
+        # Not watched while this thread logs a diagnostic: a handler taking the lock would recurse
+        if blocking and timeout == -1 and not getattr(_diagnosing, "active", False):
+            if not self._lock.acquire(False):
+                self._wait()
+        elif not self._lock.acquire(blocking, timeout):
+            return False
+        self._owner = get_ident()
+        return True
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __getattr__(self, name: str) -> Any:
+        # Other RLock methods (locked, _is_owned, _release_save...), used by threading.Condition
+        if name in _WatchedLock.__slots__:
+            # Unset slot (instance made without __init__): reading self._lock would recurse
+            raise AttributeError(name)
+        return getattr(self._lock, name)
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        # Same as an RLock: a copy would share the inner lock
+        raise TypeError(f"cannot pickle {type(self).__name__!r} object")
+
+    def _acquire_restore(self, state: Any) -> None:
+        # Condition.wait() takes the lock back
+        self._lock._acquire_restore(state)  # ty: ignore[missing-attribute]
+        self._owner = get_ident()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: object, exc_value: object, exc_tb: object) -> None:
+        self._lock.release()
+
+    def _wait(self) -> None:
+        """
+        Waits for the lock, logging the stacks once if it takes too long
+        """
+        start = time.monotonic()
+        if self._lock.acquire(timeout=self._threshold):
+            return
+
+        self._diagnose(self._log_wait, start)
+
+        # Diagnostic only: abandoning the wait would lose the operation
+        self._lock.acquire()
+        try:
+            self._diagnose(self._log_acquired, start)
+        except BaseException:
+            # e.g. KeyboardInterrupt in a handler: the caller will not release the lock
+            self._lock.release()
+            raise
+
+    @staticmethod
+    def _diagnose(log: Callable[[float], None], start: float) -> None:
+        """
+        Calls a diagnostic log method: its errors must not change the outcome of the acquire
+        """
+        _diagnosing.active = True
+        try:
+            with contextlib.suppress(Exception):
+                log(start)
+        finally:
+            _diagnosing.active = False
+
+    def _log_wait(self, start: float) -> None:
+        holder, holder_stack = self._describe_holder()
+        self._logger.warning(
+            "Thread %s (%d) has been waiting for the lock of component '%s' for %.1f s, held by %s. "
+            "Waiting thread stack:\n%s\nHolder stack:\n%s",
+            threading.current_thread().name,
+            get_ident(),
+            self._name,
+            time.monotonic() - start,
+            holder,
+            "".join(traceback.format_stack()),
+            holder_stack,
+        )
+
+    def _log_acquired(self, start: float) -> None:
+        self._logger.info(
+            "Thread %s got the lock of component '%s' after %.1f s",
+            threading.current_thread().name,
+            self._name,
+            time.monotonic() - start,
+        )
+
+    def _describe_holder(self) -> tuple[str, str]:
+        """
+        Returns the name and stack of the holder, as strings so that the frames
+        of all threads are not kept alive during the final wait
+        """
+        owner = self._owner
+        frames = sys._current_frames()
+        names = {thread.ident: thread.name for thread in threading.enumerate()}
+        if owner in frames:
+            return f"{names.get(owner, '?')} ({owner})", "".join(traceback.format_stack(frames[owner]))
+
+        # Holder unknown: give every other thread
+        return "unknown", "".join(
+            f"Thread {names.get(ident, '?')} ({ident}):\n{''.join(traceback.format_stack(frame))}"
+            for ident, frame in frames.items()
+            if ident != get_ident()
+        )
 
 
 class StoredInstance:
@@ -126,8 +268,12 @@ class StoredInstance:
         # The logger
         self._logger = logging.getLogger(f"InstanceManager-{context.name}")
 
-        # The lock
-        self._lock = threading.RLock()
+        # The lock, watched for long waits unless disabled
+        self._lock: _WatchedLock | threading.RLock
+        if ipopo_service._lock_wait_warning > 0:
+            self._lock = _WatchedLock(context.name, self._logger, ipopo_service._lock_wait_warning)
+        else:
+            self._lock = threading.RLock()
 
         # The iPOPO service
         self._ipopo_service: _IPopoService | None = ipopo_service
@@ -198,7 +344,8 @@ class StoredInstance:
         Provisional: the locking model of the components may change in a later
         version, and this property with it
         """
-        return self._lock
+        # The watched lock offers the same methods as an RLock
+        return cast(threading.RLock, self._lock)
 
     def check_event(self, event: ServiceEvent[Any]) -> bool:
         """
