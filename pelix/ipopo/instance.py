@@ -180,6 +180,18 @@ class StoredInstance:
         """
         return f"StoredInstance(Name={self.name}, State={self.state})"
 
+    @property
+    def lock(self) -> threading.RLock:
+        """
+        The re-entrant lock of the component, held by every life cycle method. The dependency
+        handlers of the component must use it as their own lock (see
+        :class:`~pelix.ipopo.handlers.constants.DependencyHandler`)
+
+        Provisional: the locking model of the components may change in a later
+        version, and this property with it
+        """
+        return self._lock
+
     def check_event(self, event: ServiceEvent[Any]) -> bool:
         """
         Tests if the given service event must be handled or ignored, based
