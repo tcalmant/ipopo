@@ -52,9 +52,11 @@ from pelix.ipopo.decorators import (
     Property,
     Provides,
     Requires,
+    RequiresBest,
     ValidateComponent,
 )
 from pelix.remote.transport.commons import get_client_limits
+from pelix.remote.transport.http_client import HttpClient, HttpClientUser
 from pelix.remote.transport.xmlrpc_client import make_client_transport
 from pelix.rsa import prop_dot_suffix
 from pelix.rsa.endpointdescription import EndpointDescription
@@ -302,7 +304,8 @@ class XmlRpcExportDistributionProvider(ExportDistributionProvider):
 
 @ComponentFactory(ECF_XMLRPC_CLIENT_CONFIG)
 @Provides(SERVICE_IMPORT_CONTAINER)
-class XmlRpcImportContainer(ImportContainer):
+@RequiresBest("_http_client", HttpClient, optional=True)
+class XmlRpcImportContainer(ImportContainer, HttpClientUser):
     """
     ImportContainer created via the XmlRpcImportDistributionProvider
     as needed at runtime.  The @ComponentFactory(ECF_XMLRPC_CLIENT_CONFIG) is
@@ -322,6 +325,7 @@ class XmlRpcImportContainer(ImportContainer):
         """
 
         limits = get_client_limits(self._get_bundle_context())
+        get_client = self._get_http_client
 
         class XmlRpcProxy:
             def __init__(self, get_remoteservice_id: tuple[tuple[Any, str], int]) -> None:
@@ -331,7 +335,9 @@ class XmlRpcImportContainer(ImportContainer):
             def __getattr__(self, name: str) -> Any:
                 return getattr(
                     xmlrpclib.ServerProxy(
-                        self._url, allow_none=True, transport=make_client_transport(self._url, limits)
+                        self._url,
+                        allow_none=True,
+                        transport=make_client_transport(self._url, limits, client=get_client()),
                     ),
                     f"{self._rsid}.{name}",
                 )

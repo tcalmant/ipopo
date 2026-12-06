@@ -27,7 +27,6 @@ Calls services according to the given method name and parameters
     limitations under the License.
 """
 
-import http.client as httplib
 import json
 import logging
 import threading
@@ -48,6 +47,7 @@ from pelix.ipopo.decorators import (
     Property,
     Provides,
     Requires,
+    RequiresBest,
     UnbindField,
     Validate,
 )
@@ -57,8 +57,8 @@ from pelix.remote.transport.commons import (
     DEFAULT_CLIENT_TIMEOUT,
     ClientLimits,
     get_client_limits,
-    read_response,
 )
+from pelix.remote.transport.http_client import HttpClient, HttpClientUser, make_url
 from pelix.security import Permission, SecurityError
 from pelix.utilities import to_str
 
@@ -501,7 +501,8 @@ class Dispatcher(pelix.remote.RemoteServiceDispatcher):
 @Property("_path", pelix.http.HTTP_SERVLET_PATH, "/pelix-dispatcher")
 @Property("_permission", security.PROP_PERMISSION, None)
 @Property("_allowed_clients", security.PROP_ALLOWED_CLIENTS, None)
-class RegistryServlet(pelix.remote.RemoteServiceDispatcherServlet):
+@RequiresBest("_http_client", HttpClient, optional=True)
+class RegistryServlet(pelix.remote.RemoteServiceDispatcherServlet, HttpClientUser):
     """
     Servlet to access the content of the registry
     """
@@ -579,11 +580,9 @@ class RegistryServlet(pelix.remote.RemoteServiceDispatcherServlet):
         """
         # Request the end points
         try:
-            conn = httplib.HTTPConnection(host, port, timeout=self._limits.timeout)
-            conn.request("GET", path)
-            result = conn.getresponse()
-            data = read_response(result, self._limits.max_size)
-            conn.close()
+            client = self._get_http_client()
+            result = client.request("GET", make_url(host, port, path), None, {}, self._limits)
+            data = result.body
         except Exception as ex:  # noqa: BLE001
             _logger.error("Error accessing the dispatcher servlet: %s", ex)
             return None
@@ -853,16 +852,15 @@ class RegistryServlet(pelix.remote.RemoteServiceDispatcherServlet):
 
         # Request the end points
         try:
-            conn = httplib.HTTPConnection(host, port, timeout=self._limits.timeout)
-            conn.request(
+            client = self._get_http_client()
+            result = client.request(
                 "POST",
-                path,
-                json.dumps(endpoints),
+                make_url(host, port, path),
+                json.dumps(endpoints).encode("utf-8"),
                 {"Content-Type": "application/json"},
+                self._limits,
             )
-            result = conn.getresponse()
-            data = read_response(result, self._limits.max_size)
-            conn.close()
+            data = result.body
         except Exception as ex:  # noqa: BLE001
             _logger.error(
                 "Error sending endpoints to the framework at %s:%s: %s",

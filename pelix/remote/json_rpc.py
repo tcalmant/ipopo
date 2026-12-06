@@ -30,7 +30,9 @@ Based on a modified version of the 3rd-party package jsonrpclib-pelix.
 import logging
 import uuid
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any
+from typing import Any, cast
+from urllib.parse import urlsplit
+from xmlrpc.client import ProtocolError
 
 import jsonrpclib.config
 import jsonrpclib.jsonrpc
@@ -40,10 +42,25 @@ import pelix.http
 import pelix.remote
 from pelix.framework import BundleContext
 from pelix.internals.registry import ServiceReference
-from pelix.ipopo.decorators import ComponentFactory, Invalidate, Property, Provides, Requires, Validate
+from pelix.ipopo.decorators import (
+    ComponentFactory,
+    Invalidate,
+    Property,
+    Provides,
+    Requires,
+    RequiresBest,
+    Validate,
+)
 from pelix.remote import security
 from pelix.remote.beans import ImportEndpoint
 from pelix.remote.transport import commons
+from pelix.remote.transport.http_client import (
+    ClientGetter,
+    HttpClient,
+    HttpClientUser,
+    StdlibHttpClient,
+    split_credentials,
+)
 from pelix.remote.transport.xmlrpc_client import LimitedTransportMixIn
 from pelix.security import SecurityError
 from pelix.utilities import to_str
@@ -252,8 +269,56 @@ class _JsonRpcSafeTransport(LimitedTransportMixIn, jsonrpclib.jsonrpc.SafeTransp
     pass
 
 
+class _HttpClientJsonTransport:
+    """
+    A transport of ``jsonrpclib`` sending its requests through an :class:`HttpClient`
+    """
+
+    def __init__(self, url: str, client: HttpClient, limits: commons.ClientLimits) -> None:
+        self._scheme = urlsplit(url).scheme or "http"
+        self._client = client
+        self._limits = limits
+        # Same stack as the transports of jsonrpclib (TransportMixIn.push_headers(),
+        # pop_headers() and emit_additional_headers(), jsonrpc.py:271-339 of 1.2.0)
+        self._headers_stack: list[Mapping[str, str]] = []
+
+    def push_headers(self, headers: Mapping[str, str]) -> None:
+        self._headers_stack.append(headers)
+
+    def pop_headers(self, headers: Mapping[str, str]) -> None:
+        if self._headers_stack[-1] == headers:
+            self._headers_stack.pop()
+        else:
+            raise AssertionError("Headers to remove are not the top of the stack")
+
+    def request(self, host: Any, handler: str, request_body: Any, verbose: Any = False) -> str:
+        host, auth_headers = split_credentials(host)
+        url = f"{self._scheme}://{host}{handler}"
+        body = request_body.encode("utf-8") if isinstance(request_body, str) else request_body
+        # Credentials first, then the stack, the latest pushed winning; names in lower case,
+        # without the headers the transport sets itself
+        merged: dict[str, str] = dict(auth_headers)
+        for pushed in self._headers_stack:
+            merged.update(pushed)
+        headers = {str(key).lower(): str(value) for key, value in merged.items()}
+        for readonly in ("content-length", "content-type"):
+            headers.pop(readonly, None)
+        headers["Content-Type"] = jsonrpclib.config.DEFAULT.content_type
+        reply = self._client.request("POST", url, body, headers, self._limits)
+        if reply.status != 200:
+            raise ProtocolError(url, reply.status, f"HTTP {reply.status}", dict(reply.headers))
+        # The proxy parses the text itself
+        return reply.body.decode("utf-8")
+
+    def close(self) -> None:
+        pass
+
+
 def make_client_transport(
-    url: str, limits: commons.ClientLimits, headers: Mapping[str, str] | None = None
+    url: str,
+    limits: commons.ClientLimits,
+    headers: Mapping[str, str] | None = None,
+    client: HttpClient | None = None,
 ) -> jsonrpclib.jsonrpc.Transport:
     """
     Prepares the transport of a JSON-RPC server proxy, applying the client limits
@@ -261,8 +326,16 @@ def make_client_transport(
     :param url: URL of the server
     :param limits: The client limits
     :param headers: Headers to add to the requests (see :func:`pelix.remote.security.get_auth_headers`)
+    :param client: The HTTP client to use; None or the one of the standard library for the
+                   transport of ``jsonrpclib``
     :return: A transport for the ``ServerProxy`` of ``jsonrpclib``
     """
+    if client is not None and type(client) is not StdlibHttpClient:
+        # Exact type: a subclass registered as a service has its own behavior to apply
+        transport = _HttpClientJsonTransport(url, client, limits)
+        transport.push_headers(dict(headers or {}))
+        return cast(jsonrpclib.jsonrpc.Transport, transport)
+
     config = jsonrpclib.config.DEFAULT
     if url.lower().startswith("https:"):
         transport = _JsonRpcSafeTransport(limits, config, None)
@@ -280,7 +353,14 @@ class _ServiceCallProxy:
     Service call proxy
     """
 
-    def __init__(self, name: str, url: str, limits: commons.ClientLimits, headers: dict[str, str]) -> None:
+    def __init__(
+        self,
+        name: str,
+        url: str,
+        limits: commons.ClientLimits,
+        headers: dict[str, str],
+        client: ClientGetter | None = None,
+    ) -> None:
         """
         Sets up the call proxy
 
@@ -288,11 +368,13 @@ class _ServiceCallProxy:
         :param url: End point URL
         :param limits: Limits of the calls
         :param headers: Authentication headers
+        :param client: Gives the HTTP client to use at the time of a call
         """
         self.__name = name
         self.__url = url
         self.__limits = limits
         self.__headers = headers
+        self.__client = client
 
     def __getattr__(self, name: str) -> Any:
         """
@@ -304,7 +386,9 @@ class _ServiceCallProxy:
         # it means sending a request before retrieving a result
         proxy = jsonrpclib.jsonrpc.ServerProxy(
             self.__url,
-            transport=make_client_transport(self.__url, self.__limits, self.__headers),
+            transport=make_client_transport(
+                self.__url, self.__limits, self.__headers, self.__client() if self.__client else None
+            ),
         )
         return getattr(proxy, f"{self.__name}.{name}")
 
@@ -316,7 +400,8 @@ class _ServiceCallProxy:
     pelix.remote.PROP_REMOTE_CONFIGS_SUPPORTED,
     (JSONRPC_CONFIGURATION,),
 )
-class JsonRpcServiceImporter(commons.AbstractRpcServiceImporter):
+@RequiresBest("_http_client", HttpClient, optional=True)
+class JsonRpcServiceImporter(commons.AbstractRpcServiceImporter, HttpClientUser):
     """
     JSON-RPC Remote Services importer
     """
@@ -350,7 +435,13 @@ class JsonRpcServiceImporter(commons.AbstractRpcServiceImporter):
         # Return the proxy
         assert self._context is not None
         headers = security.get_auth_headers(self._context, "remote.jsonrpc", access_url, endpoint.properties)
-        return _ServiceCallProxy(endpoint.name, access_url, commons.get_client_limits(self._context), headers)
+        return _ServiceCallProxy(
+            endpoint.name,
+            access_url,
+            commons.get_client_limits(self._context),
+            headers,
+            self._get_http_client,
+        )
 
     def clear_service_proxy(self, endpoint: ImportEndpoint) -> None:
         """

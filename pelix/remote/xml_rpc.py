@@ -38,10 +38,19 @@ import pelix.http
 import pelix.remote
 from pelix.framework import BundleContext
 from pelix.internals.registry import ServiceReference
-from pelix.ipopo.decorators import ComponentFactory, Invalidate, Property, Provides, Requires, Validate
+from pelix.ipopo.decorators import (
+    ComponentFactory,
+    Invalidate,
+    Property,
+    Provides,
+    Requires,
+    RequiresBest,
+    Validate,
+)
 from pelix.remote import security
 from pelix.remote.beans import ImportEndpoint
 from pelix.remote.transport import commons
+from pelix.remote.transport.http_client import ClientGetter, HttpClient, HttpClientUser
 from pelix.remote.transport.xmlrpc_client import make_client_transport
 from pelix.security import SecurityError
 from pelix.utilities import check_xml_no_doctype, to_str
@@ -246,7 +255,14 @@ class _ServiceCallProxy:
     Service call proxy
     """
 
-    def __init__(self, name: str, url: str, limits: commons.ClientLimits, headers: dict[str, str]) -> None:
+    def __init__(
+        self,
+        name: str,
+        url: str,
+        limits: commons.ClientLimits,
+        headers: dict[str, str],
+        client: ClientGetter | None = None,
+    ) -> None:
         """
         Sets up the call proxy
 
@@ -254,11 +270,13 @@ class _ServiceCallProxy:
         :param url: End point URL
         :param limits: Limits of the calls
         :param headers: Authentication headers
+        :param client: Gives the HTTP client to use at the time of a call
         """
         self.__name = name
         self.__url = url
         self.__limits = limits
         self.__headers = headers
+        self.__client = client
 
     def __getattr__(self, name: str) -> Any:
         """
@@ -271,7 +289,9 @@ class _ServiceCallProxy:
         proxy = xmlrpclib.ServerProxy(
             self.__url,
             allow_none=True,
-            transport=make_client_transport(self.__url, self.__limits, self.__headers),
+            transport=make_client_transport(
+                self.__url, self.__limits, self.__headers, self.__client() if self.__client else None
+            ),
         )
         return getattr(proxy, f"{self.__name}.{name}")
 
@@ -283,7 +303,8 @@ class _ServiceCallProxy:
     pelix.remote.PROP_REMOTE_CONFIGS_SUPPORTED,
     (XMLRPC_CONFIGURATION,),
 )
-class XmlRpcServiceImporter(commons.AbstractRpcServiceImporter):
+@RequiresBest("_http_client", HttpClient, optional=True)
+class XmlRpcServiceImporter(commons.AbstractRpcServiceImporter, HttpClientUser):
     """
     XML-RPC Remote Services importer
     """
@@ -317,7 +338,13 @@ class XmlRpcServiceImporter(commons.AbstractRpcServiceImporter):
         # Return the proxy
         assert self._context is not None
         headers = security.get_auth_headers(self._context, "remote.xmlrpc", access_url, endpoint.properties)
-        return _ServiceCallProxy(endpoint.name, access_url, commons.get_client_limits(self._context), headers)
+        return _ServiceCallProxy(
+            endpoint.name,
+            access_url,
+            commons.get_client_limits(self._context),
+            headers,
+            self._get_http_client,
+        )
 
     def clear_service_proxy(self, endpoint: ImportEndpoint) -> None:
         """
