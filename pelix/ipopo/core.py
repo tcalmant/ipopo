@@ -181,7 +181,18 @@ class _IPopoService(IPopoService):
 
         # Registries locks
         self.__factories_lock = threading.RLock()
+        # Serializes the operations which change the instances registry: they call components (taking
+        # their locks) while holding it. reconfigure() does not take it. Known limit: a callback
+        # calling such an operation (e.g. instantiate() from @Validate) still deadlocks with another
+        # thread holding this lock and waiting for that component (e.g. kill() or invalidate() of it)
         self.__instances_lock = threading.RLock()
+        # Guards only the __instances and __waiting_handlers dictionaries: never held while calling out, so
+        # that the readers can be called from component callbacks (which hold their component lock). Readers
+        # can then see the intermediate states of an ongoing change: a name briefly absent while a handler
+        # factory is removed, a component both instantiated and waiting while one is added, or a component
+        # INVALID before its start. Reentrant: a finalizer or a signal handler can read the registry in the
+        # thread holding it (e.g. when deleting a waiting component drops the last reference to it)
+        self.__registry_lock = threading.RLock()
         self.__listeners_lock = threading.RLock()
         self.__handlers_lock = threading.RLock()
 
@@ -234,8 +245,9 @@ class _IPopoService(IPopoService):
                         succeeded.add(name)
 
                 # Remove instantiated component from the waiting list
-                for name in succeeded:
-                    del self.__waiting_handlers[name]
+                with self.__registry_lock:
+                    for name in succeeded:
+                        del self.__waiting_handlers[name]
 
     def __remove_handler_factory(self, svc_ref: ServiceReference[handlers_const.HandlerFactory]) -> None:
         """
@@ -274,11 +286,13 @@ class _IPopoService(IPopoService):
                     instance: Any = stored_instance.instance
 
                     # Clean up the stored instance (iPOPO side)
-                    del self.__instances[name]
+                    with self.__registry_lock:
+                        del self.__instances[name]
                     stored_instance.kill()
 
                     # Add the component to the waiting queue
-                    self.__waiting_handlers[name] = (context, instance)
+                    with self.__registry_lock:
+                        self.__waiting_handlers[name] = (context, instance)
 
             # Try to find a new handler factory
             new_ref = self.__context.get_service_reference(
@@ -373,7 +387,8 @@ class _IPopoService(IPopoService):
                 handler.manipulate(stored_instance, instance)
 
             # Store the instance
-            self.__instances[name] = stored_instance
+            with self.__registry_lock:
+                self.__instances[name] = stored_instance
 
         # Start the manager
         stored_instance.start()
@@ -741,7 +756,8 @@ class _IPopoService(IPopoService):
             # Try to instantiate the component immediately
             if not self.__try_instantiate(component_context, instance):
                 # A handler is missing, put the component in the queue
-                self.__waiting_handlers[name] = (component_context, instance)
+                with self.__registry_lock:
+                    self.__waiting_handlers[name] = (component_context, instance)
 
         return instance
 
@@ -756,14 +772,17 @@ class _IPopoService(IPopoService):
         :param properties: The properties to update
         :raise ValueError: Invalid component name
         """
-        with self.__instances_lock:
+        # Look up under the leaf lock only, like the readers: a callback can reconfigure a component while
+        # another thread kills or invalidates it
+        with self.__registry_lock:
             try:
                 stored_instance = self.__instances[name]
             except KeyError:
                 raise ValueError(f"Unknown component instance '{name}'")
 
         # Reconfigure outside of the registry lock: the callbacks it triggers
-        # can call back into the iPOPO service, which would take that lock
+        # can call back into the iPOPO service, which would take that lock.
+        # A component killed meanwhile is ignored
         stored_instance.reconfigure(properties)
 
     def retry_erroneous(self, name: str, properties_update: dict[str, Any] | None = None) -> int:
@@ -810,12 +829,12 @@ class _IPopoService(IPopoService):
 
     def is_registered_instance(self, name: str) -> bool:
         """
-        Tests if the given name is in the instance registry or in the waiting
-        queue
+        Tests if the given name is in the instance registry. The components
+        waiting for their handlers are not tested
 
         :param name: A component name to be tested
         """
-        with self.__instances_lock:
+        with self.__registry_lock:
             return name in self.__instances
 
     def kill(self, name: str) -> None:
@@ -829,9 +848,12 @@ class _IPopoService(IPopoService):
             raise ValueError("Name can't be None or empty")
 
         with self.__instances_lock:
-            try:
-                # Running instance
-                stored_instance = self.__instances.pop(name)
+            with self.__registry_lock:
+                # Running instance, else queued instance
+                stored_instance = self.__instances.pop(name, None)
+                waiting = self.__waiting_handlers.pop(name, None) if stored_instance is None else None
+
+            if stored_instance is not None:
                 if stored_instance.context is None:
                     raise ValueError(f"Component {name} has no context")
 
@@ -843,16 +865,11 @@ class _IPopoService(IPopoService):
 
                 # Update the singleton state flag
                 factory_context.is_singleton_active = False
-            except KeyError:
-                # Queued instance
-                try:
-                    # Extract the component context
-                    context, _ = self.__waiting_handlers.pop(name)
-
-                    # Update the singleton state flag
-                    context.factory_context.is_singleton_active = False
-                except KeyError:
-                    raise ValueError(f"Unknown component instance '{name}'")
+            elif waiting is not None:
+                # Update the singleton state flag
+                waiting[0].factory_context.is_singleton_active = False
+            else:
+                raise ValueError(f"Unknown component instance '{name}'")
 
     def register_factory(self, bundle_context: BundleContext, factory: type[Any]) -> bool:
         """
@@ -921,8 +938,9 @@ class _IPopoService(IPopoService):
                     for name, (context, _) in self.__waiting_handlers.items()
                     if context.factory_context.name == factory_name
                 ]
-                for name in names:
-                    del self.__waiting_handlers[name]
+                with self.__registry_lock:
+                    for name in names:
+                        del self.__waiting_handlers[name]
 
             # Clear the bundle context of the factory
             _set_factory_context(factory_class, None)
@@ -963,7 +981,7 @@ class _IPopoService(IPopoService):
 
         :return: A list of (name, factory name, state) tuples.
         """
-        with self.__instances_lock:
+        with self.__registry_lock:
             return sorted(
                 (name, stored_instance.factory_name, stored_instance.state)
                 for name, stored_instance in self.__instances.items()
@@ -979,7 +997,9 @@ class _IPopoService(IPopoService):
         :return: A list, sorted by name, of dictionaries with the keys ``name``,
                  ``factory`` and ``state``
         """
-        with self.__instances_lock, self.__factories_lock:
+        # Known limit: unregister_factory() holds the factories lock while killing components, so a callback
+        # calling this method can still deadlock with it
+        with self.__factories_lock, self.__registry_lock:
             result: list[dict[str, Any]] = []
             for name, stored_instance in sorted(self.__instances.items()):
                 factory = self.__factories.get(stored_instance.factory_name)
@@ -1020,20 +1040,31 @@ class _IPopoService(IPopoService):
 
         :return: A list of (name, factory name, missing handlers) tuples
         """
-        with self.__instances_lock:
-            result = []
+        # Snapshot the handlers before the leaf lock, not under it: the handler factories methods take the
+        # registry lock while holding the handlers lock. Known limit: they also hold it while starting or
+        # killing components, so a callback calling this method can still deadlock with them
+        with self.__handlers_lock:
+            handlers_ids = set(self._handlers)
+
+        result = []
+        unnamed = []
+        with self.__registry_lock:
             for name, (context, _) in self.__waiting_handlers.items():
                 # Compute missing handlers
                 missing = set(context.factory_context.get_handlers_ids())
-                missing.difference_update(self._handlers.keys())
+                missing.difference_update(handlers_ids)
 
                 if context.factory_context.name is None:
-                    _logger.warning("Found a component without factory name in waiting list (%s)", name)
+                    unnamed.append(name)
                 else:
                     result.append((name, context.factory_context.name, missing))
 
-            result.sort()
-            return result
+        # Log out of the leaf lock, which never calls out
+        for name in unnamed:
+            _logger.warning("Found a component without factory name in waiting list (%s)", name)
+
+        result.sort()
+        return result
 
     def get_instance_properties(self, name: str) -> dict[str, Any]:
         """
@@ -1049,19 +1080,21 @@ class _IPopoService(IPopoService):
         if not is_string(name):
             raise ValueError("Component name must be a string")
 
-        with self.__instances_lock:
+        with self.__registry_lock:
             try:
                 stored_instance = self.__instances[name]
             except KeyError:
                 raise ValueError(f"Unknown component: {name}")
 
-            with stored_instance._lock:
-                context = stored_instance.context
-                if context is None:
-                    # Component has been killed
-                    raise ValueError(f"Unknown component: {name}")
+        # Lock the component out of the registry lock: a callback holding its own component lock can read
+        # the registry
+        with stored_instance._lock:
+            context = stored_instance.context
+            if context is None:
+                # Component has been killed
+                raise ValueError(f"Unknown component: {name}")
 
-                return context.properties.copy()
+            return context.properties.copy()
 
     def get_instance_details(self, name: str) -> dict[str, Any]:
         """
@@ -1117,102 +1150,108 @@ class _IPopoService(IPopoService):
         if not is_string(name):
             raise ValueError("Component name must be a string")
 
-        with self.__instances_lock:
+        with self.__registry_lock:
             if name not in self.__instances:
                 raise ValueError(f"Unknown component: {name}")
 
             stored_instance = self.__instances[name]
-            with stored_instance._lock:
-                result: dict[str, Any] = {}
-                result["name"] = stored_instance.name
 
-                # Factory name
-                result["factory"] = stored_instance.factory_name
+        # Lock the component out of the registry lock, as in get_instance_properties()
+        with stored_instance._lock:
+            if stored_instance.state == StoredInstance.KILLED:
+                # Killed since the registry lookup
+                raise ValueError(f"Unknown component: {name}")
 
-                # Factory bundle
-                result["bundle_id"] = stored_instance.bundle_context.get_bundle().get_bundle_id()
+            result: dict[str, Any] = {}
+            result["name"] = stored_instance.name
 
-                # Component state
-                result["state"] = stored_instance.state
+            # Factory name
+            result["factory"] = stored_instance.factory_name
 
-                # Error details
-                result["error_trace"] = stored_instance.error_trace
-                result["error"] = (
-                    {
-                        "type": f"{type(error).__module__}.{type(error).__qualname__}",
-                        "message": str(error),
-                    }
-                    if (error := stored_instance.error) is not None
-                    else None
-                )
+            # Factory bundle
+            result["bundle_id"] = stored_instance.bundle_context.get_bundle().get_bundle_id()
 
-                # Provided service
-                result["services"] = {}
-                for handler in cast(
-                    list[handlers_const.ServiceProviderHandler],
-                    stored_instance.get_handlers(handlers_const.KIND_SERVICE_PROVIDER),
-                ):
-                    svc_ref = handler.get_service_reference()
-                    if svc_ref is not None:
-                        svc_id = svc_ref.get_property(SERVICE_ID)
-                        result["services"][svc_id] = svc_ref
+            # Component state
+            result["state"] = stored_instance.state
 
-                # Dependencies
-                result["dependencies"] = {}
-                for dependency in cast(
-                    list[handlers_const.DependencyHandler],
-                    stored_instance.get_handlers(handlers_const.KIND_DEPENDENCY),
-                ):
-                    # Dependency
-                    info = result["dependencies"][dependency.get_field()] = cast(dict[str, Any], {})
-                    info["handler"] = type(dependency).__name__
-                    info["valid"] = dependency.is_valid()
+            # Error details
+            result["error_trace"] = stored_instance.error_trace
+            result["error"] = (
+                {
+                    "type": f"{type(error).__module__}.{type(error).__qualname__}",
+                    "message": str(error),
+                }
+                if (error := stored_instance.error) is not None
+                else None
+            )
 
-                    # Requirement
-                    req = dependency.requirement
-                    if req is not None:
-                        info["specification"] = req.specification
-                        info["specifications"] = list(req.specifications)
-                        info["match_any"] = req.match_any
-                        info["filter"] = str(req.filter) if req.filter else None
-                        info["optional"] = req.optional
-                        info["aggregate"] = req.aggregate
+            # Provided service
+            result["services"] = {}
+            for handler in cast(
+                list[handlers_const.ServiceProviderHandler],
+                stored_instance.get_handlers(handlers_const.KIND_SERVICE_PROVIDER),
+            ):
+                svc_ref = handler.get_service_reference()
+                if svc_ref is not None:
+                    svc_id = svc_ref.get_property(SERVICE_ID)
+                    result["services"][svc_id] = svc_ref
 
-                    # Bindings
-                    info["bindings"] = dependency.get_bindings()
+            # Dependencies
+            result["dependencies"] = {}
+            for dependency in cast(
+                list[handlers_const.DependencyHandler],
+                stored_instance.get_handlers(handlers_const.KIND_DEPENDENCY),
+            ):
+                # Dependency
+                info = result["dependencies"][dependency.get_field()] = cast(dict[str, Any], {})
+                info["handler"] = type(dependency).__name__
+                info["valid"] = dependency.is_valid()
 
-                # Requirements preventing the validation
-                result["unsatisfied"] = [
-                    {"field": field, **{key: info.get(key) for key in _UNSATISFIED_KEYS}}
-                    for field, info in result["dependencies"].items()
-                    if not info["valid"]
-                ]
+                # Requirement
+                req = dependency.requirement
+                if req is not None:
+                    info["specification"] = req.specification
+                    info["specifications"] = list(req.specifications)
+                    info["match_any"] = req.match_any
+                    info["filter"] = str(req.filter) if req.filter else None
+                    info["optional"] = req.optional
+                    info["aggregate"] = req.aggregate
 
-                # Properties
-                if stored_instance.context is not None:
-                    properties = stored_instance.context.properties.items()
-                    result["properties"] = {str(key): str(value) for key, value in properties}
-                else:
-                    result["properties"] = {"ERROR": "No component context found"}
+                # Bindings
+                info["bindings"] = dependency.get_bindings()
 
-                # Hidden properties, as the secrets the component holds: tools can tell
-                # which ones are set without revealing them
-                getter = getattr(
-                    stored_instance.instance,
-                    f"{constants.IPOPO_HIDDEN_PROPERTY_PREFIX}{constants.IPOPO_GETTER_SUFFIX}",
-                    None,
-                )
-                result["hidden_properties"] = (
-                    {
-                        key: getter(stored_instance.instance, key) if getter is not None else None
-                        for key in stored_instance.context.factory_context.hidden_properties
-                    }
-                    if stored_instance.context is not None
-                    else {}
-                )
+            # Requirements preventing the validation
+            result["unsatisfied"] = [
+                {"field": field, **{key: info.get(key) for key in _UNSATISFIED_KEYS}}
+                for field, info in result["dependencies"].items()
+                if not info["valid"]
+            ]
 
-                # All done
-                return result
+            # Properties
+            if stored_instance.context is not None:
+                properties = stored_instance.context.properties.items()
+                result["properties"] = {str(key): str(value) for key, value in properties}
+            else:
+                result["properties"] = {"ERROR": "No component context found"}
+
+            # Hidden properties, as the secrets the component holds: tools can tell
+            # which ones are set without revealing them
+            getter = getattr(
+                stored_instance.instance,
+                f"{constants.IPOPO_HIDDEN_PROPERTY_PREFIX}{constants.IPOPO_GETTER_SUFFIX}",
+                None,
+            )
+            result["hidden_properties"] = (
+                {
+                    key: getter(stored_instance.instance, key) if getter is not None else None
+                    for key in stored_instance.context.factory_context.hidden_properties
+                }
+                if stored_instance.context is not None
+                else {}
+            )
+
+            # All done
+            return result
 
     def get_instance_error(self, name: str) -> BaseException | None:
         """
@@ -1224,7 +1263,7 @@ class _IPopoService(IPopoService):
         :return: The last validation exception, or None
         :raise ValueError: Invalid component name
         """
-        with self.__instances_lock:
+        with self.__registry_lock:
             try:
                 return self.__instances[name].error
             except KeyError:

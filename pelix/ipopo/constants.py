@@ -444,8 +444,8 @@ class IPopoService(Protocol):
 
     def is_registered_instance(self, name: str) -> bool:
         """
-        Tests if the given name is in the instance registry or in the waiting
-        queue
+        Tests if the given name is in the instance registry. The components
+        waiting for their handlers are not tested
 
         :param name: A component name to be tested
         """
