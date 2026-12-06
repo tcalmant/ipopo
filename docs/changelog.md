@@ -343,6 +343,10 @@ Unreleased
   a `HEAD` route is handled by the `GET` route
 * The basic HTTP service doesn't send the body of the answer to a `HEAD`
   request, as the asynchronous one already did
+* Async HTTP service: fixed the "Error closing the event loop" logged at stop
+  once the default executor of the loop had been used, by a servlet calling
+  `loop.run_in_executor(None, ...)` or `asyncio.to_thread()`, or by the
+  resolution of a host name. The executor is now shut down properly
 * The `path` type of the routes accepts any character, as the default type
   does, plus slashes: dots and dashes were refused, so a route like
   `/upload/<filename:path>` didn't match `file.txt`. It can contain `..`

@@ -1027,8 +1027,8 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         except Exception:
             self._logger.exception("Error running async HTTP server")
         finally:
-            if self._loop is not None:
-                self._loop.stop()
+            # No loop.stop() here: the loop isn't running anymore, and a stop request
+            # would break the next run_until_complete() of invalidate()
             self._stop_done_event.set()
 
     async def _run_server(self) -> None:

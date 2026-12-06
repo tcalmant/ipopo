@@ -6,11 +6,13 @@ Pelix async HTTP service test module.
 :author: Thomas Calmant
 """
 
+import asyncio
 import http.client as httplib
 import importlib.util
 import io
 import logging
 import threading
+import time
 import unittest
 from typing import Any, cast
 
@@ -23,6 +25,7 @@ from tests.http.utils import (
     SIMPLE_SERVLET_FACTORY,
     install_ipopo,
     instantiate_server,
+    kill_server,
 )
 
 if importlib.util.find_spec("aiohttp") is None:
@@ -274,6 +277,57 @@ class StreamedSyncResponseTest(unittest.TestCase):
         response = self.request("error")
         self.assertEqual(response.status, 200)
         self.assertRaises(httplib.IncompleteRead, response.read)
+
+
+class DefaultExecutorServlet:
+    """
+    Asynchronous servlet running a blocking call in the default executor of the loop
+    """
+
+    async def do_async_GET(
+        self, request: http.AbstractAsyncHTTPServletRequest, response: http.AbstractAsyncHTTPServletResponse
+    ) -> None:
+        """
+        Sleeps in the default executor, as the "mode" query parameter says
+        """
+        if request.get_query().get("mode") == ["to_thread"]:
+            await asyncio.to_thread(time.sleep, 0)
+        else:
+            await asyncio.get_running_loop().run_in_executor(None, time.sleep, 0)
+        await response.send_content(200, "ok", "text/plain")
+
+
+class DefaultExecutorStopTest(unittest.TestCase):
+    """
+    Tests the stop of the async service once the default executor of its loop has been used
+    """
+
+    def test_stop(self) -> None:
+        """
+        Stopping the service must not log an error
+        """
+        framework = FrameworkFactory.get_framework()
+        framework.start()
+        self.addCleanup(FrameworkFactory.delete_framework)
+        ipopo = install_ipopo(framework)
+        framework.install_bundle("pelix.http.basic_async").start()
+        framework.get_bundle_context().register_service(
+            http.HTTP_SERVLET_ASYNC, DefaultExecutorServlet(), {http.HTTP_SERVLET_ASYNC_PATH: "/executor"}
+        )
+
+        # A numeric address: resolving a host name also uses the default executor
+        for mode in ("run_in_executor", "to_thread"):
+            with self.subTest(mode=mode):
+                svc = instantiate_server(
+                    ipopo, http.FACTORY_HTTP_ASYNC, "test-async-executor", "127.0.0.1", 0
+                )
+                conn = httplib.HTTPConnection("127.0.0.1", svc.get_access()[1], timeout=5)
+                conn.request("GET", f"/executor?mode={mode}")
+                self.assertEqual(conn.getresponse().status, 200)
+                conn.close()
+
+                with self.assertNoLogs(level="ERROR"):
+                    kill_server(ipopo, "test-async-executor")
 
 
 # ------------------------------------------------------------------------------
