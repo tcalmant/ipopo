@@ -33,6 +33,7 @@ import contextvars
 import functools
 import io
 import logging
+import socket
 import ssl
 import threading
 import traceback
@@ -1051,8 +1052,15 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                     password=self._key_password.reveal() if self._key_password else None,
                 )
 
+            host = self._address
+            if not self._port:
+                # A random port is drawn per bound address: bind the first address of
+                # the name only, as the synchronous server and the clients' first try do
+                infos = await asyncio.get_running_loop().getaddrinfo(host, 0, type=socket.SOCK_STREAM)
+                host = str(infos[0][4][0])
+
             # Create the site
-            site = aiohttp.web.TCPSite(runner, self._address, self._port, ssl_context=ssl_context)
+            site = aiohttp.web.TCPSite(runner, host, self._port, ssl_context=ssl_context)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
                 self._executor = executor

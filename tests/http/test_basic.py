@@ -518,6 +518,18 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
 
         return get_http_code(self._port, DEFAULT_HOST, uri, method, headers, content)
 
+    def test_random_port_first_address(self) -> None:
+        """
+        With a random port, the first address of the host name listens on the announced port
+        """
+        # Clients connect to the addresses in this order: a refused connection to
+        # the first one costs seconds on Windows, as the connection is retried
+        family, socktype, proto, _, sockaddr = socket.getaddrinfo(
+            DEFAULT_HOST, self.http_svc.get_access()[1], type=socket.SOCK_STREAM
+        )[0]
+        with socket.socket(family, socktype, proto) as sock:
+            sock.connect(sockaddr)
+
     def testGetServerInfo(self) -> None:
         """
         Test server information methods

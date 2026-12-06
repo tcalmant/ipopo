@@ -347,6 +347,10 @@ Unreleased
   their computed `Content-Length` and the error pages, then streamed to the
   client, also as soon as the servlet calls `get_wfile().flush()`. A servlet
   failing after that point gets its connection closed instead of an error page
+* Async HTTP service: with a random port, the server only listens on the first
+  address of its host name, like the basic one. It listened on each address of
+  the name (`::1` and `127.0.0.1` for `localhost`), on a different port each,
+  and only announced one of them
 
 ### Services
 
