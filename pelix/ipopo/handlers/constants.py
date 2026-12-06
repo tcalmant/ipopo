@@ -258,6 +258,14 @@ class ServiceProviderHandler(Handler, ABC):
 class DependencyHandler(Handler, ABC):
     """
     Dependency handler abstract class
+
+    A dependency handler has no lock of its own: it uses the lock of its component
+    (``stored_instance.lock``, from ``manipulate()``), under which it changes its state (what
+    ``is_valid()`` reads) and calls ``bind()``, ``unbind()`` or ``update()`` of the component.
+    Otherwise, the component can validate while the handler is valid but its field not injected
+    yet, and the handler and the component can take their locks in opposite orders (deadlock).
+    Conversely, the handler never holds that lock while it calls a consumed service (e.g. a
+    broadcast proxy): the service may wait for a thread which needs the component.
     """
 
     requirement: "Requirement"

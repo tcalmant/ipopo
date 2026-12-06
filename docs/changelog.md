@@ -481,6 +481,17 @@ Unreleased
   invalidated right after, instead of staying `VALID` with an unset field, and
   a component invalidated during its validation (e.g. by a listener of its
   `VALIDATED` event) is no longer validated again, nor announced `VALIDATED`
+* The dependency handlers (`@Requires`, `@RequiresBest`, `@RequiresVarFilter`, `@Temporal`,
+  `@RequiresMap`, `@RequiresBroadcast`) now use the lock of their component instead of their
+  own. This fixes a `@Validate` called before the injection of a required field, when another
+  thread checked the component in between (`reconfigure()`, the arrival of another required
+  service), and deadlocks between a component and its dependency handlers: `instantiate()`,
+  the departure of a required service or `get_instance_details()` racing with the arrival of a
+  service. A third-party dependency handler must do the same: it uses the lock given by
+  `StoredInstance.lock` (new, provisional: the locking model may change later) in
+  `manipulate()`, see `DependencyHandler`. The proxy of `@RequiresBroadcast` now calls the
+  services without holding any lock, on a copy of the bound services: a service may wait for
+  another thread injecting a service in the caller component
 
 ### Shell
 
