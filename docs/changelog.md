@@ -609,6 +609,9 @@ Unreleased
   a line as a `pelix.security.Secret`, without echo in the console. The remote
   and XMPP shells have no echo control. It raises an `EOFError` when there is
   nothing to read
+* Fixed `ShellSession.prompt()` in the remote and XMPP shells, and with any
+  `IOHandler` reading a stream: it returned the line with its end of line. It
+  now removes it, as the console does
 * The remote shell can listen on a Unix domain socket (Linux and macOS), with
   the new `pelix.shell.unix.path` property or the `--unix` argument of
   `python -m pelix.shell.remote`. The socket is created with the mode `0600` in

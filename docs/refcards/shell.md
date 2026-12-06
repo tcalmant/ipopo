@@ -608,6 +608,8 @@ What's your name? Thomas
 Hello, Thomas !
 ```
 
+`session.prompt()` returns the line without its end of line, whatever the front end.
+
 A command reading a password calls `session.prompt_secret("Password: ")` instead of
 `session.prompt()`: it returns the line, without its end of line, as a
 `pelix.security.Secret[str]` (see the security reference card). The console reads it

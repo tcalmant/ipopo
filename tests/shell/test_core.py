@@ -1073,6 +1073,23 @@ class PromptSecretTest(unittest.TestCase):
             with self.subTest(in_stream=in_stream), self.assertRaises(EOFError):
                 beans.ShellSession(beans.IOHandler(in_stream, StringIO())).prompt_secret()
 
+    def test_prompt_stream(self) -> None:
+        """
+        A stream front end gives the answer to prompt() without its end of line, as input() does
+        """
+        for line, expected in (
+            ("an answer\n", "an answer"),
+            (" spaced \r\n", " spaced "),
+            ("no end of line", "no end of line"),
+            ("\n", ""),
+            ("", ""),
+        ):
+            with self.subTest(line=line):
+                output = StringIO()
+                session = beans.ShellSession(beans.IOHandler(StringIO(line), output))
+                self.assertEqual(session.prompt("Question? "), expected)
+                self.assertEqual(output.getvalue(), "Question? ")
+
     def test_console(self) -> None:
         """
         The console reads the secret without echo
