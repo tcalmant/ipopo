@@ -1116,19 +1116,28 @@ class _IPopoService(IPopoService):
             except KeyError:
                 raise ValueError(f"Unknown component: {name}")
 
-        # Lock the component out of the registry lock: a callback holding its own component lock can read
-        # the registry
-        with stored_instance._lock:
-            context = stored_instance.context
-            if context is None:
-                # Component has been killed
-                raise ValueError(f"Unknown component: {name}")
+        # Not under the component lock: the callback of another component, holding its own lock, can call
+        # this method while that component waits for it. Copying a dict is atomic
+        context = stored_instance.context
+        if context is None:
+            # Component has been killed
+            raise ValueError(f"Unknown component: {name}")
 
-            return context.properties.copy()
+        properties = context.properties.copy()
+
+        # kill() removes the component from the registry before its @Invalidate can change them
+        if not self.__is_current(name, stored_instance):
+            raise ValueError(f"Unknown component: {name}")
+
+        return properties
 
     def get_instance_details(self, name: str) -> dict[str, Any]:
         """
-        Retrieves a snapshot of the given component instance.
+        Retrieves a snapshot of the given component instance, without waiting
+        for the component: the state, the error raised by the callback, if
+        any, and its trace are consistent with each other, but the other values can be read on both sides of a
+        change of the component (e.g. a dependency bound after its validity
+        was read).
         The result dictionary has the following keys:
 
         * ``name``: The component name
@@ -1186,9 +1195,13 @@ class _IPopoService(IPopoService):
 
             stored_instance = self.__instances[name]
 
-        # Lock the component out of the registry lock, as in get_instance_properties()
-        with stored_instance._lock:
-            if stored_instance.state == StoredInstance.KILLED:
+        # Not under the component lock, as in get_instance_properties(): each value is read at once, but the
+        # component can change between two of them (e.g. a dependency bound after its validity was read)
+        try:
+            context = stored_instance.context
+            instance = stored_instance.instance
+            state, error, error_trace = stored_instance.status
+            if context is None:
                 # Killed since the registry lookup
                 raise ValueError(f"Unknown component: {name}")
 
@@ -1202,16 +1215,16 @@ class _IPopoService(IPopoService):
             result["bundle_id"] = stored_instance.bundle_context.get_bundle().get_bundle_id()
 
             # Component state
-            result["state"] = stored_instance.state
+            result["state"] = state
 
             # Error details
-            result["error_trace"] = stored_instance.error_trace
+            result["error_trace"] = error_trace
             result["error"] = (
                 {
                     "type": f"{type(error).__module__}.{type(error).__qualname__}",
                     "message": str(error),
                 }
-                if (error := stored_instance.error) is not None
+                if error is not None
                 else None
             )
 
@@ -1258,30 +1271,42 @@ class _IPopoService(IPopoService):
             ]
 
             # Properties
-            if stored_instance.context is not None:
-                properties = stored_instance.context.properties.items()
-                result["properties"] = {str(key): str(value) for key, value in properties}
-            else:
-                result["properties"] = {"ERROR": "No component context found"}
+            properties = context.properties.copy().items()
+            result["properties"] = {str(key): str(value) for key, value in properties}
 
             # Hidden properties, as the secrets the component holds: tools can tell
             # which ones are set without revealing them
             getter = getattr(
-                stored_instance.instance,
+                instance,
                 f"{constants.IPOPO_HIDDEN_PROPERTY_PREFIX}{constants.IPOPO_GETTER_SUFFIX}",
                 None,
             )
-            result["hidden_properties"] = (
-                {
-                    key: getter(stored_instance.instance, key) if getter is not None else None
-                    for key in stored_instance.context.factory_context.hidden_properties
-                }
-                if stored_instance.context is not None
-                else {}
-            )
+            result["hidden_properties"] = {
+                key: getter(instance, key) if getter is not None else None
+                for key in context.factory_context.hidden_properties
+            }
+        except Exception:
+            if self.__is_current(name, stored_instance):
+                raise
+            # The handlers of a component being killed can fail while they are cleared
+            raise ValueError(f"Unknown component: {name}") from None
 
-            # All done
-            return result
+        # kill() removes the component from the registry before clearing it: discard what was read meanwhile
+        if not self.__is_current(name, stored_instance):
+            raise ValueError(f"Unknown component: {name}")
+
+        return result
+
+    def __is_current(self, name: str, stored_instance: StoredInstance) -> bool:
+        """
+        Checks if the given component is still registered with the given name
+
+        :param name: A component name
+        :param stored_instance: The component looked up with that name
+        :return: True if the registry still associates the name to that component
+        """
+        with self.__registry_lock:
+            return self.__instances.get(name) is stored_instance
 
     def get_instance_error(self, name: str) -> BaseException | None:
         """

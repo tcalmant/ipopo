@@ -219,6 +219,7 @@ class StoredInstance:
         "__all_handlers",
         "__pending_check",
         "__replaying",
+        "__status",
         "__warned_hidden",
         "_controllers_state",
         "_handlers",
@@ -227,12 +228,9 @@ class StoredInstance:
         "_logger",
         "bundle_context",
         "context",
-        "error",
-        "error_trace",
         "factory_name",
         "instance",
         "name",
-        "state",
     )
 
     INVALID = 0
@@ -290,14 +288,9 @@ class StoredInstance:
         # Component instance
         self.instance: Any = instance
 
-        # Set the instance state
-        self.state = StoredInstance.INVALID
-
-        # Stack track of validation error
-        self.error_trace: str | None = None
-
-        # Last validation exception (keeps its traceback alive until cleared)
-        self.error: BaseException | None = None
+        # State, last validation exception (keeps its traceback alive until cleared) and its formatted
+        # trace: replaced as a whole, so that the readers without the component lock see them consistent
+        self.__status: tuple[int, BaseException | None, str | None] = (StoredInstance.INVALID, None, None)
 
         # Hidden properties an update has already been refused for: the
         # configuration of a component is resent as a whole on every update
@@ -321,6 +314,39 @@ class StoredInstance:
         for handler in handlers:
             for kind in handler.get_kinds():
                 self._handlers.setdefault(kind, []).append(handler)
+
+    @property
+    def status(self) -> tuple[int, BaseException | None, str | None]:
+        """
+        The state, the last validation error and its formatted trace, read at once
+        """
+        return self.__status
+
+    @property
+    def state(self) -> int:
+        """
+        The current state of the component
+        """
+        return self.__status[0]
+
+    @state.setter
+    def state(self, state: int) -> None:
+        # Writers hold the component lock: no update can be lost
+        self.__status = (state, self.__status[1], self.__status[2])
+
+    @property
+    def error(self) -> BaseException | None:
+        """
+        The last validation exception, or None
+        """
+        return self.__status[1]
+
+    @property
+    def error_trace(self) -> str | None:
+        """
+        The formatted trace of the last validation exception, or None
+        """
+        return self.__status[2]
 
     def __repr__(self) -> str:
         """
@@ -561,14 +587,15 @@ class StoredInstance:
         :param kind: The kind of the handlers to return
         :return: A list of handlers, or an empty list
         """
-        with self._lock:
-            if kind is not None:
-                try:
-                    return self._handlers[kind][:]
-                except KeyError:
-                    return []
+        # No lock: get_instance_details() calls it without the component lock. The handlers are only
+        # cleared by kill(), and copying a list or a set is atomic (see get_instance_details())
+        if kind is not None:
+            try:
+                return self._handlers[kind][:]
+            except KeyError:
+                return []
 
-            return list(self.__all_handlers)
+        return list(self.__all_handlers)
 
     def check_lifecycle(self, replay: bool = True) -> None:
         """
@@ -664,9 +691,7 @@ class StoredInstance:
                 self.context.properties.update(properties_update)
 
             # Reset state
-            self.state = StoredInstance.INVALID
-            self.error_trace = None
-            self.error = None
+            self.__status = (StoredInstance.INVALID, None, None)
 
             # Retry
             self.check_lifecycle()
@@ -703,53 +728,64 @@ class StoredInstance:
                 # Instance is not running...
                 return False
 
-            # Change the state. The invalidation can be nested in a validation
-            # (explicit or failed): restore its pending flag afterwards
-            self.state = StoredInstance.INVALID
-            outer, self.__pending_check = self.__pending_check, False
-            try:
-                # Call the handlers
-                self.__safe_handlers_callback(handlers_const.Handler.pre_invalidate)
-
-                # Call the component
-                if callback:
-                    self.__safe_validation_callback(constants.IPOPO_CALLBACK_INVALIDATE)
-
-                    # Trigger an "Invalidated" event
-                    self._ipopo_service._fire_ipopo_event(
-                        constants.IPopoEvent.INVALIDATED,
-                        self.factory_name,
-                        self.name,
-                    )
-
-                # Call the handlers
-                self.__safe_handlers_callback(handlers_const.Handler.post_invalidate)
-            finally:
-                pending, self.__pending_check = self.__pending_check, outer
-
-            # The component may have been killed by its callback
-            if (
-                pending
-                and replay
-                and self._ipopo_service is not None
-                and all(handler.is_valid() for handler in self.__all_handlers)
-            ):
-                if self.__replaying:
-                    # Checks are deferred during a transition, so a validation
-                    # comes either from a check outside of any (once per
-                    # external event or call) or from a replay. The deferred
-                    # check after validate() runs on a VALID component, so it
-                    # can only invalidate: one replay per external trigger
-                    # bounds the loop of a component removing in its
-                    # validation what its @Invalidate brings back
-                    self._logger.warning("%s: invalidated while revalidating, not validated again", self.name)
-                else:
-                    self.__replaying = True
-                    try:
-                        self.check_lifecycle()
-                    finally:
-                        self.__replaying = False
+            self.__invalidate_steps(callback, replay)
             return True
+
+    def __invalidate_steps(self, callback: bool, replay: bool) -> None:
+        """
+        Invalidates the component, whose lock is held, keeping its current error
+
+        :param callback: If True, call back the component before the invalidation
+        :param replay: See invalidate()
+        """
+        assert self._ipopo_service is not None
+
+        # Change the state. The invalidation can be nested in a validation
+        # (explicit or failed): restore its pending flag afterwards
+        self.state = StoredInstance.INVALID
+        outer, self.__pending_check = self.__pending_check, False
+        try:
+            # Call the handlers
+            self.__safe_handlers_callback(handlers_const.Handler.pre_invalidate)
+
+            # Call the component
+            if callback:
+                self.__safe_validation_callback(constants.IPOPO_CALLBACK_INVALIDATE)
+
+                # Trigger an "Invalidated" event
+                self._ipopo_service._fire_ipopo_event(
+                    constants.IPopoEvent.INVALIDATED,
+                    self.factory_name,
+                    self.name,
+                )
+
+            # Call the handlers
+            self.__safe_handlers_callback(handlers_const.Handler.post_invalidate)
+        finally:
+            pending, self.__pending_check = self.__pending_check, outer
+
+        # The component may have been killed by its callback
+        if (
+            pending
+            and replay
+            and self._ipopo_service is not None
+            and all(handler.is_valid() for handler in self.__all_handlers)
+        ):
+            if self.__replaying:
+                # Checks are deferred during a transition, so a validation
+                # comes either from a check outside of any (once per
+                # external event or call) or from a replay. The deferred
+                # check after validate() runs on a VALID component, so it
+                # can only invalidate: one replay per external trigger
+                # bounds the loop of a component removing in its
+                # validation what its @Invalidate brings back
+                self._logger.warning("%s: invalidated while revalidating, not validated again", self.name)
+            else:
+                self.__replaying = True
+                try:
+                    self.check_lifecycle()
+                finally:
+                    self.__replaying = False
 
     def kill(self) -> bool:
         """
@@ -833,8 +869,7 @@ class StoredInstance:
                 raise RuntimeError(f"{self.name}: Zombies !")
 
             # Clear the error trace
-            self.error_trace = None
-            self.error = None
+            self.__status = (self.state, None, None)
 
             # Checks requested by the callbacks are run once the validation is
             # over: only a check outside of any transition validates
@@ -874,12 +909,14 @@ class StoredInstance:
                     # Killed by a FrameworkException: nothing left to invalidate
                     return False
 
-                # Stop there if the callback failed
-                self.state = StoredInstance.VALID
-                self.invalidate(True)
+                # Stop there if the callback failed. Invalidated without going through VALID, which the
+                # lock-free readers would see: the error raised by the callback, if any, is kept until
+                # ERRONEOUS
+                self.__invalidate_steps(True, False)
 
-                # Consider the component has erroneous
-                self.state = StoredInstance.ERRONEOUS
+                # Consider the component has erroneous (an error of @Invalidate replaces the first one)
+                _, error, trace = self.__status
+                self.__status = (StoredInstance.ERRONEOUS, error, trace)
                 self._ipopo_service._fire_ipopo_event(
                     constants.IPopoEvent.ERRONEOUS, self.factory_name, self.name
                 )
@@ -1081,8 +1118,7 @@ class StoredInstance:
             self._ipopo_service.kill(self.name)
 
             # Store the exception as it is a validation error
-            self.error_trace = traceback.format_exc()
-            self.error = ex
+            self.__status = (self.state, ex, traceback.format_exc())
 
             if ex.needs_stop:
                 # Framework must be stopped...
@@ -1102,8 +1138,7 @@ class StoredInstance:
                 )
 
             # Store the exception as it is a validation error
-            self.error_trace = trace
-            self.error = ex
+            self.__status = (self.state, ex, trace)
 
             return False
 

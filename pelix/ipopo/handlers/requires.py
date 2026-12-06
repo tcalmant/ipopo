@@ -338,11 +338,9 @@ class SimpleDependency(_RuntimeDependency):
 
         :return: A list of ServiceReferences objects
         """
-        with self._lock:
-            if self.reference is not None:
-                return [self.reference]
-
-            return []
+        # No lock, see DependencyHandler.get_bindings(): read the reference once
+        reference = self.reference
+        return [reference] if reference is not None else []
 
     def on_service_arrival(self, svc_ref: ServiceReference[Any]) -> bool | None:
         """
@@ -502,8 +500,8 @@ class AggregateDependency(_RuntimeDependency):
 
         :return: A list of ServiceReferences objects
         """
-        with self._lock:
-            return list(self.services.keys())
+        # No lock, see DependencyHandler.get_bindings(): copying the keys of a dict is atomic
+        return list(self.services.keys())
 
     def get_value(self) -> Any:
         """

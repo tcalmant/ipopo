@@ -116,6 +116,12 @@ It should also implement the following ones:
 class Handler(ABC):
     """
     Basic handler abstract class
+
+    ``get_instance_details()`` reads handlers without the component lock, possibly from the callback
+    of another component holding its own: ``get_service_reference()`` of the service providers,
+    ``get_field()``, ``is_valid()``, ``get_bindings()`` and ``requirement`` of the dependencies, and
+    the hidden properties getter of the properties handler. They must neither take that lock nor wait
+    for any other, and read their state at once (e.g. a single attribute, or a copy of a dict).
     """
 
     @abstractmethod

@@ -71,10 +71,10 @@ service reaches ``x``), and thread 2 handles a service event of ``x`` whose
 event of ``x`` whose ``@Bind`` calls ``is_registered_factory()``.
 iPOPO itself calls ``kill()`` from the callback which raised a
 :class:`~pelix.constants.FrameworkException`.
-``get_instances()``, ``get_instance_error()`` and ``is_registered_instance()``
-only take a leaf lock: they are safe. ``get_instance_details()``,
-``get_instance_properties()`` and ``reconfigure()`` look the component up under
-that leaf lock, then take the lock of the component (see below).
+``get_instances()``, ``get_instance_details()``, ``get_instance_properties()``,
+``get_instance_error()`` and ``is_registered_instance()`` only take a leaf lock:
+they are safe. ``reconfigure()`` looks the component up under that leaf lock,
+then takes the lock of the component.
 
 * Avoid creating or killing components from a callback: let iPOPO do it with
   ``@Instantiate`` and requirements.
@@ -91,9 +91,8 @@ e.g. ``A`` provides ``svc.a`` and requires ``svc.b``, ``B`` provides ``svc.b``
 and requires ``svc.a``, and a dependency of ``A`` and one of ``B`` change at
 the same time in two threads.
 This includes a servlet requiring the HTTP service which binds the servlets.
-A callback of ``A`` calling ``get_instance_details("B")`` or
-``get_instance_properties("B")`` waits for the lock of ``B`` and adds the same
-kind of edge to the graph.
+A callback of ``A`` calling ``reconfigure("B")`` waits for the lock of ``B`` and
+adds the same kind of edge to the graph.
 
 * Break the cycle: one side looks the service up when it needs it
   (``get_service_reference()`` then ``get_service()``) instead of requiring it,

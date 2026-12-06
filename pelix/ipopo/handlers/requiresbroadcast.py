@@ -256,8 +256,8 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
 
         :return: A list of ServiceReferences objects
         """
-        with self._lock:
-            return list(self._services.keys())
+        # No lock, see DependencyHandler.get_bindings(): copying the keys of a dict is atomic
+        return list(self._services.keys())
 
     def get_field(self) -> str:
         """

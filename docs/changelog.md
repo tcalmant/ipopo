@@ -524,6 +524,15 @@ Unreleased
   that for the lock of a component logs a warning with its stack and the stack
   of the thread holding the lock, then keeps waiting, so that a deadlock
   between components is no longer a silent hang
+* Fixed a deadlock between two components whose callbacks (e.g. `@Validate`) read the details of
+  each other: `get_instance_details()` and `get_instance_properties()` no longer take the lock of
+  the component, nor do the handler methods they call (`get_bindings()`, `is_valid()`,
+  `get_service_reference()`, ...: a custom handler must not wait for a lock there either, see
+  the `Handler` docstring). The state, the error raised by the callback, if any, and its trace in
+  the details are consistent with each other, but the other values can be read on both sides of
+  a change of the component (e.g. a dependency bound after its validity was read). The details
+  and properties of a component killed while they are read raise a `ValueError`, as for an
+  already killed component
 
 ### Shell
 
