@@ -72,6 +72,7 @@ from pelix.internals.registry import (
     ServiceRegistration,
     ServiceRegistry,
 )
+from pelix.internals.statestore import PROP_STATE_STORE_DELAY, StateStore, StateStoreFactory
 from pelix.ldapfilter import OR, LDAPCriteria, LDAPFilter, combine_filters, escape_LDAP
 from pelix.services.condition import CONDITION_ID, CONDITION_ID_TRUE, SERVICE_CONDITION
 from pelix.services.condition import INSTANCE as CONDITION_INSTANCE
@@ -772,6 +773,9 @@ class Framework(Bundle):
         self._stop_requested = False
         self._fw_stop_event.set()
 
+        # The state store, only while the framework runs
+        self._state_store: StateStoreFactory | None = None
+
     def add_property(self, name: str, value: Any) -> bool:
         """
         Adds a property to the framework **if it is not yet set**.
@@ -1239,6 +1243,11 @@ class Framework(Bundle):
                 True,
             )
 
+            # Also before any bundle: a bundle can read its state while it starts
+            self._state_store = StateStoreFactory(self.get_property(PROP_STATE_STORE_DELAY))
+            self._dispatcher.add_bundle_listener(self._state_store)
+            self.register_service(self, StateStore, self._state_store, None, True, factory=True)
+
             # Start all registered bundles (use a copy, just in case...)
             for bundle in self.__bundles.copy().values():
                 try:
@@ -1317,6 +1326,12 @@ class Framework(Bundle):
 
             # All bundles have been stopped, release "wait_for_stop"
             self._fw_stop_event.set()
+
+            # The states live as long as the framework runs
+            if self._state_store is not None:
+                self._dispatcher.remove_bundle_listener(self._state_store)
+                self._state_store.clear()
+                self._state_store = None
 
             # Force the registry clean up
             self._registry.clear()
