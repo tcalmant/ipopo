@@ -139,7 +139,13 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
         self._context = context
 
         # Start the notification pool
-        self._pool = pelix.threadpool.ThreadPool(2, logname="mqtt-notifications")
+        self._pool = pelix.threadpool.ThreadPool(
+            2,
+            logname="mqtt-notifications",
+            threads=pelix.threadpool.threads_available(
+                context.get_property(constants.PROP_THREADS_AVAILABLE)
+            ),
+        )
         self._pool.start()
 
         # Start the loop thread

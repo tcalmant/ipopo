@@ -25,6 +25,7 @@ Temporal dependency handler
     limitations under the License.
 """
 
+import asyncio
 import logging
 import math
 import threading
@@ -33,11 +34,12 @@ from typing import Any, Generic, TypeVar, cast
 
 import pelix.ipopo.constants as ipopo_constants
 from pelix import utilities
-from pelix.constants import ActivatorProto, BundleActivator
+from pelix.constants import PROP_THREADS_AVAILABLE, ActivatorProto, BundleActivator
 from pelix.framework import BundleContext
 from pelix.internals.registry import ServiceReference, ServiceRegistration
 from pelix.ipopo.contexts import ComponentContext, Requirement
 from pelix.ipopo.handlers import constants, requires
+from pelix.threadpool import threads_available
 
 # ------------------------------------------------------------------------------
 
@@ -259,6 +261,51 @@ class _TemporalProxy(Generic[T]):
         return self.__event.is_set() and bool(self.__event.data)
 
 
+class _LoopTimer:
+    """
+    A timer of an event loop, armed and cancelled from any thread: the handles of a
+    loop must be created and cancelled in its own thread
+    """
+
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, delay: float, callback: Callable[..., Any], *args: Any
+    ):
+        """
+        :raise RuntimeError: The loop is closed
+        """
+        self._loop = loop
+        self._lock = threading.Lock()
+        self._handle: asyncio.TimerHandle | None = None
+        self._cancelled = False
+        self._in_loop(self._arm, delay, callback, args)
+
+    def _in_loop(self, method: Callable[..., Any], *args: Any) -> None:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop:
+            method(*args)
+        else:
+            self._loop.call_soon_threadsafe(method, *args)
+
+    def _arm(self, delay: float, callback: Callable[..., Any], args: tuple[Any, ...]) -> None:
+        with self._lock:
+            if not self._cancelled:
+                self._handle = self._loop.call_later(delay, callback, *args)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            handle = self._handle
+        if handle is not None:
+            try:
+                self._in_loop(handle.cancel)
+            except RuntimeError:
+                # Closed loop: the timer won't fire anyway
+                pass
+
+
 class TemporalDependency(requires.SimpleDependency):
     """
     Manages a temporal dependency field
@@ -278,9 +325,12 @@ class TemporalDependency(requires.SimpleDependency):
         self.__timeout = timeout
 
         # The delayed unbind timer
-        self.__timer: threading.Timer | None = None
+        self.__timer: threading.Timer | _LoopTimer | None = None
         self.__timer_args: tuple[Any, ...] | None = None
         self.__still_valid = False
+
+        # Without threads, the loop which runs the timers, captured at start
+        self.__loop: asyncio.AbstractEventLoop | None = None
 
         # The injected value is the proxy
         self._value = _TemporalProxy(self.__timeout)
@@ -298,6 +348,38 @@ class TemporalDependency(requires.SimpleDependency):
         self.__still_valid = False
         self._value = None
         super().clear()
+
+    def start(self) -> None:
+        """
+        Starts the dependency. Without threads, it must be started from the event loop
+        which will run its timers.
+
+        :raise RuntimeError: No thread and no running event loop
+        """
+        assert self._context is not None
+        self.__loop = None
+        if not threads_available(self._context.get_property(PROP_THREADS_AVAILABLE)):
+            try:
+                self.__loop = asyncio.get_running_loop()
+            except RuntimeError:
+                raise RuntimeError(
+                    "A @Temporal dependency without threads must be started from its event loop "
+                    "(no running loop here)"
+                ) from None
+        super().start()
+
+    def __start_timer(self) -> threading.Timer | _LoopTimer:
+        """
+        Starts the delayed unbind timer
+
+        :raise RuntimeError: The timer can't start
+        """
+        if self.__loop is not None:
+            return _LoopTimer(self.__loop, self.__timeout, self.__unbind_call, False)
+
+        timer = threading.Timer(self.__timeout, self.__unbind_call, (False,))
+        timer.start()
+        return timer
 
     def on_service_arrival(self, svc_ref: ServiceReference[Any]) -> None:
         """
@@ -329,25 +411,26 @@ class TemporalDependency(requires.SimpleDependency):
         """
         with self._lock:
             if svc_ref is self.reference:
-                # Forget about the service
-                self._value.unset_service()
-
-                # Clear the reference
-                self.reference = None
-
                 # Look for a replacement
                 assert self._context is not None and self._ipopo_instance is not None
-
-                self._pending_ref = self._context.get_service_reference(
+                pending_ref = self._context.get_service_reference(
                     self.requirement.lookup_specification, self.requirement.lookup_filter
                 )
 
-                if self._pending_ref is None:
+                # Started before any change: if it fails, the dependency is left as it was.
+                # The timer can't call back before the end of this block: it takes the lock
+                timer = self.__start_timer() if pending_ref is None else None
+
+                # Forget about the service
+                self._value.unset_service()
+                self.reference = None
+                self._pending_ref = pending_ref
+
+                if timer is not None:
                     # No replacement found yet, wait a little
                     self.__still_valid = True
                     self.__timer_args = (self._value, svc_ref)
-                    self.__timer = threading.Timer(self.__timeout, self.__unbind_call, (False,))
-                    self.__timer.start()
+                    self.__timer = timer
                 else:
                     # Notify iPOPO immediately
                     self._ipopo_instance.unbind(self, self._value, svc_ref)

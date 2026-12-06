@@ -34,6 +34,7 @@ from concurrent.futures.thread import ThreadPoolExecutor
 from typing import Any, cast
 from xmlrpc.server import SimpleXMLRPCDispatcher
 
+from pelix.constants import PROP_THREADS_AVAILABLE
 from pelix.framework import BundleContext
 from pelix.http import (
     XML_CONTENT_TYPES,
@@ -67,6 +68,7 @@ from pelix.rsa.providers.distribution import (
     ImportContainer,
     ImportDistributionProvider,
 )
+from pelix.threadpool import threads_available
 from pelix.utilities import check_xml_no_doctype
 
 # ------------------------------------------------------------------------------
@@ -190,7 +192,9 @@ class XmlRpcExportContainer(ExportContainer):
         ExportContainer._validate_component(self, bundle_context, container_props)
         timeout = container_props.get(ECF_XMLRPC_TIMEOUT_PROP, None)
         dp = self._get_distribution_provider()
-        executor = ThreadPoolExecutor(max_workers=5)
+        # Without threads (Pyodide), the calls run in place, in the request handling
+        threads = threads_available(bundle_context.get_property(PROP_THREADS_AVAILABLE))
+        executor = ThreadPoolExecutor(max_workers=5) if threads else None
         # register the ServerDispatcher instance our uri_path
         dp._httpservice.register_servlet(
             dp._uri_path,

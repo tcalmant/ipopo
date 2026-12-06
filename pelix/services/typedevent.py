@@ -422,7 +422,13 @@ class TypedEventAdmin(pelix.services.TypedEventBus, pelix.services.TypedEventMon
         self._history_size = size
         self._history = collections.deque(maxlen=max(size, 1))
 
-        self._pool = pelix.threadpool.ThreadPool(self._nb_threads, logname="typedevent-pool")
+        self._pool = pelix.threadpool.ThreadPool(
+            self._nb_threads,
+            logname="typedevent-pool",
+            threads=pelix.threadpool.threads_available(
+                context.get_property(pelix.constants.PROP_THREADS_AVAILABLE)
+            ),
+        )
         self._pool.start()
         self._delivery = OrderedDelivery(self._pool)
 

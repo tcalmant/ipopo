@@ -822,6 +822,7 @@ class ConfigurationAdmin(services.IConfigurationAdmin):
 
         # Update thread pool
         self._pool: pelix.threadpool.ThreadPool | None = None
+        self._threads = pelix.threadpool.CAN_START_THREADS
 
         # Validation flag
         self.__validated: bool = False
@@ -872,7 +873,10 @@ class ConfigurationAdmin(services.IConfigurationAdmin):
             # The trade-off is that a slow updated() delays the notifications
             # of the other services. No task waits for another one, so this
             # single thread can't deadlock by itself
-            self._pool = pelix.threadpool.ThreadPool(1, logname="ConfigAdmin")
+            self._threads = pelix.threadpool.threads_available(
+                context.get_property(pelix.constants.PROP_THREADS_AVAILABLE)
+            )
+            self._pool = pelix.threadpool.ThreadPool(1, logname="ConfigAdmin", threads=self._threads)
             self._pool.start()
 
             # Validation flag
@@ -899,7 +903,11 @@ class ConfigurationAdmin(services.IConfigurationAdmin):
         if pool is not None:
             # Don't wait for the pool here: a notification being delivered can
             # wait for the iPOPO lock of this component, held while invalidating
-            threading.Thread(target=pool.stop, name="ConfigAdmin-stop", daemon=True).start()
+            if self._threads:
+                threading.Thread(target=pool.stop, name="ConfigAdmin-stop", daemon=True).start()
+            else:
+                # Without threads, the pool runs on the event loop: stopping it never waits
+                pool.stop()
 
     @BindField("_directory")
     def _bind_directory(
