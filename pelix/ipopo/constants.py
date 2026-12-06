@@ -76,6 +76,7 @@ __all__ = [
     "IPOPO_GETTER_SUFFIX",
     "IPOPO_HIDDEN_PROPERTY_PREFIX",
     "IPOPO_INSTANCE_NAME",
+    "IPOPO_LOCK_WAIT_WARNING",
     "IPOPO_METHOD_CALLBACKS",
     "IPOPO_METHOD_FIELD_CALLBACKS",
     "IPOPO_PROPERTY_PREFIX",
@@ -247,6 +248,13 @@ IPOPO_AUTO_RESTART = "pelix.ipopo.auto_restart"
 """
 If True, the component will be re-instantiated after its bundle has been
 updated
+"""
+
+IPOPO_LOCK_WAIT_WARNING = "pelix.ipopo.lock_wait_warning"
+"""
+Framework property: seconds a thread waits for the lock of a component before
+the stacks of the waiting and holding threads are logged (disabled if absent,
+0 or negative)
 """
 
 # ------------------------------------------------------------------------------

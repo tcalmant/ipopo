@@ -519,6 +519,11 @@ Unreleased
   alternatives. The tests have a lock order recorder (`tests/lock_order.py`)
   which reports the cycles in the order the threads acquire the Pelix locks,
   even without a deadlock
+* Added the `pelix.ipopo.lock_wait_warning` framework property, disabled by
+  default: set to a number of seconds (e.g. 5), a thread waiting longer than
+  that for the lock of a component logs a warning with its stack and the stack
+  of the thread holding the lock, then keeps waiting, so that a deadlock
+  between components is no longer a silent hang
 
 ### Shell
 
