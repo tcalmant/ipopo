@@ -142,6 +142,8 @@ class ServiceRegistrationHandler(constants.ServiceProviderHandler):
         # Controller is "on" by default
         self.__controller_on = True
         self.__validated = False
+        # Set while register_service() dispatches the REGISTERED event
+        self.__registering = False
 
         # Service factory flag
         self.__is_factory = is_factory
@@ -291,6 +293,18 @@ class ServiceRegistrationHandler(constants.ServiceProviderHandler):
         # Force service unregistration
         self._unregister_service()
 
+    def clear(self) -> None:
+        """
+        Called by the instance manager when the component is killed, once all
+        its handlers are stopped
+        """
+        # A callback run during the kill can register the service again (a
+        # @Validate replayed in @Invalidate, or one run when a dependency
+        # handler stopping before this one unbinds a service): once every
+        # handler is stopped, nothing can revalidate the component
+        self.__validated = False
+        self._unregister_service()
+
     def _register_service(self) -> None:
         """
         Registers the provided service, if possible
@@ -298,20 +312,39 @@ class ServiceRegistrationHandler(constants.ServiceProviderHandler):
         if self._ipopo_instance is None or self._ipopo_instance.context is None:
             raise ValueError("iPOPO instance not configured")
 
-        if self._registration is None and self.specifications and self.__validated and self.__controller_on:
+        if (
+            self._registration is None
+            and not self.__registering
+            and self.specifications
+            and self.__validated
+            and self.__controller_on
+        ):
             # Use a copy of component properties
             properties = self._ipopo_instance.context.properties.copy()
             bundle_context = self._ipopo_instance.bundle_context
 
-            # Register the service
-            self._registration = bundle_context.register_service(
-                self.specifications,
-                self._ipopo_instance.instance,
-                properties,
-                factory=self.__is_factory,
-                prototype=self.__is_prototype,
-            )
-            self._svc_reference = self._registration.get_reference()
+            # The REGISTERED event is dispatched before register_service()
+            # returns: a listener can invalidate the component (nothing to
+            # unregister yet) or revalidate it (a second registration)
+            self.__registering = True
+            try:
+                registration = bundle_context.register_service(
+                    self.specifications,
+                    self._ipopo_instance.instance,
+                    properties,
+                    factory=self.__is_factory,
+                    prototype=self.__is_prototype,
+                )
+            finally:
+                self.__registering = False
+
+            if not self.__validated or not self.__controller_on:
+                # Invalidated (or switched off) during the registration
+                registration.unregister()
+                return
+
+            self._registration = registration
+            self._svc_reference = registration.get_reference()
 
             # Notify the component
             self._ipopo_instance.safe_callback(
@@ -326,20 +359,24 @@ class ServiceRegistrationHandler(constants.ServiceProviderHandler):
         if self._ipopo_instance is None:
             raise ValueError("iPOPO instance not available")
 
-        if self._registration is not None:
+        # Cleared before unregister(): a listener of the UNREGISTERING event can
+        # validate the component again, which must then register anew. The
+        # reference is kept until then, as check_event() filters on it
+        registration, self._registration = self._registration, None
+        if registration is not None:
+            svc_ref = self._svc_reference
+
             # Ignore error
             try:
-                self._registration.unregister()
+                registration.unregister()
             except BundleException as ex:
                 # Only log the error at this level
                 logger = logging.getLogger(f"{self._ipopo_instance.name}-ServiceRegistration")
                 logger.error("Error unregistering a service: %s", ex)
 
-            # Notify the component (even in case of error)
-            self._ipopo_instance.safe_callback(
-                ipopo_constants.IPOPO_CALLBACK_POST_UNREGISTRATION,
-                self._svc_reference,
-            )
+            if self._svc_reference is svc_ref:
+                # Not registered again meanwhile
+                self._svc_reference = None
 
-            self._registration = None
-            self._svc_reference = None
+            # Notify the component (even in case of error)
+            self._ipopo_instance.safe_callback(ipopo_constants.IPOPO_CALLBACK_POST_UNREGISTRATION, svc_ref)
