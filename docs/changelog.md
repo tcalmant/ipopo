@@ -17,6 +17,15 @@ Unreleased
 
 ### Framework
 
+* Pelix runs in a web page under Pyodide (see the "Pelix in a web browser"
+  reference card). Where no thread can start (Emscripten without pthreads),
+  `ThreadPool` runs its tasks on the asyncio event loop: in order, on the next
+  turns of the loop, `join()` running the pending tasks itself. The new
+  `pelix.threads.available` framework property forces this mode (`false`) or
+  threads (`true`); it is read by ConfigAdmin, EventAdmin, the typed events,
+  the MQTT service and the `@Temporal` handler, whose timer then is a callback
+  of the loop
+
 * The LDAP filters match a `pelix.security.Secret` as they would match its
   value (equality, substrings, approximate and ordering operators), without
   raising its audit event. A filter given by a remote caller must be parsed
@@ -393,6 +402,27 @@ Unreleased
 
 ### iPOPO
 
+* The proxy injected by `@Temporal` has an asynchronous wait for its service:
+  `await proxy.__pelix_wait__(timeout)` gives the service, or raises a
+  `TemporalException`, without blocking the event loop of the caller. A
+  service attribute with that exact name is hidden by the proxy
+
+* Added the component tasks: the `@ComponentTask` method decorator declares an
+  `async def` method run on the event loop of a runner service, and the
+  component stays invalid until the task calls `ready()`. The task is
+  cancelled, without waiting for its end, when the component is invalidated;
+  the next task of the same component name starts only after the end of the
+  previous one, clean up included, whatever their runners. Requires the
+  `pelix.ipopo.handlers.task` bundle and a runner bundle:
+  `pelix.ipopo.runners.loop` (the running loop, e.g. under Pyodide) or
+  `pelix.ipopo.runners.threaded` (a loop in its own thread). The grace delay
+  left to a cancelled task is set by the `task.grace` component property and
+  the `pelix.ipopo.task.grace` framework property. See the component tasks
+  reference card
+* Added the activation handlers (`KIND_ACTIVATION`), which can hold the
+  validation of a component, and the `waiting` entry of
+  `get_instance_details()`, which lists what they wait for. The shell command
+  `ipopo.instance` prints it
 * Inherited `@Requires` (parent class declaring requirements, with or without
   `@ComponentFactory`) are covered by a test (#99)
 * A failing `@Instantiate` constructor no longer prevents the instantiation of
@@ -484,6 +514,19 @@ Unreleased
 
 ### Remote
 
+* Added the HTTP client service (`pelix.remote.http_client`,
+  `pelix.remote.transport.http_client.HttpClient`): the XML-RPC, JSON-RPC and
+  Jabsorb importers, the RSA XML-RPC import container and the client of the
+  dispatcher servlet send their requests through the client with the best
+  ranking, or, without any, the default one of the platform: `http.client`
+  (the transports of `xmlrpc.client` and `jsonrpclib` are kept unchanged), or a
+  synchronous `XMLHttpRequest` under Pyodide. The `make_client_transport()`
+  functions take an optional `client` argument
+
+* Without threads (`pelix.threads.available`), the RSA XML-RPC provider runs
+  the calls it receives in place instead of in its thread pool executor: the
+  `timeout` of its export container (`ECF_XMLRPC_TIMEOUT_PROP`) then doesn't apply
+
 * The service properties holding a `pelix.security.Secret` are left out of the
   endpoints of Remote Services and of Remote Service Admin, and the JSON-RPC
   and Jabsorb transports refuse to serialize a `Secret` (`TypeError`), as
@@ -547,6 +590,9 @@ Unreleased
 
 ### Misc
 
+* Added `FutureResult.wait(timeout)`, the asynchronous variant of
+  `FutureResult.result()`: a coroutine awaits the end of a thread pool task
+  without blocking its event loop, wherever the task runs
 * The log service keeps the exception of the records coming from the `logging`
   module in `LogEntry.exception`, as it already did for `LogService.log()`.
   The traceback, and the frames it references, stay alive until the entry leaves
@@ -556,6 +602,9 @@ Unreleased
   takes a third argument, a `logging.Formatter` format
 * New `LogReader.stream(history, max_size)`: a thread-safe, bounded feed of the
   log entries, discarding the oldest ones when the consumer is too slow
+* Added the `AsyncLogStream` protocol, provided by the streams of the log
+  reader: `get_async(timeout)` and `async for` read the entries without
+  blocking the event loop of the caller. `LogStream` is unchanged
 * `LogEntry.logger_name`: the name of the Python logger which emitted an entry
   (None for entries given to the log service), also used as the record name
 * `InitFileHandler` takes a `search_path` argument: the folders where it looks
@@ -569,6 +618,8 @@ Unreleased
   variable, which were dropped as they were looked for before being expanded
 
 ### Documentation
+
+* Added the "Pelix in a web browser" reference card
 
 * Added the Typed Event reference card, and updated the EventAdmin, HTTP,
   shell and initial configuration ones
