@@ -14,6 +14,7 @@ from typing import Any
 
 import pelix.constants
 from pelix.framework import Bundle, BundleContext, BundleException, FrameworkFactory, ServiceReference
+from pelix.internals.statestore import SERVICE_STATE_STORE
 from pelix.services.condition import SERVICE_CONDITION
 
 # Tests
@@ -236,7 +237,7 @@ class ServicesTest(unittest.TestCase):
         # Nothing was registered
         self.assertListEqual(
             [ref.get_property("objectClass") for ref in self.framework.get_registered_services()],
-            [[SERVICE_CONDITION]],
+            [[SERVICE_CONDITION], [SERVICE_STATE_STORE]],
         )
 
     def testHostileSpecifications(self):
@@ -278,7 +279,7 @@ class ServicesTest(unittest.TestCase):
         # Nothing was registered
         self.assertListEqual(
             [ref.get_property("objectClass") for ref in self.framework.get_registered_services()],
-            [[SERVICE_CONDITION]],
+            [[SERVICE_CONDITION], [SERVICE_STATE_STORE]],
         )
 
     def testServiceReferencesCmp(self):
@@ -466,8 +467,8 @@ class ServicesTest(unittest.TestCase):
         context = self.framework.get_bundle_context()
         assert isinstance(context, BundleContext)
 
-        # Only the services of the framework itself (the true condition)
-        framework_services = 1
+        # Only the services of the framework itself (the true condition, the state store)
+        framework_services = 2
 
         # Get all references count
         all_refs = context.get_all_service_references(None, None)
