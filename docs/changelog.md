@@ -501,6 +501,16 @@ Unreleased
   possibly validated again) by a listener of its own registration, e.g. the
   `@Bind` of a consumer. Likewise, a component validated again by a listener
   of its service unregistration now registers it anew
+* Fixed a deadlock between a component callback (e.g. `@Validate`) calling the iPOPO service and
+  another thread reading the details or properties of that component, or killing or invalidating
+  it while the callback calls `get_instances()`: the read methods (`get_instances()`,
+  `get_instance_details()`, `get_instance_properties()`, `get_instance_error()`,
+  `is_registered_instance()`) no longer wait for the lock serializing the changes of the instances
+  registry. A `kill()` or `invalidate()` of a component still deadlocks with an `instantiate()`
+  called by its own `@Validate`, and `get_instances_providing()` and `get_waiting_components()`
+  still wait for the factories and handlers locks, held while components are killed or started.
+  The read methods can see the intermediate states of an ongoing change (e.g. a component
+  `INVALID` before its start, or briefly absent while a handler factory is removed)
 
 ### Shell
 
