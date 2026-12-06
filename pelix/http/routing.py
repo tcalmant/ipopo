@@ -219,6 +219,18 @@ class HttpDelete(Http):
         super().__init__(route, methods=["DELETE"])
 
 
+class HttpPatch(Http):
+    """
+    Decorates a method handling PATCH requests
+    """
+
+    def __init__(self, route: str) -> None:
+        """
+        :param route: Path handled by the method (beginning with a '/')
+        """
+        super().__init__(route, methods=["PATCH"])
+
+
 # ------------------------------------------------------------------------------
 
 
@@ -271,6 +283,18 @@ class RestDispatcher(Servlet):
     def do_DELETE(self, request: AbstractHTTPServletRequest, response: AbstractHTTPServletResponse) -> None:
         """
         Handles a DELETE request
+        """
+        self._rest_dispatch(request, response)
+
+    def do_PATCH(self, request: AbstractHTTPServletRequest, response: AbstractHTTPServletResponse) -> None:
+        """
+        Handles a PATCH request
+        """
+        self._rest_dispatch(request, response)
+
+    def do_OPTIONS(self, request: AbstractHTTPServletRequest, response: AbstractHTTPServletResponse) -> None:
+        """
+        Handles an OPTIONS request (the CORS preflight requests are answered by the server)
         """
         self._rest_dispatch(request, response)
 

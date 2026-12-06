@@ -31,7 +31,7 @@ from tests.http.utils import (
 __version_info__ = (3, 3, 0)
 __version__ = ".".join(str(x) for x in __version_info__)
 
-HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE")
+HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS")
 
 # ------------------------------------------------------------------------------
 
@@ -383,6 +383,16 @@ class HttpRoutingTests(unittest.TestCase):
 
             @routing.HttpDelete("/delete")
             def delete(self, req: AbstractHTTPServletRequest, resp: AbstractHTTPServletResponse) -> None:
+                self.verb = req.get_command()
+                resp.send_content(200, self.verb)
+
+            @routing.HttpPatch("/patch")
+            def patch(self, req: AbstractHTTPServletRequest, resp: AbstractHTTPServletResponse) -> None:
+                self.verb = req.get_command()
+                resp.send_content(200, self.verb)
+
+            @routing.Http("/options", ["OPTIONS"])
+            def options(self, req: AbstractHTTPServletRequest, resp: AbstractHTTPServletResponse) -> None:
                 self.verb = req.get_command()
                 resp.send_content(200, self.verb)
 

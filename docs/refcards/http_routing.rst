@@ -43,6 +43,10 @@ Note that a method can be decorated multiple times.
    :members:
    :show-inheritance:
 
+.. autoclass:: HttpPatch
+   :members:
+   :show-inheritance:
+
 
 The decorated methods muse have the following signature:
 

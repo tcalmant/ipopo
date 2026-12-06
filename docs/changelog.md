@@ -322,6 +322,10 @@ Unreleased
   the messages it receives (`None` for no limit). Without it, the default
   limit of aiohttp (4 MiB) still applies: bigger frames close the connection
   with the code 1009
+* `RestDispatcher` now dispatches the `PATCH` and `OPTIONS` requests: a route
+  declared for one of those verbs was never called, and answered with a 404
+  error. Added the `@HttpPatch` decorator. The CORS preflight requests are
+  still answered by the HTTP service, before any servlet
 * The `path` type of the routes accepts any character, as the default type
   does, plus slashes: dots and dashes were refused, so a route like
   `/upload/<filename:path>` didn't match `file.txt`. It can contain `..`
