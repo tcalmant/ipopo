@@ -169,8 +169,8 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener, abc.ABC):
         :param field: The injected field name
         :param requirement: The Requirement describing this dependency
         """
-        # The internal state lock
-        self._lock: threading.RLock = threading.RLock()
+        # The lock of the component, given by manipulate()
+        self._lock: threading.RLock
 
         # The iPOPO StoredInstance object (given during manipulation)
         self._ipopo_instance: StoredInstance | None = None
@@ -196,6 +196,12 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener, abc.ABC):
         """
         # Store the stored instance...
         self._ipopo_instance = stored_instance
+
+        # Share the component lock: an injection is then atomic for check_lifecycle(), and the
+        # handler and the component can't take their locks in opposite orders. The reference is
+        # kept here, not read from _ipopo_instance, as clear() resets the latter while late
+        # service events (after kill()) and the @Temporal timer still need the lock
+        self._lock = stored_instance.lock
 
         # ... and the bundle context
         self._context = stored_instance.bundle_context

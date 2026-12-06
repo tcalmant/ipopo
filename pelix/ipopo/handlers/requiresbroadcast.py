@@ -181,8 +181,8 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
         :param muffle_exceptions: Flag to not propagate exceptions
         :param proxy_class: Class to use to emulate the missing requirement
         """
-        # The internal state lock
-        self._lock: threading.RLock = threading.RLock()
+        # The lock of the component, given by manipulate()
+        self._lock: threading.RLock
 
         # The iPOPO StoredInstance object (given during manipulation)
         self._ipopo_instance: StoredInstance | None = None
@@ -221,6 +221,12 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
         """
         # Store the stored instance...
         self._ipopo_instance = stored_instance
+
+        # Share the component lock: an injection is then atomic for check_lifecycle(), and the
+        # handler and the component can't take their locks in opposite orders. The reference is
+        # kept here, not read from _ipopo_instance, as clear() resets the latter while late
+        # service events (after kill()) still need the lock
+        self._lock = stored_instance.lock
 
         # ... and the bundle context
         self._context = stored_instance.bundle_context
@@ -448,35 +454,38 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
         else:
             all_members = []
 
+        # The services are called outside of the component lock: one of them may wait for a
+        # thread which needs that lock (e.g. to inject a service in this component)
         with self._lock:
-            if not self._services:
-                # Nothing we can do: return False
-                return False
+            services = list(self._services.values())
 
-            # Copy the list, just in case we have a side effect
-            any_success = False
-            for svc in list(self._services.values()):
+        if not services:
+            # Nothing we can do: return False
+            return False
+
+        any_success = False
+        for svc in services:
+            try:
+                # Find the element to call
+                to_call = svc
+                for member in all_members:
+                    to_call = getattr(to_call, member)
+            except AttributeError:
+                self._logger.warning("%s as no %s member", svc, members_str)
+            else:
                 try:
-                    # Find the element to call
-                    to_call = svc
-                    for member in all_members:
-                        to_call = getattr(to_call, member)
-                except AttributeError:
-                    self._logger.warning("%s as no %s member", svc, members_str)
+                    # Call it
+                    to_call(*args, **kwargs)
+                except Exception:
+                    if not self._muffle_ex:
+                        # Propagate if requested
+                        raise
+
+                    if self._trace_ex:
+                        # Log it
+                        self._logger.exception("Exception occurred")
                 else:
-                    try:
-                        # Call it
-                        to_call(*args, **kwargs)
-                    except Exception:
-                        if not self._muffle_ex:
-                            # Propagate if requested
-                            raise
+                    any_success = True
 
-                        if self._trace_ex:
-                            # Log it
-                            self._logger.exception("Exception occurred")
-                    else:
-                        any_success = True
-
-            # True only if at least one underlying call actually succeeded
-            return any_success
+        # True only if at least one underlying call actually succeeded
+        return any_success
