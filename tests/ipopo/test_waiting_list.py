@@ -10,6 +10,7 @@ import unittest
 
 from pelix.framework import FrameworkFactory
 from pelix.ipopo import constants
+from pelix.ipopo.decorators import ComponentFactory
 from tests.ipopo import install_bundle, install_ipopo
 
 # ------------------------------------------------------------------------------
@@ -313,6 +314,31 @@ class WaitingListTest(unittest.TestCase):
 
         self.waiting.remove(NAME_A)
         self.assertTrue(ipopo.is_registered_instance(NAME_A), "Queued component has been killed")
+
+    def testFrameworkStopAfterIPopo(self):
+        """
+        Stopping the framework must not report an error when the waiting list
+        bundle stops before iPOPO
+        """
+        assert self.framework is not None
+        context = self.framework.get_bundle_context()
+
+        # Start the waiting list after iPOPO, so that it stops first
+        ipopo = install_ipopo(self.framework)
+        waiting_ref = context.get_service_reference(constants.SERVICE_IPOPO_WAITING_LIST)
+        assert waiting_ref is not None
+        waiting_ref.get_bundle().uninstall()
+        install_bundle(self.framework, "pelix.ipopo.waiting")
+
+        # A factory of the framework itself: iPOPO unregisters it when it stops
+        @ComponentFactory("ipopo.tests.waiting.stop")
+        class Factory:
+            pass
+
+        ipopo.register_factory(context, Factory)
+
+        with self.assertNoLogs(level="ERROR"):
+            self.framework.stop()
 
 
 # ------------------------------------------------------------------------------

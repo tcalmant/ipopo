@@ -204,7 +204,9 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         :param event: iPOPO event bean
         """
         if self.__context is None:
-            raise ValueError("Missing context for iPOPO waiting list")
+            # Stopped during the framework stop: iPOPO was hidden, so _stop() couldn't
+            # remove this listener, and the last events of iPOPO are of no use
+            return
 
         kind = event.get_kind()
         if kind == IPopoEvent.REGISTERED:
