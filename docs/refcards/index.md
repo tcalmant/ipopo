@@ -8,6 +8,7 @@ Pelix/iPOPO.
 
 bundles
 services
+state_store
 ipopo
 ipopo_decorators
 ipopo_configadmin

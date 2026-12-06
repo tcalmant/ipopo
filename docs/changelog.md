@@ -31,6 +31,16 @@ Unreleased
 * Added the bundle resources: `Bundle.get_entry()` and `Bundle.find_entries()`
   give access to the files of a package bundle, or to the `<module>.res`
   directory of a module bundle
+* Added the framework state store (`pelix.internals.statestore`), a service
+  registered by the framework itself, which keeps in memory the values a bundle
+  must find again after it has been stopped or updated. Each bundle has its own
+  view, kept under its symbolic name, and each value has a version given by the
+  bundle, checked by the reader. The values of a stopped bundle expire after
+  30 seconds (`pelix.framework.state_store.delay` framework property), unless
+  it starts again before: a bundle stopped longer loses its state. Values are
+  kept as is, so an instance of a class of the old module survives an update:
+  its version tells the reader whether it can use it. See the state store
+  reference card
 * Added `BundleContext.wait_registered()`, which blocks until a service is
   registered for each of the given specifications, optionally matching an LDAP
   filter, and returns one reference per specification, or raises a
