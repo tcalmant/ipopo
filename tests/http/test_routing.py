@@ -6,7 +6,9 @@ Pelix HTTP routing test module.
 :author: Thomas Calmant
 """
 
+import http.client as httplib
 import random
+import socket
 import sys
 import unittest
 import uuid
@@ -426,9 +428,43 @@ class HttpRoutingTests(unittest.TestCase):
 
             for other_method in HTTP_METHODS:
                 if other_method != method:
-                    # Ensure that other HTTP methods are filtered
+                    # Ensure that other HTTP methods are refused, except HEAD served by GET
+                    # and OPTIONS answered by the dispatcher
                     code = self.get_http_code(uri=f"{prefix}/{method.lower()}", method=other_method)
-                    self.assertEqual(code, 404)
+                    if other_method == "OPTIONS":
+                        self.assertEqual(code, 204, (method, other_method))
+                    elif method == "GET" and other_method == "HEAD":
+                        self.assertEqual(code, 200)
+                    else:
+                        self.assertEqual(code, 405, (method, other_method))
+
+        # The refusals list the allowed methods
+        for method, path, expected_code, allowed in (
+            ("POST", "get", 405, "GET, HEAD, OPTIONS"),
+            ("GET", "patch", 405, "OPTIONS, PATCH"),
+            ("OPTIONS", "get-head", 204, "GET, HEAD, OPTIONS"),
+        ):
+            with self.subTest(method=method, path=path):
+                conn = httplib.HTTPConnection(DEFAULT_HOST, self._port)
+                self.addCleanup(conn.close)
+                conn.request(method, f"{prefix}/{path}")
+                result = conn.getresponse()
+                result.read()
+                self.assertEqual(result.status, expected_code)
+                self.assertEqual(result.getheader("Allow"), allowed)
+
+        # HEAD served by a GET route gets no body
+        router.reset()
+        with socket.create_connection((DEFAULT_HOST, self._port)) as sock:
+            sock.sendall(
+                f"HEAD {prefix}/get HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode()
+            )
+            raw = b""
+            while chunk := sock.recv(4096):
+                raw += chunk
+        self.assertEqual(raw.split(b" ", 2)[1], b"200", raw)
+        self.assertTrue(raw.endswith(b"\r\n\r\n"), raw)
+        self.assertEqual(router.verb, "HEAD")
 
         # Try with multi-commands methods
         for method in ("GET", "HEAD"):

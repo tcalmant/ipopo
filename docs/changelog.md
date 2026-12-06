@@ -326,6 +326,12 @@ Unreleased
   declared for one of those verbs was never called, and answered with a 404
   error. Added the `@HttpPatch` decorator. The CORS preflight requests are
   still answered by the HTTP service, before any servlet
+* `RestDispatcher` answers a request on a path handled only for other verbs
+  with an error 405 and an `Allow` header, instead of an error 404, or with a
+  204 answer and that header for an `OPTIONS` request. A `HEAD` request without
+  a `HEAD` route is handled by the `GET` route
+* The basic HTTP service doesn't send the body of the answer to a `HEAD`
+  request, as the asynchronous one already did
 * The `path` type of the routes accepts any character, as the default type
   does, plus slashes: dots and dashes were refused, so a route like
   `/upload/<filename:path>` didn't match `file.txt`. It can contain `..`

@@ -47,6 +47,12 @@ Note that a method can be decorated multiple times.
    :members:
    :show-inheritance:
 
+A ``HEAD`` request without a matching ``HEAD`` route is handled by the
+matching ``GET`` route, and the server sends no body. A request on a path
+handled only for other verbs gets an error 405 with an ``Allow`` header listing
+them, except an ``OPTIONS`` request, which gets a 204 answer with that header.
+A path handled by no route gets an error 404.
+
 
 The decorated methods muse have the following signature:
 

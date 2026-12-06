@@ -293,7 +293,9 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
 
         :param data: Data to be written
         """
-        self._handler.wfile.write(data)
+        if self._handler.command != "HEAD":
+            # Same as the asynchronous server: no body in an answer to HEAD (RFC 9110, 9.3.2)
+            self._handler.wfile.write(data)
 
 
 # ------------------------------------------------------------------------------
