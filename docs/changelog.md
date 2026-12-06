@@ -474,9 +474,10 @@ Unreleased
   service), and deadlocks between a component and its dependency handlers: `instantiate()`,
   the departure of a required service or `get_instance_details()` racing with the arrival of a
   service. A third-party dependency handler must do the same: it uses the lock given by
-  `StoredInstance.lock` (new) in `manipulate()`, see `DependencyHandler`. The proxy of
-  `@RequiresBroadcast` now calls the services without holding any lock, on a copy of the bound
-  services: a service may wait for another thread injecting a service in the caller component
+  `StoredInstance.lock` (new, provisional: the locking model may change later) in
+  `manipulate()`, see `DependencyHandler`. The proxy of `@RequiresBroadcast` now calls the
+  services without holding any lock, on a copy of the bound services: a service may wait for
+  another thread injecting a service in the caller component
 
 ### Shell
 

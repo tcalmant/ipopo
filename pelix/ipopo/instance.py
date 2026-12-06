@@ -186,6 +186,9 @@ class StoredInstance:
         The re-entrant lock of the component, held by every life cycle method. The dependency
         handlers of the component must use it as their own lock (see
         :class:`~pelix.ipopo.handlers.constants.DependencyHandler`)
+
+        Provisional: the locking model of the components may change in a later
+        version, and this property with it
         """
         return self._lock
 
