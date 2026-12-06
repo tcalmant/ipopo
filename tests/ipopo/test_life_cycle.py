@@ -340,6 +340,430 @@ class LifeCycleTest(unittest.TestCase):
             self.ipopo.reconfigure(NAME_A, {"label": "error"})
         self.assertEqual(details(NAME_A)["state"], StoredInstance.VALID)
 
+    def _listen_events(self, trace: list[str]) -> None:
+        """
+        Appends the VALIDATED, INVALIDATED and KILLED iPOPO events to the
+        trace where the components log their callbacks
+        """
+        names = {
+            IPopoEvent.VALIDATED: "<VALIDATED>",
+            IPopoEvent.INVALIDATED: "<INVALIDATED>",
+            IPopoEvent.KILLED: "<KILLED>",
+        }
+
+        class Listener:
+            def handle_ipopo_event(self, event):
+                if event.get_kind() in names:
+                    trace.append(names[event.get_kind()])
+
+        listener = Listener()
+        self.ipopo.add_listener(listener)
+        self.addCleanup(self.ipopo.remove_listener, listener)
+
+    def testReentrantInvalidation(self):
+        """
+        Tests a component whose @Invalidate unbinds one of its optional
+        dependencies: the nested life cycle check is not run inside the
+        invalidation, and is dropped after it as the validity of the
+        handlers didn't change
+        """
+        context = self.framework.get_bundle_context()
+        trace: list[str] = []
+
+        @decorators.ComponentFactory("reentrant-invalidation-factory")
+        @decorators.Provides("test.provided")
+        @decorators.Requires("_boards", "test.whiteboard", aggregate=True, optional=True)
+        class Component:
+            def __init__(self):
+                self._reg = None
+
+            @decorators.Validate
+            def validate(self, context):
+                trace.append("@Validate")
+                self._reg = context.register_service("test.whiteboard", object(), {})
+
+            @decorators.Invalidate
+            def invalidate(self, context):
+                trace.append("@Invalidate-begin")
+                reg, self._reg = self._reg, None
+                reg.unregister()
+                trace.append("@Invalidate-end")
+
+        self.ipopo.register_factory(context, Component)
+        self._listen_events(trace)
+        for action, expected in (
+            (self.ipopo.invalidate, ["@Invalidate-begin", "@Invalidate-end", "<INVALIDATED>"]),
+            (self.ipopo.kill, ["@Invalidate-begin", "@Invalidate-end", "<INVALIDATED>", "<KILLED>"]),
+        ):
+            with self.subTest(action.__name__):
+                self.ipopo.instantiate("reentrant-invalidation-factory", NAME_A)
+                del trace[:]
+                action(NAME_A)
+                self.assertEqual(trace, expected)
+
+                # No service is left behind
+                for spec in ("test.provided", "test.whiteboard"):
+                    self.assertIsNone(context.get_service_reference(spec))
+
+                if self.ipopo.is_registered_instance(NAME_A):
+                    self.assertEqual(self.ipopo.get_instance_details(NAME_A)["state"], StoredInstance.INVALID)
+                    self.ipopo.kill(NAME_A)
+
+    def testReplacedDuringInvalidation(self):
+        """
+        Tests a required dependency replaced during @Invalidate: the old
+        service is unbound before the component is validated again. The
+        explicit invalidate() which follows is the trivial case (no check
+        requested during it); testReentrantInvalidation covers the request.
+        """
+        context = self.framework.get_bundle_context()
+        trace: list[str] = []
+        old, new = object(), object()
+        replacements = [new]
+
+        def name(svc):
+            return "new" if svc is new else "old"
+
+        @decorators.ComponentFactory("invalidation-replaced-factory")
+        @decorators.Requires("_dep", "test.dep")
+        class Component:
+            _dep: object | None = None
+
+            @decorators.Validate
+            def validate(self, context):
+                trace.append(f"@Validate({name(self._dep)})")
+
+            @decorators.Invalidate
+            def invalidate(self, context):
+                trace.append("@Invalidate")
+                if replacements:
+                    context.register_service("test.dep", replacements.pop(), {})
+
+            @decorators.Bind
+            def bind(self, svc, ref):
+                trace.append(f"@Bind({name(svc)})")
+
+            @decorators.Unbind
+            def unbind(self, svc, ref):
+                trace.append(f"@Unbind({name(svc)})")
+
+        self.ipopo.register_factory(context, Component)
+        reg = context.register_service("test.dep", old, {})
+        component = self.ipopo.instantiate("invalidation-replaced-factory", NAME_A)
+        self._listen_events(trace)
+
+        del trace[:]
+        reg.unregister()
+        self.assertEqual(
+            trace,
+            ["@Invalidate", "@Bind(new)", "<INVALIDATED>", "@Unbind(old)", "@Validate(new)", "<VALIDATED>"],
+        )
+        self.assertEqual(self.ipopo.get_instance_details(NAME_A)["state"], StoredInstance.VALID)
+        self.assertIs(component._dep, new)
+
+        del trace[:]
+        self.ipopo.invalidate(NAME_A)
+        self.assertEqual(trace, ["@Invalidate", "<INVALIDATED>"])
+        self.assertEqual(self.ipopo.get_instance_details(NAME_A)["state"], StoredInstance.INVALID)
+        self.ipopo.kill(NAME_A)
+
+    def testInvalidationReplay(self):
+        """
+        Tests a required dependency lost during @Validate and brought back
+        during the @Invalidate which follows: the check requested then is
+        replayed, the component is validated again after the invalidation
+        """
+        context = self.framework.get_bundle_context()
+        trace: list[str] = []
+        regs = []
+
+        @decorators.ComponentFactory("invalidation-replay-factory")
+        @decorators.Requires("_dep", "test.dep", spec_filter="(ok=1)")
+        class Component:
+            @decorators.Validate
+            def validate(self, context):
+                trace.append("@Validate")
+                if regs:
+                    regs.pop().unregister()
+
+            @decorators.Invalidate
+            def invalidate(self, context):
+                trace.append("@Invalidate")
+                context.register_service("test.dep", object(), {"ok": 1})
+
+        self.ipopo.register_factory(context, Component)
+        component = self.ipopo.instantiate("invalidation-replay-factory", NAME_A)
+        self._listen_events(trace)
+
+        # Bound by a service event, as in testValidateLosesDependency
+        regs.append(context.register_service("test.dep", object(), {"ok": 0}))
+        regs[0].set_properties({"ok": 1})
+        self.assertEqual(
+            trace, ["@Validate", "<VALIDATED>", "@Invalidate", "<INVALIDATED>", "@Validate", "<VALIDATED>"]
+        )
+        self.assertEqual(self.ipopo.get_instance_details(NAME_A)["state"], StoredInstance.VALID)
+        self.assertIsNotNone(component._dep)
+        self.ipopo.kill(NAME_A)
+
+    def testInvalidatedWhileValidating(self):
+        """
+        Tests a component explicitly invalidated during its validation (by a
+        listener of its VALIDATED event or by a consumer of its service): the
+        end of the validation must not validate it again, even if its @Invalidate
+        brings back a dependency it lost in @Validate
+        """
+        context = self.framework.get_bundle_context()
+        ipopo = self.ipopo
+        trace: list[str] = []
+        regs = []
+        mode: dict[str, int] = {}
+
+        @decorators.ComponentFactory("invalidated-while-validating-factory")
+        @decorators.Provides("test.provided")
+        @decorators.Requires("_dep", "test.dep")
+        class Provider:
+            @decorators.Validate
+            def validate(self, context):
+                trace.append("@Validate")
+                if mode.get("lose") and regs:
+                    regs.pop().unregister()
+
+            @decorators.Invalidate
+            def invalidate(self, context):
+                trace.append("@Invalidate")
+                if mode.get("lose"):
+                    regs.append(context.register_service("test.dep", object(), {}))
+
+        @decorators.ComponentFactory("invalidating-consumer-factory")
+        @decorators.Requires("_svc", "test.provided")
+        class Consumer:
+            @decorators.Bind
+            def bind(self, svc, ref):
+                ipopo.invalidate(NAME_A)
+
+        class Listener:
+            def handle_ipopo_event(self, event):
+                if (
+                    event.get_kind() == IPopoEvent.VALIDATED
+                    and event.get_component_name() == NAME_A
+                    and mode.get("listener", 0) > 0
+                ):
+                    mode["listener"] -= 1
+                    ipopo.invalidate(NAME_A)
+
+        listener = Listener()
+        self.ipopo.add_listener(listener)
+        self.addCleanup(self.ipopo.remove_listener, listener)
+        self.ipopo.register_factory(context, Provider)
+        self.ipopo.register_factory(context, Consumer)
+
+        # The consumer invalidates the provider from inside the registration
+        # of its service, before the provides handler keeps its registration:
+        # the leak of that service is a defect of that handler, not checked
+        # here (and kept last, as the leaked service outlives the component)
+        for label, config, service_check in (
+            ("listener once", {"listener": 1}, True),
+            ("listener always", {"listener": 1000}, True),
+            ("lost dependency", {"listener": 1, "lose": 1}, True),
+            ("consumer", {"consumer": 1}, False),
+        ):
+            with self.subTest(label):
+                mode.clear()
+                mode.update(config)
+                if mode.get("consumer"):
+                    self.ipopo.instantiate("invalidating-consumer-factory", NAME_B)
+                self.ipopo.instantiate("invalidated-while-validating-factory", NAME_A)
+
+                # Validated by a service event: instantiate() would check the
+                # life cycle again on its own
+                del trace[:]
+                regs.append(context.register_service("test.dep", object(), {}))
+
+                self.assertEqual(trace, ["@Validate", "@Invalidate"])
+                self.assertEqual(self.ipopo.get_instance_details(NAME_A)["state"], StoredInstance.INVALID)
+                if service_check:
+                    self.assertIsNone(context.get_service_reference("test.provided"))
+                for name in (NAME_A, NAME_B):
+                    if self.ipopo.is_registered_instance(name):
+                        self.ipopo.kill(name)
+                while regs:
+                    regs.pop().unregister()
+
+    def testErroneousNeverReplays(self):
+        """
+        Tests a component losing its required dependency in a failing
+        @Validate, brought back by its @Invalidate: it stays ERRONEOUS
+        """
+        context = self.framework.get_bundle_context()
+        trace: list[str] = []
+        regs = []
+
+        @decorators.ComponentFactory("erroneous-no-replay-factory")
+        @decorators.Provides("test.provided")
+        @decorators.Requires("_dep", "test.dep")
+        class Component:
+            @decorators.Validate
+            def validate(self, context):
+                trace.append("@Validate")
+                if regs:
+                    regs.pop().unregister()
+                raise ValueError("Validation failed")
+
+            @decorators.Invalidate
+            def invalidate(self, context):
+                trace.append("@Invalidate")
+                context.register_service("test.dep", object(), {})
+
+        self.ipopo.register_factory(context, Component)
+        regs.append(context.register_service("test.dep", object(), {}))
+        with self.assertLogs(level="ERROR"):
+            self.ipopo.instantiate("erroneous-no-replay-factory", NAME_A)
+
+        self.assertEqual(trace, ["@Validate", "@Invalidate"])
+        self.assertEqual(self.ipopo.get_instance_details(NAME_A)["state"], StoredInstance.ERRONEOUS)
+        self.assertIsNone(context.get_service_reference("test.provided"))
+        self.ipopo.kill(NAME_A)
+
+    def testNoValidationDuringKill(self):
+        """
+        Tests services bound or unbound while kill() stops the handlers: the
+        dying component is never validated again
+        """
+        context = self.framework.get_bundle_context()
+        trace: list[str] = []
+        regs = []
+
+        # The @Unbind of the first dependency stopped registers a service
+        # for the other one, whatever the order of the handlers
+        @decorators.ComponentFactory("kill-unbind-factory")
+        @decorators.Provides("test.provided")
+        @decorators.Requires("_a", "test.a", aggregate=True, optional=True)
+        @decorators.Requires("_b", "test.b", aggregate=True, optional=True)
+        class Unbinding:
+            @decorators.Validate
+            def validate(self, context):
+                trace.append("@Validate")
+
+            @decorators.Unbind
+            def unbind(self, svc, ref):
+                other = "test.b" if ref.get_property("objectClass")[0] == "test.a" else "test.a"
+                if len(regs) < 4:
+                    regs.append(context.register_service(other, object(), {}))
+
+        # Clearing a temporal dependency waiting for a replacement unbinds it
+        @decorators.ComponentFactory("kill-temporal-factory")
+        @decorators.Provides("test.provided")
+        @decorators.Temporal("_t", "test.a", timeout=30)
+        class Waiting:
+            @decorators.Validate
+            def validate(self, context):
+                trace.append("@Validate")
+
+        self.ipopo.register_factory(context, Unbinding)
+        self.ipopo.register_factory(context, Waiting)
+        self._listen_events(trace)
+        for factory, waiting in (("kill-unbind-factory", False), ("kill-temporal-factory", True)):
+            with self.subTest(factory):
+                regs.extend(context.register_service(spec, object(), {}) for spec in ("test.a", "test.b"))
+                self.ipopo.instantiate(factory, NAME_A)
+                if waiting:
+                    # The temporal dependency keeps the component valid
+                    regs.pop(0).unregister()
+
+                del trace[:]
+                self.ipopo.kill(NAME_A)
+                self.assertEqual(trace, ["<INVALIDATED>", "<KILLED>"])
+                self.assertIsNone(context.get_service_reference("test.provided"))
+                while regs:
+                    regs.pop().unregister()
+
+    def testValidateLosesDependency(self):
+        """
+        Tests a component losing its required dependency in @Validate: it is
+        invalidated once validated
+        """
+        context = self.framework.get_bundle_context()
+        trace: list[str] = []
+        regs = []
+
+        @decorators.ComponentFactory("validate-loses-dep-factory")
+        @decorators.Provides("test.provided")
+        @decorators.Requires("_dep", "test.dep", spec_filter="(ok=1)")
+        class Component:
+            _dep: object | None = None
+
+            @decorators.Validate
+            def validate(self, context):
+                trace.append("@Validate")
+                regs.pop().unregister()
+
+            @decorators.Invalidate
+            def invalidate(self, context):
+                trace.append("@Invalidate")
+
+        self.ipopo.register_factory(context, Component)
+        component = self.ipopo.instantiate("validate-loses-dep-factory", NAME_A)
+        self._listen_events(trace)
+
+        # Bound by a service event: instantiate() checks the life cycle after
+        # its own validation, which would hide the defect
+        regs.append(context.register_service("test.dep", object(), {"ok": 0}))
+        regs[0].set_properties({"ok": 1})
+        self.assertEqual(trace, ["@Validate", "<VALIDATED>", "@Invalidate", "<INVALIDATED>"])
+        self.assertEqual(self.ipopo.get_instance_details(NAME_A)["state"], StoredInstance.INVALID)
+        self.assertIsNone(component._dep)
+        self.assertIsNone(context.get_service_reference("test.provided"))
+        self.ipopo.kill(NAME_A)
+
+    def testInvalidationReplayBounded(self):
+        """
+        Tests a component whose validation (@Validate or @PostRegistration)
+        removes its required dependency and whose @Invalidate brings it back:
+        it is validated again only once
+        """
+        context = self.framework.get_bundle_context()
+        trace: list[str] = []
+        regs = []
+        where = []
+
+        @decorators.ComponentFactory("invalidation-flip-flop-factory")
+        @decorators.Provides("test.provided")
+        @decorators.Requires("_dep", "test.dep", spec_filter="(ok=1)")
+        class Component:
+            @decorators.Validate
+            def validate(self, context):
+                trace.append("@Validate")
+                if where == ["validate"]:
+                    regs.pop().unregister()
+
+            @decorators.PostRegistration
+            def post_registration(self, ref):
+                if where == ["post-registration"]:
+                    regs.pop().unregister()
+
+            @decorators.Invalidate
+            def invalidate(self, context):
+                trace.append("@Invalidate")
+                regs.append(context.register_service("test.dep", object(), {"ok": 1}))
+
+        self.ipopo.register_factory(context, Component)
+        self._listen_events(trace)
+        for callback in ("validate", "post-registration"):
+            with self.subTest(callback):
+                where[:] = [callback]
+                self.ipopo.instantiate("invalidation-flip-flop-factory", NAME_A)
+                del trace[:]
+                regs.append(context.register_service("test.dep", object(), {"ok": 0}))
+                with self.assertLogs(level="WARNING"):
+                    regs[0].set_properties({"ok": 1})
+
+                self.assertEqual(trace, ["@Validate", "<VALIDATED>", "@Invalidate", "<INVALIDATED>"] * 2)
+                self.assertEqual(self.ipopo.get_instance_details(NAME_A)["state"], StoredInstance.INVALID)
+                self.assertIsNone(context.get_service_reference("test.provided"))
+                self.ipopo.kill(NAME_A)
+                while regs:
+                    regs.pop().unregister()
+
 
 # ------------------------------------------------------------------------------
 
