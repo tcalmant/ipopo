@@ -307,6 +307,11 @@ class IPopoCommands(pelix.shell.ShellCommandsProvider):
                     for provider in self._ipopo.get_instances_providing(item["specification"])
                 )
 
+        # Activations preventing the validation, e.g. a task not ready yet
+        if details["waiting"]:
+            lines.append("Waiting for:")
+            lines.extend(f"\t{reason}" for reason in details["waiting"])
+
         # Properties
         lines.append("Properties:")
         lines.append(self._utils.make_table(("Key", "Value"), sorted(details["properties"].items()), "\t"))
