@@ -559,6 +559,9 @@ Unreleased
   another thread is read during its change, as its own callbacks see it, and raises a
   `ValueError` if it is killed meanwhile. `get_bindings()` of the dependency handlers and
   `StoredInstance.get_handlers()` no longer take the lock of the component
+* Fixed the departure of a handler factory while another thread registers a component factory:
+  the walk through the factories raised a `RuntimeError`, and the components using the handler
+  were left running
 
 ### Shell
 

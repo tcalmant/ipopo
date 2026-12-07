@@ -321,7 +321,11 @@ class _IPopoService(IPopoService):
 
             # List the components using this handler
             to_stop: set[StoredInstance] = set()
-            for factory_name in self.__factories:
+            with self.__registry_lock:
+                # A copy: register_factory() doesn't take the instances lock held here
+                factories = list(self.__factories)
+
+            for factory_name in factories:
                 _, factory_context = self.__get_factory_with_context(factory_name)
                 if handler_id in factory_context.get_handlers_ids():
                     to_stop.update(self.__get_stored_instances(factory_name))
