@@ -527,6 +527,11 @@ Unreleased
   that for the lock of a component logs a warning with its stack and the stack
   of the thread holding the lock, then keeps waiting, so that a deadlock
   between components is no longer a silent hang
+* Fixed a deadlock between the registration of a factory (`register_factory()` or the start of
+  its bundle) awaited by the waiting list (or by any iPOPO listener instantiating components on
+  its `REGISTERED` event) and an `instantiate()` or an `unregister_factory()` in another
+  thread: they no longer wait for the lock of the factories registry, held while the
+  `REGISTERED` event is sent, while they hold the lock of the instances registry
 
 ### Shell
 

@@ -28,6 +28,7 @@ from pelix.ipopo import decorators
 from pelix.ipopo.constants import IPOPO_LOCK_WAIT_WARNING, IPopoEvent, use_ipopo
 from pelix.ipopo.core import _parse_lock_wait_warning
 from pelix.ipopo.instance import StoredInstance, _WatchedLock
+from pelix.ipopo.waiting import IPopoWaitingList
 from tests.ipopo import install_ipopo
 from tests.lock_order import PELIX_DIR, LockCycle, LockOrderRecorder
 
@@ -224,6 +225,52 @@ wait_interleaved(in_invalidate)
 join_all([killer, thread(reuse)])
 check(reused_during_invalidate == [False], "name reused during the kill")
 check(ipopo.get_instance("n") is new_instance[0], "new instance killed")
+fw.stop()
+print("OK")
+"""
+
+# The waiting list instantiates its components from the REGISTERED event of their factory, sent under the
+# factories lock, while instantiate() and unregister_factory() take the instances lock first: they must
+# neither deadlock with the registration nor run before its end
+REGISTRATION_SCRIPT = """
+from pelix.ipopo.constants import IPopoEvent
+from pelix.ipopo.waiting import IPopoWaitingList
+
+ctx.install_bundle("pelix.ipopo.waiting").start()
+waiting = ctx.get_service(ctx.get_service_reference(IPopoWaitingList))
+events = []
+others = []
+
+@ComponentFactory("late-factory")
+class Late:
+    pass
+
+@ComponentFactory("other-factory")
+class Other:
+    pass
+
+class Listener:
+    def handle_ipopo_event(self, event):
+        events.append((event.get_kind(), event.get_component_name()))
+        if event.get_kind() == IPopoEvent.REGISTERED:
+            others.append(thread(ipopo.instantiate, "other-factory", "other"))
+            others.append(thread(ipopo.unregister_factory, "late-factory"))
+            # Let them reach the locks of the registration
+            others[0].join(.2)
+            check(others[0].is_alive(), "NOT INTERLEAVED")
+
+ipopo.register_factory(ctx, Other)
+# The listener must be called before the waiting list
+ipopo.remove_listener(waiting)
+ipopo.add_listener(Listener())
+ipopo.add_listener(waiting)
+waiting.add("late-factory", "late")
+join_all([thread(ipopo.register_factory, ctx, Late)])
+join_all(others)
+expected = [(IPopoEvent.REGISTERED, None), (IPopoEvent.INSTANTIATED, "late"), (IPopoEvent.VALIDATED, "late")]
+check(events[:3] == expected, f"events during the registration: {events}")
+check((IPopoEvent.UNREGISTERED, None) in events, f"factory not unregistered: {events}")
+check(ipopo.is_registered_instance("other"), "component not instantiated")
 fw.stop()
 print("OK")
 """
@@ -630,13 +677,15 @@ class LockOrderTest(unittest.TestCase):
     def test_serialized_changes(self):
         """
         The registry changes stay serialized: concurrent instantiate() and kill() of components providing
-        services to each other do not deadlock, a name cannot be reused during the kill of its component
-        and a bundle stop waits for the end of the kill of one of its components. A finalizer run during a
-        registry change can read the registry.
+        services to each other do not deadlock, a name cannot be reused during the kill of its component,
+        a factory is neither used nor unregistered during its registration and a bundle stop waits for the
+        end of the kill of one of its components. A finalizer run during a registry change can read the
+        registry.
         """
         for label, script in (
             ("mutual providers", MUTUAL_PROVIDERS_SCRIPT),
             ("name reuse", NAME_REUSE_SCRIPT),
+            ("factory registration", REGISTRATION_SCRIPT),
             ("bundle stop", BUNDLE_STOP_SCRIPT),
             ("finalizer", FINALIZER_SCRIPT),
         ):
@@ -780,6 +829,35 @@ class LockOrderRecorderTest(unittest.TestCase):
             reg.unregister()
             self.ipopo.kill(f"provider-{idx}")
             self.ipopo.kill(f"consumer-{idx}")
+
+        self.recorder.assert_no_cycle()
+
+    def test_waiting_list_vs_instantiate(self):
+        """
+        The waiting list instantiates its components from the REGISTERED event of their factory, while
+        instantiate() takes the instances lock then the factories lock: no cycle without any callback
+        """
+        waiting_bundle = self.context.install_bundle("pelix.ipopo.waiting")
+        waiting_bundle.start()
+        svc_ref = self.context.get_service_reference(IPopoWaitingList)
+        assert svc_ref is not None
+        waiting = self.context.get_service(svc_ref)
+
+        @decorators.ComponentFactory("late-factory")
+        class Late:
+            pass
+
+        @decorators.ComponentFactory("other-factory")
+        class Other:
+            pass
+
+        self.ipopo.register_factory(self.context, Other)
+        waiting.add("late-factory", "late")
+        self.ipopo.register_factory(self.context, Late)
+        self.assertTrue(self.ipopo.is_registered_instance("late"))
+        self.ipopo.instantiate("other-factory", "other")
+        # Framework.stop() hides the iPOPO service first: the waiting list could not remove its listener
+        waiting_bundle.stop()
 
         self.recorder.assert_no_cycle()
 

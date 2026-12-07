@@ -210,6 +210,8 @@ class _IPopoService(IPopoService):
         )
 
         # Registries locks
+        # The REGISTERED event is sent under it, and its listeners instantiate components: never wait
+        # for it while holding the instances lock, see __lock_instances_then_factories()
         self.__factories_lock = threading.RLock()
         # Serializes the operations which change the instances registry: they call components (taking
         # their locks) while holding it. reconfigure() does not take it. Known limit: a callback
@@ -617,6 +619,25 @@ class _IPopoService(IPopoService):
             # Trigger an event
             self._fire_ipopo_event(constants.IPopoEvent.REGISTERED, factory_name)
 
+    def __lock_instances_then_factories(self) -> None:
+        """
+        Takes the instances lock then the factories lock, without waiting for the second one while
+        holding the first one: the listeners of the REGISTERED event, sent under the factories lock,
+        instantiate components (the waiting list does). The caller releases both locks.
+
+        A thread which already holds the instances lock (a callback of a component started or killed
+        under it) cannot release it: it waits while holding it, as it always did.
+        """
+        while True:
+            self.__instances_lock.acquire()
+            if self.__factories_lock.acquire(blocking=False):
+                return
+
+            self.__instances_lock.release()
+            with self.__factories_lock:
+                # Wait for the registration in progress
+                pass
+
     def _unregister_all_factories(self) -> None:
         """
         Unregisters all factories. This method should be called only after the
@@ -632,7 +653,8 @@ class _IPopoService(IPopoService):
 
         :param bundle: A bundle
         """
-        with self.__instances_lock, self.__factories_lock:
+        self.__lock_instances_then_factories()
+        try:
             # Find out which factories must be removed
             to_remove = [
                 factory_name
@@ -646,6 +668,9 @@ class _IPopoService(IPopoService):
                     self.unregister_factory(factory_name)
                 except ValueError as ex:
                     _logger.warning("Error unregistering factory '%s': %s", factory_name, ex)
+        finally:
+            self.__factories_lock.release()
+            self.__instances_lock.release()
 
     def _stop(self) -> None:
         """
@@ -749,11 +774,12 @@ class _IPopoService(IPopoService):
             # Stop working if the framework is stopping
             raise ValueError("Framework is stopping")
 
-        with self.__instances_lock:
-            if name in self.__instances or name in self.__waiting_handlers:
-                raise ValueError(f"'{name}' is an already running instance name")
+        self.__lock_instances_then_factories()
+        try:
+            try:
+                if name in self.__instances or name in self.__waiting_handlers:
+                    raise ValueError(f"'{name}' is an already running instance name")
 
-            with self.__factories_lock:
                 # Can raise a TypeError exception
                 factory, factory_context = self.__get_factory_with_context(factory_name)
 
@@ -776,6 +802,8 @@ class _IPopoService(IPopoService):
                 # Instantiation succeeded: update singleton status
                 if factory_context.is_singleton:
                     factory_context.is_singleton_active = True
+            finally:
+                self.__factories_lock.release()
 
             # Normalize the given properties
             properties = self._prepare_instance_properties(properties, factory_context.properties)
@@ -788,6 +816,8 @@ class _IPopoService(IPopoService):
                 # A handler is missing, put the component in the queue
                 with self.__registry_lock:
                     self.__waiting_handlers[name] = (component_context, instance)
+        finally:
+            self.__instances_lock.release()
 
         return instance
 
@@ -934,7 +964,8 @@ class _IPopoService(IPopoService):
             return False
 
         # Same lock order as instantiate(): instances, then factories
-        with self.__instances_lock, self.__factories_lock:
+        self.__lock_instances_then_factories()
+        try:
             try:
                 # Remove the factory from the registry
                 factory_class = self.__factories.pop(factory_name)
@@ -974,6 +1005,9 @@ class _IPopoService(IPopoService):
 
             # Clear the bundle context of the factory
             _set_factory_context(factory_class, None)
+        finally:
+            self.__factories_lock.release()
+            self.__instances_lock.release()
 
         return True
 
