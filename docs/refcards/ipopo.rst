@@ -41,6 +41,17 @@ or a lost dependency is replaced), the life cycle check it causes is delayed
 until the end of the transition: ``@Validate`` never runs inside
 ``@Invalidate``, and a component being killed is never validated again.
 
+A component killed during its own ``@Validate`` (by itself, or by a call it
+makes in the same thread) is invalidated then killed at once: ``@Invalidate``
+is called before ``@Validate`` returns, to clean up what it started, the
+``INVALIDATED`` and ``KILLED`` events are sent, and the services of the
+component are never registered. ``@Validate`` is not interrupted, and what it
+starts after the kill is not cleaned up: it can check that
+``is_registered_instance()`` of the iPOPO service still returns ``True`` for
+the name of its component before going on.
+A :class:`~pelix.constants.FrameworkException` raised by ``@Validate`` still
+kills the component without calling ``@Invalidate``.
+
 At the end of a validation, the delayed check can only invalidate the component,
 if it lost a required dependency during ``@Validate`` (or
 ``@PostRegistration``) and is still ``VALID``. A component invalidated during

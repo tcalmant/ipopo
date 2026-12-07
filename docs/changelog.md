@@ -548,6 +548,13 @@ Unreleased
   instances lock of iPOPO hid that cycle. A managed service registered while
   its component is killed or the bridge invalidated, e.g. by a listener of
   its registration, is now unregistered instead of being kept
+* Fixed a component killing itself in its `@Validate` (or killed by a call it makes in the same
+  thread): its `@Invalidate` was not called, and its stored instance, already removed from the
+  registry, was set back to `VALID`. `@Invalidate` is now called by the kill, before `@Validate`
+  returns, to clean up what it started, the `INVALIDATED` event is sent before the `KILLED` one
+  and the component stays `KILLED`. Its services are still not registered. A
+  `FrameworkException` raised by `@Validate` still kills the component without calling
+  `@Invalidate`
 
 ### Shell
 

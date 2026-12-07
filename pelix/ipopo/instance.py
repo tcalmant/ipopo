@@ -768,6 +768,10 @@ class StoredInstance:
             if self.state == StoredInstance.KILLED:
                 return False
 
+            if self.state == StoredInstance.VALIDATING:
+                # Killed by its own @Validate, which holds the lock: @Invalidate cleans up what it started
+                self.state = StoredInstance.VALID
+
             try:
                 self.invalidate(True)
             except:  # noqa: E722
@@ -869,11 +873,13 @@ class StoredInstance:
             self.state = StoredInstance.VALIDATING
 
             # Call @ValidateComponent first, then @Validate
-            if not self.__safe_validation_callback(constants.IPOPO_CALLBACK_VALIDATE):
-                if self._ipopo_service is None:
-                    # Killed by a FrameworkException: nothing left to invalidate
-                    return False
+            validated = self.__safe_validation_callback(constants.IPOPO_CALLBACK_VALIDATE)
+            if self._ipopo_service is None:
+                # Killed by a FrameworkException or by the callback itself: nothing left to validate
+                # nor to invalidate
+                return False
 
+            if not validated:
                 # Stop there if the callback failed
                 self.state = StoredInstance.VALID
                 self.invalidate(True)
@@ -1077,7 +1083,9 @@ class StoredInstance:
             # Important error
             self._logger.exception("Critical error calling back %s", self.name)
 
-            # Kill the component
+            # Kill the component, without calling @Invalidate after a failed @Validate
+            if self.state == StoredInstance.VALIDATING:
+                self.state = StoredInstance.INVALID
             self._ipopo_service.kill(self.name)
 
             # Store the exception as it is a validation error

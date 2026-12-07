@@ -6,6 +6,7 @@ Tests the component life cycle
 :author: Thomas Calmant
 """
 
+import contextlib
 import unittest
 from unittest import mock
 
@@ -676,6 +677,54 @@ class LifeCycleTest(unittest.TestCase):
                 self.assertIsNone(context.get_service_reference("test.provided"))
                 while regs:
                     regs.pop().unregister()
+
+    def testKilledWhileValidating(self):
+        """
+        Tests a component killing itself in its @Validate: it is invalidated and stays killed, without
+        registering its service
+        """
+        context = self.framework.get_bundle_context()
+        ipopo = self.ipopo
+        trace: list[str] = []
+
+        @decorators.ComponentFactory("killed-validating-factory")
+        @decorators.Provides("test.provided")
+        class Component:
+            fail = False
+
+            @decorators.Validate
+            def validate(self, context):
+                ipopo.kill(NAME_A)
+                # The way for a component to know it has been killed
+                self.killed = not ipopo.is_registered_instance(NAME_A)
+                trace.append("@Validate")
+                if self.fail:
+                    raise ValueError("Validation failed")
+
+            @decorators.Invalidate
+            def invalidate(self, context):
+                trace.append("@Invalidate")
+
+        self.ipopo.register_factory(context, Component)
+        self._listen_events(trace)
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                Component.fail = fail
+                del trace[:]
+                # Spied to reach the stored instance, gone from the registry
+                with (
+                    mock.patch.object(
+                        StoredInstance, "kill", autospec=True, side_effect=StoredInstance.kill
+                    ) as kill,
+                    self.assertLogs(level="ERROR") if fail else contextlib.nullcontext(),
+                ):
+                    component = self.ipopo.instantiate("killed-validating-factory", NAME_A)
+
+                self.assertTrue(component.killed)
+                self.assertEqual(trace, ["@Invalidate", "<INVALIDATED>", "<KILLED>", "@Validate"])
+                self.assertEqual(kill.call_args.args[0].state, StoredInstance.KILLED)
+                self.assertFalse(self.ipopo.is_registered_instance(NAME_A))
+                self.assertIsNone(context.get_service_reference("test.provided"))
 
     def testValidateLosesDependency(self):
         """
