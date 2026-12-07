@@ -210,15 +210,19 @@ class _IPopoService(IPopoService):
         )
 
         # Registries locks
-        # The REGISTERED event is sent under it, and its listeners instantiate components: never wait
-        # for it while holding the instances lock, see __lock_instances_then_factories()
+        # Serializes the changes of the factories registry, and holds a factory in it while a component
+        # is created from it. The REGISTERED event is sent under it, and its listeners instantiate
+        # components: never wait for it while holding the instances lock, see
+        # __lock_instances_then_factories(). Known limits: unregister_factory() holds it while killing
+        # components, so a callback calling register_factory() or unregister_factory() can deadlock with
+        # it, and a callback run under the instances lock cannot release that lock to wait for this one
         self.__factories_lock = threading.RLock()
         # Serializes the operations which change the instances registry: they call components (taking
         # their locks) while holding it. reconfigure() does not take it. Known limit: a callback
         # calling such an operation (e.g. instantiate() from @Validate) still deadlocks with another
         # thread holding this lock and waiting for that component (e.g. kill() or invalidate() of it)
         self.__instances_lock = threading.RLock()
-        # Guards only the __instances and __waiting_handlers dictionaries: never held while calling out, so
+        # Guards only the instances, factories and handlers dictionaries: never held while calling out, so
         # that the readers can be called from component callbacks (which hold their component lock). Readers
         # can then see the intermediate states of an ongoing change: a name briefly absent while a handler
         # factory is removed, a component both instantiated and waiting while one is added, or a component
@@ -231,6 +235,9 @@ class _IPopoService(IPopoService):
         # Handlers factories
         self._handlers_refs: set[ServiceReference[handlers_const.HandlerFactory]] = set()
         self._handlers: dict[str, handlers_const.HandlerFactory] = {}
+        # Handler factory being added -> Thread adding it: the waiting list read by the other threads
+        # ignores it until its waiting components are started
+        self.__arriving_handlers: dict[str, int] = {}
 
         # Instances waiting for a handler: Name -> (ComponentContext, instance)
         self.__waiting_handlers: dict[str, tuple[ComponentContext, Any]] = {}
@@ -265,21 +272,32 @@ class _IPopoService(IPopoService):
             else:
                 # Store the service
                 self._handlers_refs.add(svc_ref)
-                self._handlers[handler_id] = self.__context.get_service(svc_ref)
-
-                # Try to instantiate waiting components
-                succeeded: set[str] = set()
-                for (
-                    name,
-                    (context, instance),
-                ) in self.__waiting_handlers.items():
-                    if self.__try_instantiate(context, instance):
-                        succeeded.add(name)
-
-                # Remove instantiated component from the waiting list
+                handler_factory = self.__context.get_service(svc_ref)
                 with self.__registry_lock:
-                    for name in succeeded:
-                        del self.__waiting_handlers[name]
+                    self._handlers[handler_id] = handler_factory
+                    self.__arriving_handlers[handler_id] = threading.get_ident()
+
+                try:
+                    # Try to instantiate waiting components
+                    succeeded: set[str] = set()
+                    for (
+                        name,
+                        (context, instance),
+                    ) in self.__waiting_handlers.items():
+                        if self.__try_instantiate(context, instance):
+                            succeeded.add(name)
+
+                    # Remove instantiated component from the waiting list, and show the handler factory
+                    # to the other threads at once. Already shown if a component brought it back
+                    # (departure then arrival) during its start
+                    with self.__registry_lock:
+                        for name in succeeded:
+                            del self.__waiting_handlers[name]
+                        self.__arriving_handlers.pop(handler_id, None)
+                finally:
+                    # Still there if a component failed to start
+                    with self.__registry_lock:
+                        self.__arriving_handlers.pop(handler_id, None)
 
     def __remove_handler_factory(self, svc_ref: ServiceReference[handlers_const.HandlerFactory]) -> None:
         """
@@ -298,7 +316,8 @@ class _IPopoService(IPopoService):
             # Clean up
             self.__context.unget_service(svc_ref)
             self._handlers_refs.remove(svc_ref)
-            del self._handlers[handler_id]
+            with self.__registry_lock:
+                del self._handlers[handler_id]
 
             # List the components using this handler
             to_stop: set[StoredInstance] = set()
@@ -614,7 +633,8 @@ class _IPopoService(IPopoService):
                 else:
                     raise ValueError(f"'{factory_name}' factory already exist")
 
-            self.__factories[factory_name] = factory
+            with self.__registry_lock:
+                self.__factories[factory_name] = factory
 
             # Trigger an event
             self._fire_ipopo_event(constants.IPopoEvent.REGISTERED, factory_name)
@@ -687,7 +707,8 @@ class _IPopoService(IPopoService):
             for svc_ref in self._handlers_refs:
                 self.__context.unget_service(svc_ref)
 
-            self._handlers.clear()
+            with self.__registry_lock:
+                self._handlers.clear()
             self._handlers_refs.clear()
 
     def framework_stopping(self) -> None:
@@ -884,7 +905,7 @@ class _IPopoService(IPopoService):
 
         :param name: A factory name to be tested
         """
-        with self.__factories_lock:
+        with self.__registry_lock:
             return name in self.__factories
 
     def is_registered_instance(self, name: str) -> bool:
@@ -968,7 +989,8 @@ class _IPopoService(IPopoService):
         try:
             try:
                 # Remove the factory from the registry
-                factory_class = self.__factories.pop(factory_name)
+                with self.__registry_lock:
+                    factory_class = self.__factories.pop(factory_name)
             except KeyError:
                 # Unknown factory
                 return False
@@ -1061,9 +1083,7 @@ class _IPopoService(IPopoService):
         :return: A list, sorted by name, of dictionaries with the keys ``name``,
                  ``factory`` and ``state``
         """
-        # Known limit: unregister_factory() holds the factories lock while killing components, so a callback
-        # calling this method can still deadlock with it
-        with self.__factories_lock, self.__registry_lock:
+        with self.__registry_lock:
             result: list[dict[str, Any]] = []
             for name, stored_instance in sorted(self.__instances.items()):
                 factory = self.__factories.get(stored_instance.factory_name)
@@ -1104,15 +1124,17 @@ class _IPopoService(IPopoService):
 
         :return: A list of (name, factory name, missing handlers) tuples
         """
-        # Snapshot the handlers before the leaf lock, not under it: the handler factories methods take the
-        # registry lock while holding the handlers lock. Known limit: they also hold it while starting or
-        # killing components, so a callback calling this method can still deadlock with them
-        with self.__handlers_lock:
-            handlers_ids = set(self._handlers)
-
         result = []
         unnamed = []
         with self.__registry_lock:
+            # The components waiting for a handler factory being added by another thread are listed as
+            # before its arrival until all of them are started
+            handlers_ids = set(self._handlers)
+            if self.__arriving_handlers:
+                thread_id = threading.get_ident()
+                handlers_ids.difference_update(
+                    handler_id for handler_id, adder in self.__arriving_handlers.items() if adder != thread_id
+                )
             for name, (context, _) in self.__waiting_handlers.items():
                 # Compute missing handlers
                 missing = set(context.factory_context.get_handlers_ids())
@@ -1339,7 +1361,7 @@ class _IPopoService(IPopoService):
 
         :return: A list of factories. Can be empty.
         """
-        with self.__factories_lock:
+        with self.__registry_lock:
             return sorted(self.__factories.keys())
 
     def get_factory_bundle(self, name: str) -> Bundle:
@@ -1350,7 +1372,7 @@ class _IPopoService(IPopoService):
         :return: The Bundle that registered the given factory
         :raise ValueError: Invalid factory
         """
-        with self.__factories_lock:
+        with self.__registry_lock:
             try:
                 factory = self.__factories[name]
             except KeyError:
@@ -1394,7 +1416,7 @@ class _IPopoService(IPopoService):
         :return: A dictionary describing the factory
         :raise ValueError: Invalid factory
         """
-        with self.__factories_lock:
+        with self.__registry_lock:
             try:
                 factory = self.__factories[name]
             except KeyError:

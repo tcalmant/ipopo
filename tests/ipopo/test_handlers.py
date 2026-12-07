@@ -6,9 +6,11 @@ Tests iPOPO handlers, using the sample logger handler
 :author: Thomas Calmant
 """
 
+import threading
 import unittest
 
 from pelix.framework import FrameworkFactory
+from pelix.ipopo.decorators import ComponentFactory, get_factory_context
 from pelix.ipopo.handlers import constants
 from tests.ipopo import install_bundle, install_ipopo
 
@@ -245,6 +247,47 @@ class LifeCycleTest(unittest.TestCase):
         else:
             # Component not found
             self.fail("Component not in the waiting handler list")
+
+    def testWaitingListDuringArrival(self):
+        """
+        While a handler factory starts the components which were waiting for it, another thread reads
+        them as waiting for it, not as waiting for nothing. The thread starting them sees its own change.
+        """
+        assert self.framework is not None, "Framework not found"
+        ipopo = install_ipopo(self.framework)
+        context = self.framework.get_bundle_context()
+
+        @ComponentFactory("handled-factory")
+        class Handled:
+            pass
+
+        get_factory_context(Handled).set_handler(HANDLER_ID, None)
+        ipopo.register_factory(context, Handled)
+        ipopo.instantiate("handled-factory", COMPONENT_NAME)
+        seen: dict[str, list[tuple[str, str, set[str]]]] = {}
+
+        class ReadingHandlerFactory(DummyHandlerFactory):
+            def get_handlers(self, component_context, instance):
+                # Called while the component is started
+                seen["same"] = ipopo.get_waiting_components()
+                reader = threading.Thread(target=lambda: seen.update(other=ipopo.get_waiting_components()))
+                reader.start()
+                reader.join(5)
+                return super().get_handlers(component_context, instance)
+
+        context.register_service(
+            constants.SERVICE_IPOPO_HANDLER_FACTORY,
+            ReadingHandlerFactory(),
+            {constants.PROP_HANDLER_ID: HANDLER_ID},
+        )
+        self.assertEqual(
+            seen,
+            {
+                "same": [(COMPONENT_NAME, "handled-factory", set())],
+                "other": [(COMPONENT_NAME, "handled-factory", {HANDLER_ID})],
+            },
+        )
+        self.assertEqual(ipopo.get_waiting_components(), [])
 
 
 # ------------------------------------------------------------------------------

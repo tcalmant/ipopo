@@ -96,6 +96,7 @@ def state(name):
 # service event in thread W, calls iPOPO too. The component lock is wrapped to tell when the application
 # thread is about to wait for it, i.e. while it holds what it took before.
 D4_SCRIPT = """
+from pelix.ipopo.decorators import get_factory_context
 app_call, validate_call = sys.argv[1:3]
 in_validate = threading.Event()
 app_waiting = threading.Event()
@@ -115,6 +116,14 @@ class F:
             ipopo.instantiate("Child", "child", {})
         elif validate_call == "reconfigure":
             ipopo.reconfigure("c", {"answer": 42})
+        elif validate_call == "factories":
+            check(ipopo.is_registered_factory("Child"), "Child not registered")
+            check("Child" in ipopo.get_factories(), "Child not listed")
+            check(ipopo.get_factory_bundle("Child") is ctx.get_bundle(), "wrong bundle")
+            check(ipopo.get_factory_details("Child")["name"] == "Child", "wrong details")
+            check(ipopo.get_instances_providing("dep.a") == [], "unexpected provider")
+        elif validate_call == "waiting":
+            check(ipopo.get_waiting_components() == [], "unexpected waiting component")
         else:
             ipopo.get_instances()
 
@@ -128,6 +137,13 @@ class SignalingLock:
     def __exit__(self, *args):
         return self.lock.__exit__(*args)
 
+class HandlerFactory:
+    def get_handlers(self, component_context, instance):
+        return ()
+
+handler_properties = {"ipopo.handler.id": "test.handler"}
+handler = ctx.register_service("ipopo.handler.factory", HandlerFactory(), handler_properties)
+get_factory_context(F).set_handler("test.handler", None)
 ipopo.register_factory(ctx, F)
 ipopo.register_factory(ctx, Child)
 ipopo.instantiate("F", "c", {})
@@ -141,15 +157,19 @@ call = {
     "properties": ipopo.get_instance_properties,
     "kill": ipopo.kill,
     "invalidate": ipopo.invalidate,
+    "unregister": lambda _: ipopo.unregister_factory("F"),
+    "handler": lambda _: handler.unregister(),
 }[app_call]
 a = thread(lambda: results.append(call("c")), name="app")
 join_all([w, a])
-if app_call == "kill":
+if app_call in ("kill", "unregister", "handler"):
     check(not ipopo.is_registered_instance("c"), "c not killed")
+    check(app_call != "handler" or [w[0] for w in ipopo.get_waiting_components()] == ["c"], "c not waiting")
 else:
     expected = StoredInstance.INVALID if app_call == "invalidate" else StoredInstance.VALID
     check(state("c") == expected, f"c in state {state('c')}")
-check(results and isinstance(results[0], dict) or app_call in ("kill", "invalidate"), f"result {results}")
+is_dict = app_call in ("details", "properties")
+check(results and (isinstance(results[0], dict) or not is_dict), f"result {results}")
 check(validate_call != "instantiate" or ipopo.is_registered_instance("child"), "child not instantiated")
 fw.stop()
 print("OK")
@@ -657,9 +677,10 @@ class LockOrderTest(unittest.TestCase):
     def test_registry_readers_vs_validate(self):
         """
         Reading the registry from an application thread must not deadlock with a @Validate calling
-        iPOPO (reading it, or reconfiguring a component). kill() and invalidate() still deadlock with an
-        instantiate() from @Validate: they hold the lock serializing the registry changes while waiting for
-        the component, so that case is not tested.
+        iPOPO (reading it, or reconfiguring a component), nor the departure of a factory or of a handler
+        factory with a @Validate reading the factories or the waiting components. kill() and invalidate()
+        still deadlock with an instantiate() from @Validate: they hold the lock serializing the registry
+        changes while waiting for the component, so that case is not tested.
         """
         for app_call, validate_call in (
             ("details", "get_instances"),
@@ -670,6 +691,8 @@ class LockOrderTest(unittest.TestCase):
             ("invalidate", "get_instances"),
             ("kill", "reconfigure"),
             ("invalidate", "reconfigure"),
+            ("unregister", "factories"),
+            ("handler", "waiting"),
         ):
             with self.subTest(app=app_call, validate=validate_call):
                 self.assertEqual(run_isolated(D4_SCRIPT, app_call, validate_call), "OK")

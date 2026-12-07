@@ -57,22 +57,27 @@ They have been reproduced, with the global interpreter lock (after a few
 dozen to a few hundred cycles) and much faster on a free-threaded Python.
 
 **An iPOPO call in a callback, while another thread mutates.**
-A callback calls ``instantiate()``, ``kill()``, ``invalidate()`` or
-``retry_erroneous()`` (lock of the instances registry),
-``get_instances_providing()``, ``is_registered_factory()``,
-``get_factories()``, ``get_factory_bundle()`` or ``get_factory_details()``
-(lock of the factories registry), or ``get_waiting_components()`` (lock of the
-handler factories), while another thread holds that lock and waits for this
-component.
+A callback calls ``instantiate()``, ``kill()``, ``invalidate()``,
+``retry_erroneous()`` or ``unregister_factory()`` (lock of the instances
+registry), or ``register_factory()`` (lock of the factories registry), while
+another thread holds that lock and waits for this component.
+``register_factory()`` also instantiates the components the waiting list
+holds for that factory: it can then deadlock with an ``instantiate()`` or an
+``unregister_factory()`` called by a callback which already runs under the
+lock of the instances registry (e.g. the ``@Validate`` of a component
+started by ``instantiate()``).
 For example, thread 1 calls ``kill("x")`` (or instantiates a provider whose
 service reaches ``x``), and thread 2 handles a service event of ``x`` whose
 ``@Validate`` calls ``instantiate()``. Or thread 1 calls
 ``unregister_factory("F")``, which kills ``x``, and thread 2 handles a service
-event of ``x`` whose ``@Bind`` calls ``is_registered_factory()``.
+event of ``x`` whose ``@Bind`` calls ``register_factory()``.
 iPOPO itself calls ``kill()`` from the callback which raised a
 :class:`~pelix.constants.FrameworkException`.
-``get_instances()``, ``get_instance_error()`` and ``is_registered_instance()``
-only take a leaf lock: they are safe. ``get_instance_details()``,
+The read methods only take a leaf lock: ``get_instances()``,
+``get_instance_error()``, ``is_registered_instance()``,
+``is_registered_factory()``, ``get_factories()``, ``get_factory_bundle()``,
+``get_factory_details()``, ``get_instances_providing()`` and
+``get_waiting_components()`` are safe. ``get_instance_details()``,
 ``get_instance_properties()`` and ``reconfigure()`` look the component up under
 that leaf lock, then take the lock of the component (see below).
 
@@ -150,10 +155,11 @@ which takes its own lock, while another thread holds that lock and calls the
 framework (registers a service, sets a ``@Property`` field, instantiates a
 component...). Service and iPOPO events are delivered in the thread which
 caused them, under the locks of the components involved; the iPOPO
-``REGISTERED`` events under the lock of the factories registry,
-``UNREGISTERED`` under the ones of the instances and factories registries, and
-``INSTANTIATED`` under the one of the instances registry when it comes from
-``instantiate()``.
+``REGISTERED`` events under the lock of the factories registry (and under the
+lock of the bundle when it starts), ``UNREGISTERED`` under the ones of the
+instances and factories registries, and ``INSTANTIATED`` under the one of the
+instances registry when it comes from ``instantiate()`` or from the arrival of
+a handler factory (then under the lock of the handler factories too).
 Copy what is needed under your lock, release it, then call the framework.
 
 **A service factory which blocks.**

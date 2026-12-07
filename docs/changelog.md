@@ -510,9 +510,7 @@ Unreleased
   (`get_instances()`, `get_instance_details()`, `get_instance_properties()`,
   `get_instance_error()`, `is_registered_instance()`) and `reconfigure()` no longer wait for the
   lock serializing the changes of the instances registry. A `kill()` or `invalidate()` of a
-  component still deadlocks with an `instantiate()` called by its own `@Validate`, and
-  `get_instances_providing()` and `get_waiting_components()` still wait for the factories and
-  handlers locks, held while components are killed or started.
+  component still deadlocks with an `instantiate()` called by its own `@Validate`.
   The read methods can see the intermediate states of an ongoing change (e.g. a component
   `INVALID` before its start, or briefly absent while a handler factory is removed)
 * Added the "Threads and Component Callbacks" reference card: the locks held
@@ -529,9 +527,20 @@ Unreleased
   between components is no longer a silent hang
 * Fixed a deadlock between the registration of a factory (`register_factory()` or the start of
   its bundle) awaited by the waiting list (or by any iPOPO listener instantiating components on
+* Fixed a deadlock between the registration of a factory (`register_factory()` or the start of
+  its bundle) awaited by the waiting list (or by any iPOPO listener instantiating components on
   its `REGISTERED` event) and an `instantiate()` or an `unregister_factory()` in another
   thread: they no longer wait for the lock of the factories registry, held while the
   `REGISTERED` event is sent, while they hold the lock of the instances registry
+* Fixed a deadlock between a component callback reading the factories (`is_registered_factory()`,
+  `get_factories()`, `get_factory_bundle()`, `get_factory_details()`,
+  `get_instances_providing()`) or the waiting components (`get_waiting_components()`) and
+  another thread killing that component from `unregister_factory()`, the stop of a bundle or the
+  departure of a handler factory: those read methods no longer wait for the locks held while
+  components are killed or started. They can see the intermediate states of those changes, e.g.
+  a factory already unregistered while its components are being killed. While a handler factory
+  starts the components which were waiting for it, the other threads still read them as waiting
+  for it
 
 ### Shell
 
