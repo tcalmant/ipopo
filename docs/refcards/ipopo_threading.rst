@@ -77,9 +77,16 @@ The read methods only take a leaf lock: ``get_instances()``,
 ``get_instance_error()``, ``is_registered_instance()``,
 ``is_registered_factory()``, ``get_factories()``, ``get_factory_bundle()``,
 ``get_factory_details()``, ``get_instances_providing()`` and
-``get_waiting_components()`` are safe. ``get_instance_details()``,
-``get_instance_properties()`` and ``reconfigure()`` look the component up under
-that leaf lock, then take the lock of the component (see below).
+``get_waiting_components()`` are safe. They can see the intermediate states
+of a change made by another thread, e.g. a factory already unregistered while
+its components are being killed; while a handler factory starts the components
+which were waiting for it, the other threads still read them as waiting for
+it. ``get_instance_details()`` and
+``get_instance_properties()`` are safe too: they take the lock of the
+component only when no other thread holds it, and read a busy component
+without waiting for it, during its change. ``reconfigure()`` looks the
+component up under that leaf lock, then waits for the lock of the component
+(see below).
 
 * Avoid creating or killing components from a callback: let iPOPO do it with
   ``@Instantiate`` and requirements.
@@ -96,9 +103,8 @@ e.g. ``A`` provides ``svc.a`` and requires ``svc.b``, ``B`` provides ``svc.b``
 and requires ``svc.a``, and a dependency of ``A`` and one of ``B`` change at
 the same time in two threads.
 This includes a servlet requiring the HTTP service which binds the servlets.
-A callback of ``A`` calling ``get_instance_details("B")`` or
-``get_instance_properties("B")`` waits for the lock of ``B`` and adds the same
-kind of edge to the graph.
+A callback of ``A`` calling ``reconfigure("B")`` waits for the lock of ``B``
+and adds the same kind of edge to the graph.
 
 * Break the cycle: one side looks the service up when it needs it
   (``get_service_reference()`` then ``get_service()``) instead of requiring it,

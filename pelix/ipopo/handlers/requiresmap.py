@@ -247,8 +247,8 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
 
         :return: A list of ServiceReferences objects
         """
-        with self._lock:
-            return list(self.services.keys())
+        # No lock: get_instance_details() reads a busy component without its lock
+        return list(self.services.copy())
 
     def get_field(self) -> str | None:
         """

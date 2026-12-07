@@ -338,11 +338,9 @@ class SimpleDependency(_RuntimeDependency):
 
         :return: A list of ServiceReferences objects
         """
-        with self._lock:
-            if self.reference is not None:
-                return [self.reference]
-
-            return []
+        # No lock: get_instance_details() reads a busy component without its lock
+        reference = self.reference
+        return [reference] if reference is not None else []
 
     def on_service_arrival(self, svc_ref: ServiceReference[Any]) -> bool | None:
         """
@@ -502,8 +500,8 @@ class AggregateDependency(_RuntimeDependency):
 
         :return: A list of ServiceReferences objects
         """
-        with self._lock:
-            return list(self.services.keys())
+        # No lock: get_instance_details() reads a busy component without its lock
+        return list(self.services.copy())
 
     def get_value(self) -> Any:
         """

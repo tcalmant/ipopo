@@ -561,14 +561,14 @@ class StoredInstance:
         :param kind: The kind of the handlers to return
         :return: A list of handlers, or an empty list
         """
-        with self._lock:
-            if kind is not None:
-                try:
-                    return self._handlers[kind][:]
-                except KeyError:
-                    return []
+        # No lock: get_instance_details() reads a busy component without its lock
+        if kind is not None:
+            try:
+                return self._handlers[kind][:]
+            except KeyError:
+                return []
 
-            return list(self.__all_handlers)
+        return list(self.__all_handlers.copy())
 
     def check_lifecycle(self, replay: bool = True) -> None:
         """

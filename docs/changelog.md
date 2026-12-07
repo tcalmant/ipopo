@@ -555,6 +555,12 @@ Unreleased
   and the component stays `KILLED`. Its services are still not registered. A
   `FrameworkException` raised by `@Validate` still kills the component without calling
   `@Invalidate`
+* Fixed a deadlock between two components whose callbacks (e.g. `@Validate`) read the details of
+  each other: `get_instance_details()` and `get_instance_properties()` take the lock of the
+  component only if no other thread holds it, and no longer wait for it. A component busy in
+  another thread is read during its change, as its own callbacks see it, and raises a
+  `ValueError` if it is killed meanwhile. `get_bindings()` of the dependency handlers and
+  `StoredInstance.get_handlers()` no longer take the lock of the component
 
 ### Shell
 

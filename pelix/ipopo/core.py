@@ -1173,18 +1173,46 @@ class _IPopoService(IPopoService):
                 raise ValueError(f"Unknown component: {name}")
 
         # Lock the component out of the registry lock: a callback holding its own component lock can read
-        # the registry
-        with stored_instance._lock:
+        # the registry. Without waiting for it: a callback holding its own component lock must not wait for
+        # a component which waits for that lock. A busy component is read during its change. Written in
+        # both readers: a generator based context manager costs about 1 us per call
+        lock = stored_instance._lock
+        locked = lock.acquire(False)
+        try:
             context = stored_instance.context
             if context is None:
                 # Component has been killed
                 raise ValueError(f"Unknown component: {name}")
 
-            return context.properties.copy()
+            properties = context.properties.copy()
+        except Exception:
+            if self.__is_current(name, stored_instance):
+                raise
+            # kill() cleared what was read
+            raise ValueError(f"Unknown component: {name}") from None
+        finally:
+            if locked:
+                lock.release()
+
+        if not locked and not self.__is_current(name, stored_instance):
+            # Killed meanwhile: it left the registry before kill() takes its lock
+            raise ValueError(f"Unknown component: {name}")
+
+        return properties
+
+    def __is_current(self, name: str, stored_instance: StoredInstance) -> bool:
+        """
+        Checks if the registry still associates the given name to the given component
+        """
+        with self.__registry_lock:
+            return self.__instances.get(name) is stored_instance
 
     def get_instance_details(self, name: str) -> dict[str, Any]:
         """
-        Retrieves a snapshot of the given component instance.
+        Retrieves a snapshot of the given component instance. A component
+        busy in another thread (e.g. running a callback) is not waited for:
+        its details are then read during its change, as its own callbacks
+        would see them.
         The result dictionary has the following keys:
 
         * ``name``: The component name
@@ -1242,8 +1270,10 @@ class _IPopoService(IPopoService):
 
             stored_instance = self.__instances[name]
 
-        # Lock the component out of the registry lock, as in get_instance_properties()
-        with stored_instance._lock:
+        # Lock the component out of the registry lock if it is free, as in get_instance_properties()
+        lock = stored_instance._lock
+        locked = lock.acquire(False)
+        try:
             if stored_instance.state == StoredInstance.KILLED:
                 # Killed since the registry lookup
                 raise ValueError(f"Unknown component: {name}")
@@ -1315,7 +1345,8 @@ class _IPopoService(IPopoService):
 
             # Properties
             if stored_instance.context is not None:
-                properties = stored_instance.context.properties.items()
+                # A copy: a busy component can set a property meanwhile
+                properties = stored_instance.context.properties.copy().items()
                 result["properties"] = {str(key): str(value) for key, value in properties}
             else:
                 result["properties"] = {"ERROR": "No component context found"}
@@ -1335,9 +1366,20 @@ class _IPopoService(IPopoService):
                 if stored_instance.context is not None
                 else {}
             )
+        except Exception:
+            if self.__is_current(name, stored_instance):
+                raise
+            # kill() cleared what was read
+            raise ValueError(f"Unknown component: {name}") from None
+        finally:
+            if locked:
+                lock.release()
 
-            # All done
-            return result
+        if not locked and not self.__is_current(name, stored_instance):
+            # Killed meanwhile: it left the registry before kill() takes its lock
+            raise ValueError(f"Unknown component: {name}")
+
+        return result
 
     def get_instance_error(self, name: str) -> BaseException | None:
         """
