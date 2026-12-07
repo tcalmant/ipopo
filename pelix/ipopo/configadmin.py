@@ -571,15 +571,31 @@ class ConfigAdminConfigurator(IPopoEventListener):
                 # The component has been killed while its properties were read
                 return
 
-            del self._tracking[name]
-            if pid is None or self._context is None or name in self._registrations:
+            context = self._context
+            if pid is None or context is None or name in self._registrations:
+                del self._tracking[name]
                 return
 
-            self._registrations[name] = self._context.register_service(
+        # Register outside the lock, the name staying reserved: ConfigurationAdmin binds the service
+        # under its component lock, while KILLED events take this lock under the killed component one
+        registration = None
+        try:
+            registration = context.register_service(
                 services.IManagedService,
                 _ManagedInstance(self._ipopo, factory, name),
                 {SERVICE_PID: pid},
             )
+        finally:
+            with self.__lock:
+                kept = self._tracking.get(name) == tracking
+                if kept:
+                    del self._tracking[name]
+                    if registration is not None:
+                        self._registrations[name] = registration
+
+            if registration is not None and not kept:
+                # Killed or invalidated while registering
+                registration.unregister()
 
     def __component_pid(self, factory: str, name: str) -> str | None:
         """

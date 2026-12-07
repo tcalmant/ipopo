@@ -329,6 +329,17 @@ class LockOrderRecorder:
             stack = traceback.StackSummary.from_list(frames[-STACK_DEPTH:])
             edges[key] = LockEdge(held.site, acquired.site, threading.current_thread().name, stack)
 
+    def site_edges(self) -> list[LockEdge]:
+        """
+        Returns the first recorded edge between each pair of creation sites
+        """
+        self.__local.busy = True
+        try:
+            with self.__lock:
+                return list(self.__site_edges.values())
+        finally:
+            self.__local.busy = False
+
     def cycles(self) -> list[LockCycle]:
         """
         Returns the cycles found in the recorded acquisition orders

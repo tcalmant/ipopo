@@ -541,6 +541,13 @@ Unreleased
   a factory already unregistered while its components are being killed. While a handler factory
   starts the components which were waiting for it, the other threads still read them as waiting
   for it
+* The ConfigAdmin bridge following the components which declare a
+  `service.pid` property registers their managed service outside of its lock:
+  ConfigurationAdmin binds it under its component lock, while the kill of a
+  component takes the bridge lock under the lock of that component. The
+  instances lock of iPOPO hid that cycle. A managed service registered while
+  its component is killed or the bridge invalidated, e.g. by a listener of
+  its registration, is now unregistered instead of being kept
 
 ### Shell
 
