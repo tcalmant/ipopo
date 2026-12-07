@@ -527,8 +527,6 @@ Unreleased
   between components is no longer a silent hang
 * Fixed a deadlock between the registration of a factory (`register_factory()` or the start of
   its bundle) awaited by the waiting list (or by any iPOPO listener instantiating components on
-* Fixed a deadlock between the registration of a factory (`register_factory()` or the start of
-  its bundle) awaited by the waiting list (or by any iPOPO listener instantiating components on
   its `REGISTERED` event) and an `instantiate()` or an `unregister_factory()` in another
   thread: they no longer wait for the lock of the factories registry, held while the
   `REGISTERED` event is sent, while they hold the lock of the instances registry

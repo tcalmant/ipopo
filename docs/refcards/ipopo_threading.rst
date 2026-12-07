@@ -12,6 +12,11 @@ The exception is ``@Temporal``: when its service leaves without a replacement,
 a ``threading.Timer`` thread invalidates the component and unbinds the service
 once the timeout expired, under the lock of the component, and so unregisters
 the services of the component from that thread.
+A callback of a component calling the proxy of its ``@Temporal`` field while
+the service is absent always waits until the timeout and raises a
+``TemporalException``: a replacement is bound under the lock of the component,
+which the callback holds, so the thread registering it waits for the end of
+the callback. Do not call the proxy of an absent service from a callback.
 
 Locks held during a callback
 ----------------------------
@@ -168,17 +173,42 @@ instances registry when it comes from ``instantiate()`` or from the arrival of
 a handler factory (then under the lock of the handler factories too).
 Copy what is needed under your lock, release it, then call the framework.
 
-**A service factory which blocks.**
+**A service factory which takes a lock.**
 ``ServiceFactory.get_service()`` and ``unget_service()`` run with the lock of
 the service registry held, which every service registration, unregistration
-and lookup needs.
-It must not wait for another thread which uses the service registry.
+and lookup needs, and which a component takes under its own lock to register
+or unregister its services and to get the ones it requires.
+The factory must not wait for another thread which uses the service registry,
+nor take the lock of a component: a factory which is a component must not set
+one of its ``@Property``, ``@HiddenProperty`` or ``@ServiceController``
+fields to a new value there, nor register, modify or unregister a service
+a component requires.
 
-**Starting or stopping a bundle in a callback.**
+**Starting or stopping a bundle or the framework in a callback.**
 ``Bundle.start()``, ``Bundle.stop()`` and ``Bundle.update()`` hold the lock of
-the bundle while its activator runs and while its components are created,
-validated or killed: calling them from a callback adds that lock to the ones
-held by the callback.
+the bundle while its activator runs, while the bundle listeners are notified
+and while its components are created, validated or killed: calling them from a
+callback adds that lock to the ones held by the callback.
+``Framework.start()`` and ``Framework.stop()`` hold the lock of the framework
+while all the bundles start or stop: a callback stopping the framework, or
+raising a :class:`~pelix.constants.FrameworkException` asking for it, blocks
+with a stop already running in another thread and waiting for its component.
+Stop the framework from another thread and do not wait for it in the callback.
+
+**Logging with the log service bundle.**
+The ``pelix.misc.log`` bundle adds a handler to the root logger, which looks
+for the bundle of each record with the lock of the bundles registry, under the
+lock of that handler. ``install_bundle()`` imports the module of the bundle
+with the lock of the bundles registry held: a module logging while it is
+imported blocks with another thread logging at the same time.
+The log listeners are called under the lock of the handler too.
+Do not log at the module level of a bundle installed while that bundle runs.
+
+**Updating its own configuration in a callback.**
+The ``@RequiresConfiguration`` handler and the ConfigAdmin bridge reconfigure
+a component with their own lock held, to apply the updates in order: a
+callback of that component updating its own configuration
+(``Configuration.update()``) blocks with an update running in another thread.
 
 Checking the lock order in tests
 --------------------------------
@@ -193,5 +223,7 @@ the ``@Property``, ``@HiddenProperty`` and ``@ServiceController`` fields,
 created when the factory class is decorated (usually when its module is
 imported): start it before importing the factory modules, or define the
 factories after starting it, as the tests do.
+Nor does it track the locks created outside of Pelix (the lock of a logging
+handler, the import lock of Python).
 ``tests/ipopo/test_lock_order.py`` shows it catching the first two known
 deadlocks above.
