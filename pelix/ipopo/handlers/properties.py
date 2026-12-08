@@ -163,15 +163,24 @@ class PropertiesHandler(constants.Handler):
             if not public_properties:
                 new_value = to_secret(new_value, stored_instance.name)
 
-            # Get the previous value
-            old_value = properties.get(name)
-            if new_value != old_value:
-                # Change the property
-                properties[name] = new_value
+            # Setting the current value takes no lock: a worker setting a status field must not wait for
+            # a callback of its component (e.g. @Invalidate joining that worker). Reading a dict item is
+            # atomic, also without the GIL (https://docs.python.org/3/library/threadsafety.html)
+            current_value = properties.get(name)
+            if new_value != current_value:
+                # The component lock makes the change and its notification atomic, in the same lock order
+                # as the life cycle: a lock per class field would be taken before it by setters and after
+                # it by callbacks reading the field
+                with stored_instance.lock:
+                    # Compare again only if another thread changed the value meanwhile, to call __ne__ once
+                    old_value = properties.get(name)
+                    if old_value is current_value or new_value != old_value:
+                        # Change the property
+                        properties[name] = new_value
 
-                if stored_instance.context is not None:
-                    # Update only if the component is still alive
-                    update_notifier(name, old_value, new_value)
+                        if stored_instance.context is not None:
+                            # Update only if the component is still alive
+                            update_notifier(name, old_value, new_value)
 
             return new_value
 
