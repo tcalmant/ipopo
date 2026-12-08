@@ -399,6 +399,10 @@ pelix.http.static.mime_types    (none)     Files mapping extensions to MIME
                                            Apache (string or list)
 pelix.http.static.types         (none)     Extension to MIME type (dictionary),
                                            over the other tables
+pelix.http.static.precompressed (none)     Content codings of the precompressed
+                                           variants to look for (``br``,
+                                           ``gzip``, ``zstd``: string or list,
+                                           in order of preference)
 =============================== ========== ======================================
 
 Only the regular files inside the folder are served: a path with a hidden
@@ -422,6 +426,17 @@ files and the ``pelix.http.static.types`` table. A file without a known type
 is sent as ``application/octet-stream``. A compressed file, like
 ``app.js.gz``, is sent with the type of its content and its encoding in the
 ``Content-Encoding`` header.
+
+With ``pelix.http.static.precompressed``, the servlet looks for a variant of
+the requested file compressed beforehand, named after it with the suffix of
+the coding (``app.js.br``, ``app.js.gz``, ``app.js.zst``), checked like the
+file itself. The variant accepted by the client with the highest weight of its
+``Accept-Encoding`` header is sent, the configured order deciding between
+equal weights, with its ``Content-Encoding`` and the type of the file. A
+variant older than the file is ignored, so that a file updated without its
+variants is never served stale. The answers then carry a
+``Vary: Accept-Encoding`` header, and each variant has its own entity tag.
+The servlet never compresses a file itself.
 
 Files are sent by blocks, as they are stored. The responses carry a strong
 ``ETag``, built from the modification time in nanoseconds and the size of the
