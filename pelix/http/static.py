@@ -150,7 +150,9 @@ def _accepted_codings(header: str | None) -> dict[str, float]:
                 except ValueError:
                     # Invalid weight: the coding is not accepted
                     weight = 0.0
-        codings[coding.lower()] = weight
+        coding = coding.lower()
+        # Same coding (RFC 9110, 8.4.1.3)
+        codings["gzip" if coding == "x-gzip" else coding] = weight
     return codings
 
 
@@ -414,7 +416,7 @@ class StaticFilesServlet:
                 self._send_status(response, 404, with_body)
                 return
 
-            for coding in self._acceptable_codings(request):
+            for coding in self._acceptable_codings(request, name):
                 variant = self._open([*segments[:-1], segments[-1] + PRECOMPRESSED_SUFFIXES[coding]])
                 if variant is None or variant == _FOLDER:
                     continue
@@ -426,11 +428,13 @@ class StaticFilesServlet:
                         return
             self._send_file(request, response, file, info, name, with_body)
 
-    def _acceptable_codings(self, request: http.AbstractHTTPServletRequest) -> list[str]:
+    def _acceptable_codings(self, request: http.AbstractHTTPServletRequest, name: str) -> list[str]:
         """
+        :param name: Name of the requested file
         :return: The precompressed codings the client accepts, in order of preference
         """
-        if not self._precompressed:
+        # The variant of a compressed file (app.js.gz.br) would lose its first coding
+        if not self._precompressed or self._types.guess_type(f"./{name}")[1]:
             return []
         accepted = _accepted_codings(request.get_header("Accept-Encoding"))
         weights = [(accepted.get(coding, accepted.get("*", 0.0)), coding) for coding in self._precompressed]
@@ -456,7 +460,9 @@ class StaticFilesServlet:
         """
         size = info.st_size
         # A sub-second modification time makes it a strong validator (RFC 9110, 8.8.3.1)
-        etag = f'"{info.st_mtime_ns:x}-{size:x}"'
+        etag = f"{info.st_mtime_ns:x}-{size:x}"
+        # A variant never shares the tag of its file, even with the same time and size (RFC 9110, 8.8.3)
+        etag = f'"{etag}-{coding}"' if coding else f'"{etag}"'
         # Never later than the response itself (RFC 9110, 8.8.2.1)
         modified = min(int(info.st_mtime), int(time.time()))
         validators = {"ETag": etag, "Last-Modified": email.utils.formatdate(modified, usegmt=True)}

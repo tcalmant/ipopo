@@ -485,6 +485,8 @@ class _StaticServerTests:
         (self.root / "style.css.br").write_bytes(b"brotli")
         (self.root / "sub" / "index.html.gz").write_bytes(b"gzip index")
         (self.root / "big.bin.gz").write_bytes(b"stale")
+        # Variant of a compressed file: never sent
+        (self.root / "style.css.gz.br").write_bytes(b"twice")
         old = time.time() - 3600
         os.utime(self.root / "big.bin.gz", (old, old))
         self.serve(**{http.HTTP_STATIC_PRECOMPRESSED: ["br", "gzip"]})
@@ -494,6 +496,8 @@ class _StaticServerTests:
             ("/static/style.css", "gzip, br;q=0.5", "gzip", zlib.compress(STYLE)),
             ("/static/style.css", "*", "br", b"brotli"),
             ("/static/style.css", "br;q=0, *", "gzip", zlib.compress(STYLE)),
+            ("/static/style.css", "x-gzip", "gzip", zlib.compress(STYLE)),
+            ("/static/style.css.gz", "br", "gzip", zlib.compress(STYLE)),
             ("/static/style.css", "deflate", None, STYLE),
             ("/static/style.css", "", None, STYLE),
             ("/static/sub/", "gzip", "gzip", b"gzip index"),
@@ -509,7 +513,11 @@ class _StaticServerTests:
                 self.assertEqual(headers["Vary"], "Accept-Encoding")
                 self.assertEqual(content, body)
 
-        # One entity tag per representation, and the Vary header on a 304 answer
+        # One entity tag per representation, even with the same time and size,
+        # and the Vary header on a 304 answer
+        (self.root / "style.css.br").write_bytes(bytes(len(STYLE)))
+        info = (self.root / "style.css").stat()
+        os.utime(self.root / "style.css.br", ns=(info.st_atime_ns, info.st_mtime_ns))
         _, plain, _ = self.request("/static/style.css")
         _, compressed, _ = self.request("/static/style.css", headers={"Accept-Encoding": "br"})
         self.assertNotEqual(plain["ETag"], compressed["ETag"])
