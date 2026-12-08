@@ -406,6 +406,11 @@ class LogServiceTest(unittest.TestCase):
         latest = self.reader.get_log()[-1]
         self.assertIs(latest.bundle, bnd, "Wrong bundle found")
 
+        # A record of the logging module belongs to the bundle named as its logger
+        comp.log_record(logging.WARNING, "Some record")
+        latest = self.reader.get_log()[-1]
+        self.assertIs(latest.bundle, bnd, "Wrong bundle found")
+
         # Call from the framework
         self.logger.log(logging.WARNING, "final log")
         latest = self.reader.get_log()[-1]

@@ -673,6 +673,12 @@ Unreleased
   log entries, discarding the oldest ones when the consumer is too slow
 * `LogEntry.logger_name`: the name of the Python logger which emitted an entry
   (None for entries given to the log service), also used as the record name
+* Fixed the bundle of the log entries coming from the `logging` module: it was
+  looked for by the name of the source file of the record, without its package
+  (`LogRecord.module`), which only found the bundles without a package and
+  could find the wrong one. It is now the bundle named as the logger of the
+  record (`LogRecord.name`), i.e. the one of a module which logs with
+  `logging.getLogger(__name__)`
 * `InitFileHandler` takes a `search_path` argument: the folders where it looks
   for the default `.pelix.conf` file, instead of `DEFAULT_PATH` (which includes
   the current folder)

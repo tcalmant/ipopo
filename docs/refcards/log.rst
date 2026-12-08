@@ -65,6 +65,9 @@ Entries created from the records of the ``logging`` module keep their
 exception information. The traceback keeps its frames alive as long as the entry
 is stored: the memory is bounded by the size of the log reader ring, set with the
 ``pelix.log.max_entries`` framework property (100 by default).
+Their bundle is the installed bundle named as the logger of the record, i.e.
+the one of a module which logs with ``logging.getLogger(__name__)``, or
+``None`` if there is none. The framework is not one of them.
 
 :meth:`~LogEntry.to_record` gives a ``logging.LogRecord``, which can be rendered
 with any ``logging.Formatter``:
