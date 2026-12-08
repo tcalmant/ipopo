@@ -264,8 +264,6 @@ class ConfigurationHandler(constants.Handler, services.IManagedService):
                     for key in set(self._defaults).difference(configured):
                         update[key] = self._defaults.pop(key)
 
-                    self._configured = True
-
             try:
                 # With the restart policy, the component is invalidated before
                 # the new properties are applied and validated again
@@ -273,6 +271,13 @@ class ConfigurationHandler(constants.Handler, services.IManagedService):
                 stored_instance.reconfigure(
                     update, self._update_policy == ipopo_constants.UPDATE_POLICY_RESTART
                 )
+                if properties is not None and not self._configured:
+                    # Valid only once the properties are applied: another
+                    # thread could validate the component with its declared
+                    # values in between
+                    self._configured = True
+                    if not self._optional:
+                        stored_instance.check_lifecycle()
             except ValueError:
                 # Component has been killed in the meantime
                 pass
