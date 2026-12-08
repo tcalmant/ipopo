@@ -421,6 +421,10 @@ class _ManagedInstance(services.IManagedService):
         # thread of the caller of Configuration.update()
         self.__lock = threading.RLock()
 
+        # Cleared when the component is forgotten, before the service is
+        # unregistered: a component with the same name can come meanwhile
+        self.active = True
+
     def updated(self, properties: dict[str, Any] | None) -> None:
         """
         The configuration of the component has been updated or deleted
@@ -429,7 +433,8 @@ class _ManagedInstance(services.IManagedService):
                            configuration has been deleted
         """
         with self.__lock:
-            self.__updated(properties)
+            if self.active:
+                self.__updated(properties)
 
     def __updated(self, properties: dict[str, Any] | None) -> None:
         """
@@ -491,8 +496,10 @@ class ConfigAdminConfigurator(IPopoEventListener):
         """
         self._context: BundleContext | None = None
 
-        # Component name -> registration of its managed service
-        self._registrations: dict[str, ServiceRegistration[services.IManagedService]] = {}
+        # Component name -> registration of its managed service, and that service
+        self._registrations: dict[
+            str, tuple[ServiceRegistration[services.IManagedService], _ManagedInstance]
+        ] = {}
 
         # Component name -> identifier of the tracking in progress
         self._tracking: dict[str, int] = {}
@@ -519,16 +526,17 @@ class ConfigAdminConfigurator(IPopoEventListener):
         self._ipopo.remove_listener(self)
 
         with self.__lock:
+            # No tracking must start once the trackings are aborted
+            self._context = None
             registrations = list(self._registrations.values())
             self._registrations.clear()
 
             # Abort the trackings in progress
             self._tracking.clear()
 
-        for registration in registrations:
+        for registration, managed in registrations:
+            managed.active = False
             registration.unregister()
-
-        self._context = None
 
     def handle_ipopo_event(self, event: IPopoEvent) -> None:
         """
@@ -578,23 +586,21 @@ class ConfigAdminConfigurator(IPopoEventListener):
 
         # Register outside the lock, the name staying reserved: ConfigurationAdmin binds the service
         # under its component lock, while KILLED events take this lock under the killed component one
+        managed = _ManagedInstance(self._ipopo, factory, name)
         registration = None
         try:
-            registration = context.register_service(
-                services.IManagedService,
-                _ManagedInstance(self._ipopo, factory, name),
-                {SERVICE_PID: pid},
-            )
+            registration = context.register_service(services.IManagedService, managed, {SERVICE_PID: pid})
         finally:
             with self.__lock:
                 kept = self._tracking.get(name) == tracking
                 if kept:
                     del self._tracking[name]
                     if registration is not None:
-                        self._registrations[name] = registration
+                        self._registrations[name] = (registration, managed)
 
             if registration is not None and not kept:
                 # Killed or invalidated while registering
+                managed.active = False
                 registration.unregister()
 
     def __component_pid(self, factory: str, name: str) -> str | None:
@@ -660,7 +666,10 @@ class ConfigAdminConfigurator(IPopoEventListener):
         with self.__lock:
             # Abort the tracking in progress, if any
             self._tracking.pop(name, None)
-            registration = self._registrations.pop(name, None)
+            registration, managed = self._registrations.pop(name, (None, None))
 
-        if registration is not None:
+        if registration is not None and managed is not None:
+            # Not under the lock of the managed service: updated() holds it
+            # while reconfiguring the component, whose lock is held here
+            managed.active = False
             registration.unregister()

@@ -505,6 +505,11 @@ Unreleased
   `@Provides` handler unregisters it once all handlers are stopped, in case a
   callback run during the kill (e.g. `@Validate` re-entered from `@Invalidate`
   or from the unbinding of a stopped dependency) registered it again
+* Fixed the ConfigAdmin bridge following the components which declare a
+  `service.pid` property: the managed service of a killed component ignores
+  the configuration updates, which could reconfigure a new component of the
+  same name, and an invalidated bridge no longer registers the managed service
+  of a component instantiated during its invalidation
 * The `@Provides` handler no longer leaves the service of an invalid component
   registered, nor registers it twice, when the component is invalidated (and
   possibly validated again) by a listener of its own registration, e.g. the

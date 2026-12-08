@@ -40,6 +40,7 @@ from pelix.ipopo.decorators import (
 from pelix.security import Secret
 from tests.ipopo.configadmin_bundle import (
     FACTORY_BASIC,
+    FACTORY_PID,
     PID_GATED,
     PID_HIDDEN,
     PID_INSTANCE,
@@ -781,6 +782,47 @@ class ConfiguredInstanceTest(unittest.TestCase):
             self.assertIsNone(
                 context.get_service_reference(services.IManagedService, f"({SERVICE_PID}={PID_INSTANCE})")
             )
+
+    def testForgottenManagedService(self) -> None:
+        """
+        The managed service of a killed component ignores the configuration
+        updates, and an invalidated bridge follows no new component
+        """
+        configurator = self.get_instance("ipopo-configadmin-configurator")
+        context = self.context
+
+        with use_ipopo(context) as ipopo:
+            ipopo.instantiate(FACTORY_PID, "forgotten", {SERVICE_PID: "forgotten-pid"})
+            ref = context.get_service_reference(services.IManagedService, f"({SERVICE_PID}=forgotten-pid)")
+            assert ref is not None
+            managed = context.get_service(ref)
+            ipopo.kill("forgotten")
+
+        # A component with the same name can come before the late update
+        with mock.patch.object(managed, "_ipopo") as fake_ipopo:
+            managed.updated({"name": "stale"})
+        fake_ipopo.reconfigure.assert_not_called()
+
+        class Late:
+            @staticmethod
+            def service_changed(event: ServiceEvent) -> None:
+                if event.get_kind() == ServiceEvent.UNREGISTERING:
+                    # An INSTANTIATED event while the invalidated bridge unregisters its services
+                    configurator._ConfigAdminConfigurator__track(FACTORY_BASIC, "late")
+
+        late = Late()
+        context.add_service_listener(late, f"({SERVICE_PID}={PID_INSTANCE})", services.IManagedService)
+        configurator._ConfigAdminConfigurator__component_pid = lambda factory, name: name
+        try:
+            with use_ipopo(context) as ipopo:
+                ipopo.invalidate("ipopo-configadmin-configurator")
+        finally:
+            del configurator._ConfigAdminConfigurator__component_pid
+            context.remove_service_listener(late)
+
+        self.assertNotIn("late", configurator._registrations)
+        self.assertNotIn("late", configurator._tracking)
+        self.assertIsNone(context.get_service_reference(services.IManagedService, f"({SERVICE_PID}=late)"))
 
     def testRequiresConfiguration(self) -> None:
         """
