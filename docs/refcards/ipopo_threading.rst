@@ -195,14 +195,13 @@ raising a :class:`~pelix.constants.FrameworkException` asking for it, blocks
 with a stop already running in another thread and waiting for its component.
 Stop the framework from another thread and do not wait for it in the callback.
 
-**Logging with the log service bundle.**
-The ``pelix.misc.log`` bundle adds a handler to the root logger, which looks
-for the bundle of each record with the lock of the bundles registry, under the
-lock of that handler. ``install_bundle()`` imports the module of the bundle
-with the lock of the bundles registry held: a module logging while it is
-imported blocks with another thread logging at the same time.
-The log listeners are called under the lock of the handler too.
-Do not log at the module level of a bundle installed while that bundle runs.
+**Taking a lock in a log listener.**
+The ``pelix.misc.log`` bundle adds a handler to the root logger, which calls
+the log listeners under its lock: a listener waiting for a lock blocks with
+the thread holding it as soon as that thread logs.
+The handler itself looks for the bundle of each record without the lock of the
+bundles registry, held by ``install_bundle()`` while it imports a module: a
+module can log while it is imported.
 
 **Updating its own configuration in a callback.**
 The ``@RequiresConfiguration`` handler and the ConfigAdmin bridge reconfigure

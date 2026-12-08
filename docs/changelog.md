@@ -78,6 +78,12 @@ Unreleased
   nested sub-filters). A filter with 200 criteria is parsed about 5 times faster
 * `BundleContext.install_bundle()` raises a `BundleException` instead of a
   `ValueError` for an invalid module name
+* Fixed a deadlock between a thread logging while the `pelix.misc.log` bundle
+  is active and the installation of a bundle whose module logs when imported:
+  `Framework.get_bundle_by_name()` no longer waits for the lock of the bundles
+  registry, held while the module is imported. A bundle being installed by
+  another thread is not found (`None`) until its installation ends, instead of
+  being waited for
 
 ### Security
 
