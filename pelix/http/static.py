@@ -97,6 +97,9 @@ _ETAG_PATTERN = re.compile(r'(?:W/)?"[^"]*"')
 # A single range of bytes (RFC 9110, 14.1.2): other forms are ignored
 _RANGE_PATTERN = re.compile(r"bytes=(\d*)-(\d*)", re.IGNORECASE)
 
+PRECOMPRESSED_SUFFIXES = {"br": ".br", "gzip": ".gz", "zstd": ".zst"}
+""" Content coding to the suffix of the precompressed variants of a file """
+
 
 def _is_public(name: str) -> bool:
     """
@@ -125,6 +128,32 @@ def _parse_date(value: str | None) -> float | None:
         # The obsolete asctime format has no zone: it is assumed to be in UTC (RFC 9110, 5.6.7)
         date = date.replace(tzinfo=datetime.UTC)
     return date.timestamp()
+
+
+def _accepted_codings(header: str | None) -> dict[str, float]:
+    """
+    Parses an Accept-Encoding header (RFC 9110, 12.5.3)
+
+    :return: Content coding (lower case, "*" included) to its weight
+    """
+    codings: dict[str, float] = {}
+    for item in (header or "").split(","):
+        coding, *params = (part.strip() for part in item.split(";"))
+        if not coding:
+            continue
+        weight = 1.0
+        for param in params:
+            key, _, value = param.partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    weight = float(value)
+                except ValueError:
+                    # Invalid weight: the coding is not accepted
+                    weight = 0.0
+        coding = coding.lower()
+        # Same coding (RFC 9110, 8.4.1.3)
+        codings["gzip" if coding == "x-gzip" else coding] = weight
+    return codings
 
 
 def _match_etag(header: str, etag: str, strong: bool) -> bool:
@@ -171,6 +200,7 @@ class StaticFilesServlet:
         links_outside: bool = False,
         mime_types: Iterable[str | os.PathLike[str]] = (),
         types: Mapping[str, str] | None = None,
+        precompressed: Iterable[str] = (),
     ) -> None:
         """
         :param root: Folder to serve
@@ -186,7 +216,12 @@ class StaticFilesServlet:
                            ``mime.types`` format of Apache
         :param types: Extension (with or without its dot) to MIME type, over
                       the default ones and those of the files
-        :raise ValueError: Invalid root folder, index or combination of flags
+        :param precompressed: Content codings of the precompressed variants
+                              to look for next to a file (``style.css.gz``
+                              for ``gzip``), in order of preference: keys of
+                              PRECOMPRESSED_SUFFIXES
+        :raise ValueError: Invalid root folder, index, combination of flags or
+                           unknown content coding
         :raise OSError: Unreadable MIME types file
         """
         self._root = Path(root).resolve()
@@ -196,6 +231,11 @@ class StaticFilesServlet:
             raise ValueError(f"Invalid index file name: {index}")
         if links_outside and not follow_links:
             raise ValueError("Links can't lead out of the folder if they are not followed")
+
+        self._precompressed = [coding.lower() for coding in precompressed]
+        unknown = set(self._precompressed) - PRECOMPRESSED_SUFFIXES.keys()
+        if unknown:
+            raise ValueError(f"Unknown content codings: {', '.join(sorted(unknown))}")
 
         self._index = index or None
         self._headers = dict(headers or {})
@@ -357,6 +397,7 @@ class StaticFilesServlet:
 
             descriptor = self._open([*segments, self._index]) if self._index else None
             name = self._index or ""
+            segments = [*segments, name]
             if descriptor == _FOLDER:
                 # The index is a folder
                 descriptor = None
@@ -371,10 +412,34 @@ class StaticFilesServlet:
 
         with os.fdopen(descriptor, "rb") as file:
             info = os.fstat(descriptor)
-            if stat.S_ISREG(info.st_mode):
-                self._send_file(request, response, file, info, name, with_body)
-            else:
+            if not stat.S_ISREG(info.st_mode):
                 self._send_status(response, 404, with_body)
+                return
+
+            for coding in self._acceptable_codings(request, name):
+                variant = self._open([*segments[:-1], segments[-1] + PRECOMPRESSED_SUFFIXES[coding]])
+                if variant is None or variant == _FOLDER:
+                    continue
+                with os.fdopen(variant, "rb") as compressed:
+                    variant_info = os.fstat(variant)
+                    # A variant older than its file is stale: the file is sent instead
+                    if stat.S_ISREG(variant_info.st_mode) and variant_info.st_mtime_ns >= info.st_mtime_ns:
+                        self._send_file(request, response, compressed, variant_info, name, with_body, coding)
+                        return
+            self._send_file(request, response, file, info, name, with_body)
+
+    def _acceptable_codings(self, request: http.AbstractHTTPServletRequest, name: str) -> list[str]:
+        """
+        :param name: Name of the requested file
+        :return: The precompressed codings the client accepts, in order of preference
+        """
+        # The variant of a compressed file (app.js.gz.br) would lose its first coding
+        if not self._precompressed or self._types.guess_type(f"./{name}")[1]:
+            return []
+        accepted = _accepted_codings(request.get_header("Accept-Encoding"))
+        weights = [(accepted.get(coding, accepted.get("*", 0.0)), coding) for coding in self._precompressed]
+        # Highest weight first, the configured order between equal weights (stable sort)
+        return [coding for weight, coding in sorted(weights, key=lambda item: -item[0]) if weight > 0]
 
     def _send_file(
         self,
@@ -384,17 +449,26 @@ class StaticFilesServlet:
         info: os.stat_result,
         name: str,
         with_body: bool,
+        coding: str | None = None,
     ) -> None:
         """
         Sends an opened regular file, after evaluating the preconditions and
         the range of the request (RFC 9110, 13.2.2)
+
+        :param coding: Content coding of a precompressed variant of the file
+                       named ``name``, which is sent
         """
         size = info.st_size
         # A sub-second modification time makes it a strong validator (RFC 9110, 8.8.3.1)
-        etag = f'"{info.st_mtime_ns:x}-{size:x}"'
+        etag = f"{info.st_mtime_ns:x}-{size:x}"
+        # A variant never shares the tag of its file, even with the same time and size (RFC 9110, 8.8.3)
+        etag = f'"{etag}-{coding}"' if coding else f'"{etag}"'
         # Never later than the response itself (RFC 9110, 8.8.2.1)
         modified = min(int(info.st_mtime), int(time.time()))
         validators = {"ETag": etag, "Last-Modified": email.utils.formatdate(modified, usegmt=True)}
+        if self._precompressed:
+            # Also on a 304 answer and the uncompressed file (RFC 9110, 12.5.5 and 15.4.5)
+            validators["Vary"] = "Accept-Encoding"
 
         failed = self._check_preconditions(request, etag, modified)
         if failed == 304:
@@ -420,6 +494,7 @@ class StaticFilesServlet:
 
         # The "./" prefix keeps a name like "data:x" from being taken for a URL
         mime_type, encoding = self._types.guess_type(f"./{name}")
+        encoding = coding or encoding
         if mime_type is None:
             mime_type = "application/octet-stream"
         elif mime_type.startswith("text/") and self._charset:
@@ -564,6 +639,7 @@ class StaticFilesServlet:
 @Property("_links_outside", http.HTTP_STATIC_LINKS_OUTSIDE, False)
 @Property("_mime_types", http.HTTP_STATIC_MIME_TYPES, None)
 @Property("_types", http.HTTP_STATIC_TYPES, None)
+@Property("_precompressed", http.HTTP_STATIC_PRECOMPRESSED, None)
 class StaticFilesComponent:
     """
     Static files servlet configured with the ``pelix.http.static.*``
@@ -580,6 +656,7 @@ class StaticFilesComponent:
         self._links_outside: bool = False
         self._mime_types: str | Iterable[str] | None = None
         self._types: Mapping[str, str] | None = None
+        self._precompressed: str | Iterable[str] | None = None
         self.__servlet: StaticFilesServlet | None = None
 
     @Validate
@@ -594,6 +671,9 @@ class StaticFilesComponent:
             raise ValueError(f"Missing the {http.HTTP_STATIC_ROOT} property")
         headers = {str(name): str(value) for name, value in (self._headers or {}).items()}
         mime_types = [self._mime_types] if isinstance(self._mime_types, str) else self._mime_types or ()
+        precompressed = (
+            [self._precompressed] if isinstance(self._precompressed, str) else self._precompressed or ()
+        )
         self.__servlet = StaticFilesServlet(
             self._root,
             self._index,
@@ -603,6 +683,7 @@ class StaticFilesComponent:
             bool(self._links_outside),
             mime_types,
             self._types,
+            precompressed,
         )
 
     @Invalidate

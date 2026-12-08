@@ -97,6 +97,7 @@ __all__ = [
     "HTTP_STATIC_INDEX",
     "HTTP_STATIC_LINKS_OUTSIDE",
     "HTTP_STATIC_MIME_TYPES",
+    "HTTP_STATIC_PRECOMPRESSED",
     "HTTP_STATIC_ROOT",
     "HTTP_STATIC_TYPES",
     "HTTP_USES_SSL",
@@ -413,6 +414,14 @@ HTTP_STATIC_MIME_TYPES = "pelix.http.static.mime_types"
 """
 Files mapping extensions to MIME types, in the ``mime.types`` format of Apache
 (string or list of strings)
+"""
+
+HTTP_STATIC_PRECOMPRESSED = "pelix.http.static.precompressed"
+"""
+Content codings of the precompressed variants of the files (string or list of
+strings, in order of preference): ``br``, ``gzip``, ``zstd``. A file is sent as
+its variant (``app.js.gz`` for ``gzip``) when the client accepts it and the
+variant is not older than the file. None by default.
 """
 
 HTTP_STATIC_TYPES = "pelix.http.static.types"

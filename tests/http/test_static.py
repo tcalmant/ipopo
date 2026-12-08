@@ -64,6 +64,7 @@ class StaticFilesServletTest(unittest.TestCase):
                 {"index": ".index.html"},
                 {"index": "sub/index.html"},
                 {"links_outside": True},
+                {"precompressed": ["deflate"]},
             ]
             for kwargs in cases:
                 with self.subTest(**kwargs), self.assertRaises(ValueError):
@@ -475,6 +476,57 @@ class _StaticServerTests:
         self.assertIsNotNone(headers["ETag"])
         self.assertIsNotNone(headers["Last-Modified"])
         self.assertIsNone(headers["Content-Type"])
+
+    def test_precompressed(self) -> None:
+        """
+        The precompressed variant of a file is sent when the client accepts it
+        and it is not older than the file
+        """
+        (self.root / "style.css.br").write_bytes(b"brotli")
+        (self.root / "sub" / "index.html.gz").write_bytes(b"gzip index")
+        (self.root / "big.bin.gz").write_bytes(b"stale")
+        # Variant of a compressed file: never sent
+        (self.root / "style.css.gz.br").write_bytes(b"twice")
+        old = time.time() - 3600
+        os.utime(self.root / "big.bin.gz", (old, old))
+        self.serve(**{http.HTTP_STATIC_PRECOMPRESSED: ["br", "gzip"]})
+
+        for uri, accept, coding, body in (
+            ("/static/style.css", "gzip, br", "br", b"brotli"),
+            ("/static/style.css", "gzip, br;q=0.5", "gzip", zlib.compress(STYLE)),
+            ("/static/style.css", "*", "br", b"brotli"),
+            ("/static/style.css", "br;q=0, *", "gzip", zlib.compress(STYLE)),
+            ("/static/style.css", "x-gzip", "gzip", zlib.compress(STYLE)),
+            ("/static/style.css.gz", "br", "gzip", zlib.compress(STYLE)),
+            ("/static/style.css", "deflate", None, STYLE),
+            ("/static/style.css", "", None, STYLE),
+            ("/static/sub/", "gzip", "gzip", b"gzip index"),
+            # Stale variant
+            ("/static/big.bin", "gzip", None, BIG),
+            # No variant
+            ("/static/index.html", "gzip, br", None, b"<p>index</p>"),
+        ):
+            with self.subTest(uri=uri, accept=accept):
+                code, headers, content = self.request(uri, headers={"Accept-Encoding": accept})
+                self.assertEqual(code, 200)
+                self.assertEqual(headers["Content-Encoding"], coding)
+                self.assertEqual(headers["Vary"], "Accept-Encoding")
+                self.assertEqual(content, body)
+
+        # One entity tag per representation, even with the same time and size,
+        # and the Vary header on a 304 answer
+        (self.root / "style.css.br").write_bytes(bytes(len(STYLE)))
+        info = (self.root / "style.css").stat()
+        os.utime(self.root / "style.css.br", ns=(info.st_atime_ns, info.st_mtime_ns))
+        _, plain, _ = self.request("/static/style.css")
+        _, compressed, _ = self.request("/static/style.css", headers={"Accept-Encoding": "br"})
+        self.assertNotEqual(plain["ETag"], compressed["ETag"])
+        self.assertEqual(compressed["Content-Type"], "text/css; charset=utf-8")
+        code, headers, _ = self.request(
+            "/static/style.css", headers={"Accept-Encoding": "br", "If-None-Match": compressed["ETag"]}
+        )
+        self.assertEqual(code, 304)
+        self.assertEqual(headers["Vary"], "Accept-Encoding")
 
     def test_missing_root(self) -> None:
         """
