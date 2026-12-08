@@ -1117,6 +1117,18 @@ class AsyncHttpServiceImpl(AbstractHttpService):
             # No executor available, cannot handle the request
             return aiohttp.web.Response(status=503, text="Service unavailable")
 
+        if (
+            aiohttp.hdrs.TRANSFER_ENCODING in request.headers
+            and aiohttp.hdrs.CONTENT_LENGTH in request.headers
+        ):
+            # Refused by the parser of aiohttp, except by llhttp for an empty
+            # Transfer-Encoding: the connection must be closed (RFC 9112, section 6.1)
+            refusal = aiohttp.web.Response(
+                status=400, text="<html><body><h1>Bad Request</h1></body></html>", content_type="text/html"
+            )
+            refusal.force_close()
+            return refusal
+
         # Use the raw path: aiohttp already decoded request.path, normalizing it again would double-decode
         peer = request.transport.get_extra_info("peername") if request.transport else None
         peer_address = peer[0] if isinstance(peer, tuple) else None

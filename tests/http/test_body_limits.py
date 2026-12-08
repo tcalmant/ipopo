@@ -111,6 +111,10 @@ class BodyLimitsTest(unittest.TestCase):
     http_bundle = "pelix.http.basic"
     http_factory = http.FACTORY_HTTP_BASIC
 
+    # The basic service always answers in HTTP/1.0, which closes the connection
+    # anyway: only this header shows that the refusal itself closes it
+    refusal_says_close = True
+
     def setUp(self) -> None:
         """
         Prepares a framework with the HTTP service under test
@@ -209,6 +213,46 @@ class BodyLimitsTest(unittest.TestCase):
                 self.assertIn(b"200", answer.splitlines()[0])
                 self.assertEqual(self.servlet.bodies, [b""])
 
+    def test_transfer_encoding_and_content_length(self) -> None:
+        """
+        A request with both Transfer-Encoding and Content-Length is refused with
+        a 400 error and its connection is closed (RFC 9112, section 6.1), so
+        that a request smuggled after it is never handled
+        """
+        port = self.start_server().get_access()[1]
+
+        # The chunked body is 15 bytes long: both framings end before the smuggled request
+        chunked = b"5\r\nhello\r\n0\r\n\r\n"
+        smuggled = b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok"
+        for version, headers, body in (
+            (b"HTTP/1.1", b"Transfer-Encoding: chunked\r\nContent-Length: 15\r\n", chunked),
+            (b"HTTP/1.1", b"Content-Length: 15\r\nTransfer-Encoding: chunked\r\n", chunked),
+            (b"HTTP/1.1", b"transfer-encoding: gzip, chunked\r\ncontent-length: 15\r\n", chunked),
+            (b"HTTP/1.1", b"Transfer-Encoding: chunked\r\nContent-Length: 0\r\n", chunked),
+            (b"HTTP/1.1", b"Transfer-Encoding:\r\nContent-Length: 0\r\n", b""),
+            (b"HTTP/1.0", b"Transfer-Encoding: chunked\r\nContent-Length: 15\r\n", chunked),
+        ):
+            with self.subTest(version=version, headers=headers):
+                self.servlet.bodies.clear()
+                answer = self.request(
+                    port,
+                    b"POST /echo "
+                    + version
+                    + b"\r\nHost: localhost\r\n"
+                    + headers
+                    + b"\r\n"
+                    + body
+                    + smuggled,
+                    timeout=5.0,
+                )
+
+                # Only one answer: the connection was closed after the error
+                self.assertIn(b" 400 ", answer.splitlines()[0])
+                self.assertEqual(answer.count(b"HTTP/1."), 1, answer)
+                self.assertListEqual(self.servlet.bodies, [])
+                if self.refusal_says_close:
+                    self.assertIn(b"\r\nConnection: close\r\n", answer.split(b"\r\n\r\n")[0] + b"\r\n")
+
     def test_body_too_large(self) -> None:
         """
         A body bigger than pelix.http.max_body_size is refused with a 413 error
@@ -298,6 +342,9 @@ class AsyncBodyLimitsTest(BodyLimitsTest):
 
     http_bundle = "pelix.http.basic_async"
     http_factory = http.FACTORY_HTTP_ASYNC
+
+    # Keep-alive is on: the request pipelined after the refused one shows the closing
+    refusal_says_close = False
 
     @unittest.skip("The asynchronous server relies on its own socket timeouts")
     def test_socket_timeout(self) -> None:
