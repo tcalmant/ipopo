@@ -8,11 +8,13 @@ Tests iPOPO handlers, using the sample logger handler
 
 import threading
 import unittest
+from typing import Any
 from unittest import mock
 
 from pelix.framework import FrameworkFactory
+from pelix.internals.registry import ServiceRegistration
 from pelix.ipopo.contexts import FactoryContext
-from pelix.ipopo.decorators import ComponentFactory, get_factory_context
+from pelix.ipopo.decorators import ComponentFactory, Validate, get_factory_context
 from pelix.ipopo.handlers import constants
 from tests.ipopo import install_bundle, install_ipopo
 
@@ -330,6 +332,107 @@ class LifeCycleTest(unittest.TestCase):
             },
         )
         self.assertEqual(ipopo.get_waiting_components(), [])
+
+    def testWaitingListChangedDuringArrival(self):
+        """
+        A component started by the arrival of its handler factory can kill a component waiting for
+        that factory, instantiate one waiting for another factory, or replace the former by the latter
+        """
+        assert self.framework is not None, "Framework not found"
+        ipopo = install_ipopo(self.framework)
+        context = self.framework.get_bundle_context()
+
+        @ComponentFactory("late-factory")
+        class Late:
+            pass
+
+        get_factory_context(Late).set_handler("missing.handler", None)
+        ipopo.register_factory(context, Late)
+        actions = {
+            "kill": (lambda: ipopo.kill("other-kill"), ["starter-kill"], []),
+            "instantiate": (
+                lambda: ipopo.instantiate("late-factory", "late"),
+                ["other-instantiate", "starter-instantiate"],
+                ["late"],
+            ),
+            "replace": (
+                lambda: (ipopo.kill("other-replace"), ipopo.instantiate("late-factory", "other-replace")),
+                ["starter-replace"],
+                ["other-replace"],
+            ),
+        }
+
+        for action, (callback, instances, waiting) in actions.items():
+            with self.subTest(action=action):
+                handler_id = f"{HANDLER_ID}.{action}"
+
+                @ComponentFactory(f"starter-{action}-factory")
+                class Starter:
+                    act = staticmethod(callback)
+
+                    @Validate
+                    def validate(self, _):
+                        self.act()
+
+                @ComponentFactory(f"other-{action}-factory")
+                class Other:
+                    pass
+
+                # The starter is the first one of the waiting list
+                for factory, name in ((Starter, f"starter-{action}"), (Other, f"other-{action}")):
+                    factory_context = get_factory_context(factory)
+                    factory_context.set_handler(handler_id, None)
+                    ipopo.register_factory(context, factory)
+                    ipopo.instantiate(factory_context.name, name)
+
+                svc_reg = context.register_service(
+                    constants.SERVICE_IPOPO_HANDLER_FACTORY,
+                    DummyHandlerFactory(),
+                    {constants.PROP_HANDLER_ID: handler_id},
+                )
+                self.assertEqual([info[0] for info in ipopo.get_instances()], instances)
+                self.assertEqual([info[0] for info in ipopo.get_waiting_components()], waiting)
+
+                # Nothing left for the next case
+                svc_reg.unregister()
+                for name in instances + waiting:
+                    ipopo.kill(name)
+
+    def testDepartureDuringArrival(self):
+        """
+        A component started by the arrival of its handler factory, which makes that factory leave, waits
+        for it again
+        """
+        assert self.framework is not None, "Framework not found"
+        ipopo = install_ipopo(self.framework)
+        context = self.framework.get_bundle_context()
+        leaving: list[ServiceRegistration[Any]] = []
+
+        @ComponentFactory("handled-factory")
+        class Handled:
+            @Validate
+            def validate(self, _):
+                if leaving:
+                    leaving.pop().unregister()
+
+        get_factory_context(Handled).set_handler(HANDLER_ID, None)
+        ipopo.register_factory(context, Handled)
+
+        # Two handler factories of the same ID: the second one arrives when the first one leaves
+        first, second = (
+            context.register_service(
+                constants.SERVICE_IPOPO_HANDLER_FACTORY,
+                DummyHandlerFactory(),
+                {constants.PROP_HANDLER_ID: HANDLER_ID},
+            )
+            for _ in range(2)
+        )
+        ipopo.instantiate("handled-factory", COMPONENT_NAME)
+        leaving.append(second)
+        first.unregister()
+
+        self.assertEqual(ipopo.get_instances(), [])
+        self.assertEqual([info[0] for info in ipopo.get_waiting_components()], [COMPONENT_NAME])
 
 
 # ------------------------------------------------------------------------------

@@ -225,9 +225,9 @@ class _IPopoService(IPopoService):
         # Guards only the instances, factories and handlers dictionaries: never held while calling out, so
         # that the readers can be called from component callbacks (which hold their component lock). Readers
         # can then see the intermediate states of an ongoing change: a name briefly absent while a handler
-        # factory is removed, a component both instantiated and waiting while one is added, or a component
-        # INVALID before its start. Reentrant: a finalizer or a signal handler can read the registry in the
-        # thread holding it (e.g. when deleting a waiting component drops the last reference to it)
+        # factory is removed, or a component INVALID before its start. Reentrant: a finalizer or a signal
+        # handler can read the registry in the thread holding it (e.g. when deleting a waiting component
+        # drops the last reference to it)
         self.__registry_lock = threading.RLock()
         self.__listeners_lock = threading.RLock()
         self.__handlers_lock = threading.RLock()
@@ -278,24 +278,16 @@ class _IPopoService(IPopoService):
                     self.__arriving_handlers[handler_id] = threading.get_ident()
 
                 try:
-                    # Try to instantiate waiting components
-                    succeeded: set[str] = set()
-                    for (
-                        name,
-                        (context, instance),
-                    ) in self.__waiting_handlers.items():
-                        if self.__try_instantiate(context, instance):
-                            succeeded.add(name)
-
-                    # Remove instantiated component from the waiting list, and show the handler factory
-                    # to the other threads at once. Already shown if a component brought it back
-                    # (departure then arrival) during its start
+                    # Try to instantiate waiting components. A copy: a component can instantiate or kill
+                    # other ones while it starts
                     with self.__registry_lock:
-                        for name in succeeded:
-                            del self.__waiting_handlers[name]
-                        self.__arriving_handlers.pop(handler_id, None)
+                        waiting = list(self.__waiting_handlers.values())
+
+                    for context, instance in waiting:
+                        self.__try_instantiate(context, instance, True)
                 finally:
-                    # Still there if a component failed to start
+                    # Show the handler factory to the other threads. Already shown if a component brought
+                    # it back (departure then arrival) during its start
                     with self.__registry_lock:
                         self.__arriving_handlers.pop(handler_id, None)
 
@@ -402,14 +394,17 @@ class _IPopoService(IPopoService):
                 if stored_instance.factory_name == factory_name
             ]
 
-    def __try_instantiate(self, component_context: ComponentContext, instance: Any) -> bool:
+    def __try_instantiate(
+        self, component_context: ComponentContext, instance: Any, queued: bool = False
+    ) -> bool:
         """
         Instantiates a component, if all of its handlers are there. Returns
         False if a handler is missing.
 
         :param component_context: A ComponentContext bean
         :param instance: The component instance
-        :return: True if the component has started, False if a handler is missing
+        :param queued: The component comes from the waiting list: it must still be there
+        :return: True if the component has started, False if a handler is missing or if it left the list
         """
         with self.__instances_lock:
             # Extract information about the component
@@ -419,6 +414,12 @@ class _IPopoService(IPopoService):
             factory_name = factory_context.name
             if not factory_name:
                 raise ValueError("Factory name not set")
+
+            if queued:
+                waiting = self.__waiting_handlers.get(name)
+                if waiting is None or waiting[0] is not component_context:
+                    # Started, killed or replaced since the list was read
+                    return False
 
             try:
                 # Get handlers
@@ -441,9 +442,10 @@ class _IPopoService(IPopoService):
             for handler in all_handlers:
                 handler.manipulate(stored_instance, instance)
 
-            # Store the instance
+            # Store the instance, which doesn't wait for a handler anymore
             with self.__registry_lock:
                 self.__instances[name] = stored_instance
+                self.__waiting_handlers.pop(name, None)
 
         # Start the manager
         stored_instance.start()

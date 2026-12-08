@@ -587,6 +587,12 @@ Unreleased
   its notification (service properties update, controller change) is done. A
   thread setting a field no longer deadlocks with a field callback of the same
   component, or of another component of the same factory, reading it
+* Fixed the arrival of a handler factory while a component it starts instantiates or kills a
+  component waiting for a handler: the walk through the waiting list raised a `RuntimeError`,
+  the next components were not started and the started ones stayed in the waiting list. A
+  component making that handler factory leave while it starts was lost, neither running nor
+  waiting. A component now leaves the waiting list when it starts, not once all of them are
+  started
 
 ### Shell
 
