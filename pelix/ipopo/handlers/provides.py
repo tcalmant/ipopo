@@ -178,11 +178,16 @@ class ServiceRegistrationHandler(constants.ServiceProviderHandler):
             :param name: The property name
             :param new_value: The new property value
             """
-            # Get the previous value
-            old_value = stored_instance.get_controller_state(name)
-            if new_value != old_value:
-                # Update the controller state
-                stored_instance.set_controller_state(name, new_value)
+            # Lock only to change the value, then check again: a worker setting the current value must not
+            # wait for a callback of its component
+            current_value = stored_instance.get_controller_state(name)
+            if new_value != current_value:
+                with stored_instance.lock:
+                    # Compare again only if another thread changed the value meanwhile, to call __ne__ once
+                    old_value = stored_instance.get_controller_state(name)
+                    if old_value is current_value or new_value != old_value:
+                        # Update the controller state
+                        stored_instance.set_controller_state(name, new_value)
 
             return new_value
 
