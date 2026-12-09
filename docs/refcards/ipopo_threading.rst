@@ -90,8 +90,8 @@ The read methods only take a leaf lock: ``get_instances()``,
 ``get_waiting_components()`` are safe. They can see the intermediate states
 of a change made by another thread, e.g. a factory already unregistered while
 its components are being killed; while a handler factory starts the components
-which were waiting for it, the other threads still read them as waiting for
-it. ``get_instance_details()`` and
+which were waiting for it, the other threads still read each of them as
+waiting for it until it starts. ``get_instance_details()`` and
 ``get_instance_properties()`` are safe too: they take the lock of the
 component only when no other thread holds it, and read a busy component
 without waiting for it, during its change. ``reconfigure()`` looks the
