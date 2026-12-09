@@ -205,11 +205,8 @@ Started before the framework is created, it wraps the locks created by Pelix,
 records the order in which each thread acquires them, and reports any cycle
 with the creation sites of the locks and the first stack of each edge, even
 when no deadlock happened during the test.
-It does not track the locks created before it started, including the locks of
-the ``@Property``, ``@HiddenProperty`` and ``@ServiceController`` fields,
-created when the factory class is decorated (usually when its module is
-imported): start it before importing the factory modules, or define the
-factories after starting it, as the tests do.
+It does not track the locks created before it started, e.g. when a module is
+imported: start it before importing the modules which create locks.
 Nor does it track the locks created outside of Pelix (the lock of a logging
 handler, the import lock of Python).
 ``tests/ipopo/test_lock_order.py`` shows it catching the first two known
