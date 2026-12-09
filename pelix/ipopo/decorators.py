@@ -27,7 +27,6 @@ Defines the iPOPO decorators classes to manipulate component factory classes
 
 import inspect
 import logging
-import threading
 from collections.abc import Callable, Iterable
 from typing import (
     Any,
@@ -398,9 +397,6 @@ def _ipopo_class_field_property(name: str, value: Any, methods_prefix: str) -> p
     :param methods_prefix: The common prefix of the getter and setter injected methods
     :return: A generated Python property()
     """
-    # The property lock
-    lock = threading.RLock()
-
     # Prepare the methods names
     getter_name = f"{methods_prefix}{constants.IPOPO_GETTER_SUFFIX}"
     setter_name = f"{methods_prefix}{constants.IPOPO_SETTER_SUFFIX}"
@@ -413,9 +409,9 @@ def _ipopo_class_field_property(name: str, value: Any, methods_prefix: str) -> p
         """
         getter = getattr(self, getter_name, None)
         if getter is not None:
-            # Use the component getter
-            with lock:
-                return getter(self, name)
+            # Use the component getter, without lock: reading a single value needs none, and a consumer
+            # callback reading a field of its provider would take the provider lock after its own
+            return getter(self, name)
         else:
             # Use the local holder
             return local_holder.value
@@ -428,9 +424,8 @@ def _ipopo_class_field_property(name: str, value: Any, methods_prefix: str) -> p
         """
         setter = getattr(self, setter_name, None)
         if setter is not None:
-            # Use the component setter
-            with lock:
-                setter(self, name, new_value)
+            # Use the component setter, which takes the component lock when the value changes
+            setter(self, name, new_value)
         else:
             # Change the local holder
             local_holder.value = new_value
