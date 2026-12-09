@@ -1405,14 +1405,17 @@ class ConfigurationAdmin(services.IConfigurationAdmin):
         :param notify_services: If True, notify services of the deletion
         :param directory_updated: If True, do not update the directory
         """
+        factory_pid = configuration.get_factory_pid()
+        pid = configuration.get_pid()
+
+        # Remove the configuration from the directory outside of the lock: a
+        # new configuration can have taken the PID meanwhile, and its deletion
+        # notifies the services in this thread, which would then call them
+        # holding the lock (a component being killed takes it under its own)
+        if not directory_updated:
+            self._directory.delete(pid)
+
         with self.__lock:
-            factory_pid = configuration.get_factory_pid()
-            pid = configuration.get_pid()
-
-            # Remove the configuration from the directory
-            if not directory_updated:
-                self._directory.delete(pid)
-
             factories: list[services.IManagedServiceFactory] = []
             managed: list[services.IManagedService] = []
             if notify_services:

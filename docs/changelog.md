@@ -577,6 +577,16 @@ Unreleased
   thread checked it while the configuration was being applied (e.g. the
   arrival of a required service): the handler now becomes valid only once the
   configured properties are set
+* Fixed a deadlock between the kill of a component using
+  `@RequiresConfiguration` and the deletion of its configuration
+  (`Configuration.delete()`), when another thread had taken its PID again
+  meanwhile: ConfigurationAdmin deleted the new configuration and notified the
+  component with its own lock held, while the kill takes that lock under the
+  lock of the component. The directory is now updated outside of that lock.
+  A thread recreating the PID meanwhile doesn't wait for that deletion
+  anymore: its `CM_UPDATED` event can arrive before the `CM_DELETED` events of
+  the deletion, as it already could without nested deletion (see the
+  ConfigAdmin reference card)
 * Fixed deadlocks on the fields injected by `@Property`, `@HiddenProperty` and
   the controller of `@Provides`: each field had a lock shared by all the
   components of its factory, taken before the lock of the component when setting

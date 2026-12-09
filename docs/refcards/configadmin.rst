@@ -275,6 +275,13 @@ Events are sent in the thread which changed the configuration, like the
 managed service notifications: a listener must not block. An exception raised
 by a listener is logged.
 
+As each thread sends its own events, the events of a PID changed by several
+threads can arrive out of order: a ``CM_DELETED`` can arrive after the
+``CM_UPDATED`` of a new configuration which took the same PID meanwhile. A
+listener keeping a state per PID must check that the configuration is really
+gone before forgetting it, e.g. with
+``list_configurations(f"(service.pid={event.pid})")``.
+
 .. note:: Not implemented from the OSGi specification: configuration plugins,
    targeted PIDs, location based visibility, read-only configurations and
    asynchronous listeners.
