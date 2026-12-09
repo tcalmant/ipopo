@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from typing import Any
+from unittest import mock
 
 import pelix.framework
 from pelix import services
@@ -22,10 +23,18 @@ from pelix.ipopo.constants import (
     IPOPO_CONFIG_UPDATE_POLICY,
     IPOPO_CONFIGADMIN_FACTORY_PID,
     IPOPO_INSTANCE_NAME,
+    UPDATE_POLICY_RECONFIGURE,
     UPDATE_POLICY_RESTART,
     IPopoService,
     IPopoWaitingList,
     use_ipopo,
+)
+from pelix.ipopo.decorators import (
+    ComponentFactory,
+    Property,
+    Requires,
+    RequiresConfiguration,
+    Validate,
 )
 from pelix.security import Secret
 from tests.ipopo.configadmin_bundle import (
@@ -832,6 +841,61 @@ class ConfiguredInstanceTest(unittest.TestCase):
         self.pause()
         self.assertEqual((instance.validated, instance.invalidated), (2, 2))
         self.assertEqual(instance._name, "default")
+
+    def testValidatedAfterConfiguration(self) -> None:
+        """
+        A component validated by the arrival of a dependency while its first
+        configuration is being applied must see the configured values in
+        @Validate
+        """
+        for policy in (UPDATE_POLICY_RECONFIGURE, UPDATE_POLICY_RESTART):
+            with self.subTest(policy=policy):
+                self._check_validated_after_configuration(policy)
+
+    def _check_validated_after_configuration(self, policy: str) -> None:
+        from pelix.ipopo.instance import StoredInstance
+
+        spec, pid, name = f"raced.{policy}", f"raced.pid.{policy}", f"raced-{policy}"
+        seen: list[str] = []
+
+        @Requires("_svc", spec)
+        @RequiresConfiguration(pid, update_policy=policy)
+        @Property("_name", "name", "default")
+        class Raced:
+            _name: str
+
+            @Validate
+            def validate(self, _: Any) -> None:
+                seen.append(self._name)
+
+        ComponentFactory(f"raced-factory-{policy}")(Raced)
+        with use_ipopo(self.context) as ipopo:
+            ipopo.register_factory(self.context, Raced)
+            ipopo.instantiate(f"raced-factory-{policy}", name)
+
+        # Holds the configuration update before it reaches the component,
+        # while the dependency arrives
+        updating, arrived = threading.Event(), threading.Event()
+        real_reconfigure = StoredInstance.reconfigure
+
+        def reconfigure(stored: StoredInstance, *args: Any) -> None:
+            if stored.name == name and not updating.is_set():
+                updating.set()
+                arrived.wait(5)
+            real_reconfigure(stored, *args)
+
+        config = self.config.get_configuration(pid)
+        with mock.patch.object(StoredInstance, "reconfigure", reconfigure):
+            updater = threading.Thread(target=config.update, args=({"name": "configured"},))
+            updater.start()
+            self.assertTrue(updating.wait(5), "configuration never applied")
+            self.context.register_service(spec, object(), {})
+            arrived.set()
+            updater.join(5)
+            self.assertFalse(updater.is_alive())
+
+        self.assertEqual(seen, ["configured"])
+        self.assertEqual(self.get_state(name), StoredInstance.VALID)
 
     def testMissingPid(self) -> None:
         """

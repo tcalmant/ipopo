@@ -526,6 +526,11 @@ Unreleased
   that for the lock of a component logs a warning with its stack and the stack
   of the thread holding the lock, then keeps waiting, so that a deadlock
   between components is no longer a silent hang
+* Fixed a component using `@RequiresConfiguration` validated with its declared
+  property values instead of those of its first configuration, when another
+  thread checked it while the configuration was being applied (e.g. the
+  arrival of a required service): the handler now becomes valid only once the
+  configured properties are set
 * Fixed deadlocks on the fields injected by `@Property`, `@HiddenProperty` and
   the controller of `@Provides`: each field had a lock shared by all the
   components of its factory, taken before the lock of the component when setting
