@@ -516,12 +516,11 @@ Unreleased
   The read methods can see the intermediate states of an ongoing change (e.g. a component
   `INVALID` before its start, or briefly absent while a handler factory is removed)
 * Added the "Threads and Component Callbacks" reference card: the locks held
-  during a component callback, the three known deadlocks (an iPOPO call in a
-  callback while another thread mutates, a cycle in the dependency graph, a
-  property field set from another thread) and the risky patterns, with their
-  alternatives. The tests have a lock order recorder (`tests/lock_order.py`)
-  which reports the cycles in the order the threads acquire the Pelix locks,
-  even without a deadlock
+  during a component callback, the known deadlocks (an iPOPO call in a
+  callback while another thread mutates, a cycle in the dependency graph) and
+  the risky patterns, with their alternatives. The tests have a lock order
+  recorder (`tests/lock_order.py`) which reports the cycles in the order the
+  threads acquire the Pelix locks, even without a deadlock
 * Added the `pelix.ipopo.lock_wait_warning` framework property, disabled by
   default: set to a number of seconds (e.g. 5), a thread waiting longer than
   that for the lock of a component logs a warning with its stack and the stack
@@ -532,6 +531,16 @@ Unreleased
   thread checked it while the configuration was being applied (e.g. the
   arrival of a required service): the handler now becomes valid only once the
   configured properties are set
+* Fixed deadlocks on the fields injected by `@Property`, `@HiddenProperty` and
+  the controller of `@Provides`: each field had a lock shared by all the
+  components of its factory, taken before the lock of the component when setting
+  the field and after it when a callback read the field. Setting a field to a
+  new value now takes the lock of its component only (setting it to its current
+  value takes no lock), and reading it takes no lock: a reader, or a thread
+  setting the value another thread has just set, can see the new value before
+  its notification (service properties update, controller change) is done. A
+  thread setting a field no longer deadlocks with a field callback of the same
+  component, or of another component of the same factory, reading it
 
 ### Shell
 

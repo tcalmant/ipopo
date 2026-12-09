@@ -38,12 +38,17 @@ A callback can run with more locks held by its thread:
 * the locks of the components up the chain of events: a provider registers,
   modifies and unregisters its service with its own lock held, so the
   callbacks of its consumers run under the lock of the provider too;
-* the lock of a ``@Property``, ``@HiddenProperty`` or ``@ServiceController``
-  field, when the change comes from setting that field: its setter holds it
-  while it takes the lock of the component (see below);
 * the lock of a bundle, while it starts (its ``@Instantiate`` components are
   created and validated), stops (the components of its factories are killed)
   or is updated (both, then its auto-restart components are created again).
+
+Setting a ``@Property`` or ``@HiddenProperty`` field, or the controller field
+of ``@Provides``, to a new value takes the lock of its component while the value changes and
+its consumers or handlers are notified (e.g. the properties of its service are
+updated), like a change of its life cycle. Setting it to a value equal to the
+current one takes no lock, and reading it takes none either: a thread reading
+the field, or setting it to the value another thread has just set, can see
+the new value, or return, before the notification is done.
 
 A callback calling the framework from its own thread is fine: those locks are
 re-entrant. The deadlocks come from two threads which each hold a lock the
@@ -101,23 +106,6 @@ kind of edge to the graph.
 * Otherwise, change the dependencies of the components of the cycle from a
   single thread.
 
-**Setting a property field from another thread.**
-Each ``@Property``, ``@HiddenProperty`` and ``@ServiceController`` field has a
-lock, created with the factory class and shared by all its components.
-Setting it to a new value takes that lock, then the lock of the component;
-reading it takes that lock too. A thread setting the field (e.g. in a
-service method called by a server thread) and a callback of the component
-reading it block each other. As the lock is shared, the two threads can also
-work on two components of the factory: e.g. a thread sets the field of ``x1``,
-which notifies a consumer, while a callback of that consumer reads the field
-of ``x2``.
-
-* Change a ``@Property`` or ``@HiddenProperty`` from such a thread with
-  ``reconfigure()`` (with a dot before the name of a hidden one): it updates
-  the value without taking the lock of the field.
-* Otherwise, set the field only from the callbacks of its component, and let
-  the callbacks of other components read a copy kept in a plain attribute.
-
 Risky patterns
 --------------
 
@@ -138,7 +126,7 @@ or an event.
 
 **Setting a field of a provider in a callback.**
 A callback calling a method of a provider which sets one of its ``@Property``,
-``@HiddenProperty`` or ``@ServiceController`` fields takes the lock of the
+``@HiddenProperty`` or ``@Provides`` controller fields takes the lock of the
 provider after the one of the consumer, the reverse of the usual order.
 Another thread changing a dependency of the provider at the same time blocks
 with it, even without a cycle in the requirements.
@@ -176,10 +164,7 @@ Started before the framework is created, it wraps the locks created by Pelix,
 records the order in which each thread acquires them, and reports any cycle
 with the creation sites of the locks and the first stack of each edge, even
 when no deadlock happened during the test.
-It does not track the locks created before it started, including the locks of
-the ``@Property``, ``@HiddenProperty`` and ``@ServiceController`` fields,
-created when the factory class is decorated (usually when its module is
-imported): start it before importing the factory modules, or define the
-factories after starting it, as the tests do.
-``tests/ipopo/test_lock_order.py`` shows it catching the first two known
-deadlocks above.
+It does not track the locks created before it started, e.g. when a module is
+imported: start it before importing the modules which create locks.
+``tests/ipopo/test_lock_order.py`` shows it catching the known deadlocks
+above.

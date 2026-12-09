@@ -284,6 +284,99 @@ fw.stop()
 print("OK")
 """
 
+# Thread A sets a field (@Property, @HiddenProperty or @Provides controller) of component "x1" while
+# thread B, in a field callback holding a component lock, reads a field of the same factory: of "x1"
+# itself ("one"), or of "x2" from a consumer of both ("two"). In "reader", A invalidates "x1" (its
+# lock, then the consumer's one) while the consumer reads the field of "x1". In "same", A sets the field
+# of "x1" to its current value while a callback of "x1" waits for A, like an @Invalidate joining a worker
+# which sets a status field. The lock of "x1" is wrapped to tell when A holds it or is about to wait for
+# it, i.e. while it holds what it took before.
+# With the former lock per class field, "one" and "two" deadlocked, except hidden/two. The other cases
+# are guards: "reader" against a getter taking the component lock, "same" against a setter taking it
+# for the current value.
+FIELD_SCRIPT = """
+from pelix.ipopo.decorators import BindField, HiddenProperty, Property
+kind, scenario = sys.argv[1:3]
+if scenario == "same":
+    new_value = True if kind == "controller" else 0
+else:
+    new_value = False if kind == "controller" else 42
+in_bind = threading.Event()
+a_done = threading.Event()
+a_locking = threading.Event()
+
+class SignalingLock:
+    def __init__(self, lock):
+        self.lock = lock
+    def __enter__(self):
+        if threading.current_thread().name == "A":
+            # In "reader", B must read once A holds the lock, else a getter taking it would not block
+            acquired = self.lock.acquire(False)
+            a_locking.set()
+            if acquired:
+                return True
+        return self.lock.__enter__()
+    def __exit__(self, *args):
+        return self.lock.__exit__(*args)
+
+class X:
+    def set_value(self, value):
+        self._value = value
+    def get_value(self):
+        return self._value
+    @BindField("_d")
+    def bind_d(self, field, svc, ref):
+        in_bind.set()
+        if scenario == "same":
+            check(a_done.wait(WAIT), "DEADLOCK")
+        else:
+            wait_interleaved(a_locking)
+        self.get_value()
+
+if kind != "controller":
+    X = {"property": Property, "hidden": HiddenProperty}[kind]("_value", "value", 0)(X)
+X = Requires("_d", "svc.d" if scenario in ("one", "same") else "svc.none", optional=True)(X)
+X = Provides("svc.x", controller="_value" if kind == "controller" else None)(X)
+X = ComponentFactory("X")(X)
+
+@ComponentFactory("C")
+@Requires("_xs", "svc.x", aggregate=True, optional=True)
+@Requires("_d", "svc.d", optional=True)
+class C:
+    @BindField("_d")
+    def bind_d(self, field, svc, ref):
+        target = [x for x in self._xs if (x is x1) == (scenario == "reader")][0]
+        in_bind.set()
+        wait_interleaved(a_locking)
+        target.get_value()
+
+ipopo.register_factory(ctx, X)
+ipopo.register_factory(ctx, C)
+x1 = ipopo.instantiate("X", "x1", {})
+if scenario not in ("one", "same"):
+    ipopo.instantiate("X", "x2", {})
+    ipopo.instantiate("C", "c", {})
+stored = ipopo._IPopoService__instances["x1"]
+stored._lock = SignalingLock(stored._lock)
+
+def run_a():
+    wait_interleaved(in_bind)
+    if scenario == "reader":
+        ipopo.invalidate("x1")
+    else:
+        x1.set_value(new_value)
+    a_done.set()
+
+b = thread(ctx.register_service, "svc.d", object(), {}, name="B")
+a = thread(run_a, name="A")
+join_all([b, a])
+if scenario != "reader":
+    value = x1.get_value()
+    check((value.reveal() if kind == "hidden" else value) == new_value, f"x1 value {value!r}")
+fw.stop()
+print("OK")
+"""
+
 
 def run_isolated(script: str, *args: str) -> str:
     """
@@ -642,6 +735,18 @@ class LockOrderTest(unittest.TestCase):
         ):
             with self.subTest(label):
                 self.assertEqual(run_isolated(script), "OK")
+
+    def test_field_accessors(self):
+        """
+        Setting a field injected by iPOPO (@Property, @HiddenProperty, @Provides controller) must not
+        deadlock with a field callback reading a field of the same factory, of the same component or of
+        another one. A consumer callback reading a field of its provider must not deadlock with the
+        invalidation of that provider either. Setting a field to its current value takes no lock.
+        """
+        for kind in ("property", "hidden", "controller"):
+            for scenario in ("one", "two", "reader", "same"):
+                with self.subTest(kind=kind, scenario=scenario):
+                    self.assertEqual(run_isolated(FIELD_SCRIPT, kind, scenario), "OK")
 
 
 class LockOrderRecorderTest(unittest.TestCase):
