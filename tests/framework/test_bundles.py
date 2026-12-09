@@ -6,6 +6,7 @@ Tests the bundles handling.
 :author: Thomas Calmant
 """
 
+import importlib
 import os
 import pathlib
 import sys
@@ -520,6 +521,9 @@ class BundleFilesTestCase(unittest.TestCase):
         self.write(f"{base}__init__.py" if package else f"{name}.py", source)
         for relative, content in (files or {}).items():
             self.write(base + relative.replace("{name}", name), content)
+        # The finder of the directory only rescans it when its mtime changes, which a
+        # coarse clock (Windows) can miss between two bundles written in a row
+        importlib.invalidate_caches()
         return self.context.install_bundle(name, self.directory)
 
 
