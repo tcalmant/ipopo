@@ -38,6 +38,10 @@ KARAF_URL = "https://repo1.maven.org/maven2/org/apache/karaf/apache-karaf/4.4.11
 # Socket timeout (in seconds): a stalled download must not eat the CI job time
 DOWNLOAD_TIMEOUT = 30
 
+# Folder keeping the downloaded files between runs, if set: the CI caches it, as
+# Maven Central throttles its runners (HTTP 429)
+DOWNLOADS_DIR = os.environ.get("TEST_DOWNLOADS_DIR")
+
 # Karaf 4.4 can't run on Java 24+, which removed the Security Manager: from there,
 # the bundles of the ECF feature run in a bare Felix
 FELIX_URL = (
@@ -103,6 +107,30 @@ __version__ = ".".join(str(x) for x in __version_info__)
 # ------------------------------------------------------------------------------
 
 
+def download(url: str) -> bytes:
+    """
+    Returns the content of the file at the given URL, read from the downloads
+    folder when it is there
+
+    :param url: URL of the file, ending with its versioned name
+    :return: The content of the file
+    """
+    path = pathlib.Path(DOWNLOADS_DIR, url.rsplit("/", 1)[1]) if DOWNLOADS_DIR else None
+    if path is not None and path.is_file():
+        return path.read_bytes()
+
+    with urlopen(url, timeout=DOWNLOAD_TIMEOUT) as req:
+        content = req.read()
+
+    if path is not None:
+        # Renamed once complete: an interrupted run must not leave a truncated file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".part")
+        partial.write_bytes(content)
+        partial.replace(path)
+    return content
+
+
 def install_karaf(folder_str: str | None = None) -> pathlib.Path:
     """
     Downloads & decompress Karaf tar file
@@ -124,8 +152,7 @@ def install_karaf(folder_str: str | None = None) -> pathlib.Path:
     except OSError:
         print("Karaf not found, installing it.")
         with tempfile.TemporaryFile() as fd:
-            with urlopen(KARAF_URL, timeout=DOWNLOAD_TIMEOUT) as req:
-                fd.write(req.read())
+            fd.write(download(KARAF_URL))
 
             fd.seek(0)
             with tarfile.open(fileobj=fd, mode="r:gz") as tar:
@@ -269,10 +296,7 @@ def use_felix(java_bin: str) -> Generator[subprocess.Popen, None, None]:
     :param java_bin: The Java executable
     """
     with tempfile.TemporaryDirectory() as tmp_dir:
-        with (
-            urlopen(FELIX_URL, timeout=DOWNLOAD_TIMEOUT) as req,
-            tarfile.open(fileobj=req, mode="r|gz") as tar,
-        ):
+        with tarfile.open(fileobj=io.BytesIO(download(FELIX_URL)), mode="r:gz") as tar:
             if hasattr(tarfile, "data_filter"):
                 tar.extractall(tmp_dir, filter="data")
             else:
@@ -284,8 +308,7 @@ def use_felix(java_bin: str) -> Generator[subprocess.Popen, None, None]:
         for path in bundles.iterdir():
             path.unlink()
         for url in FELIX_BUNDLES:
-            with urlopen(url, timeout=DOWNLOAD_TIMEOUT) as req:
-                (bundles / url.rsplit("/", 1)[1]).write_bytes(req.read())
+            (bundles / url.rsplit("/", 1)[1]).write_bytes(download(url))
 
         felix = subprocess.Popen(
             [java_bin, "-jar", "bin/felix.jar"],
