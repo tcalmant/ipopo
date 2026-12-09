@@ -28,6 +28,7 @@ from pelix.ipopo import decorators
 from pelix.ipopo.constants import IPOPO_LOCK_WAIT_WARNING, IPopoEvent, use_ipopo
 from pelix.ipopo.core import _parse_lock_wait_warning
 from pelix.ipopo.instance import StoredInstance, _WatchedLock
+from pelix.ipopo.waiting import IPopoWaitingList
 from tests.ipopo import install_ipopo
 from tests.lock_order import PELIX_DIR, LockCycle, LockOrderRecorder
 
@@ -93,8 +94,10 @@ def state(name):
 
 # Defect 4: an application thread calls iPOPO on component "c" while the @Validate of "c", run by a
 # service event in thread W, calls iPOPO too. The component lock is wrapped to tell when the application
-# thread is about to wait for it, i.e. while it holds what it took before.
+# thread is about to wait for it, i.e. while it holds what it took before. The readers do not wait for that
+# lock: they must return during the @Validate.
 D4_SCRIPT = """
+from pelix.ipopo.decorators import get_factory_context
 app_call, validate_call = sys.argv[1:3]
 in_validate = threading.Event()
 app_waiting = threading.Event()
@@ -114,6 +117,14 @@ class F:
             ipopo.instantiate("Child", "child", {})
         elif validate_call == "reconfigure":
             ipopo.reconfigure("c", {"answer": 42})
+        elif validate_call == "factories":
+            check(ipopo.is_registered_factory("Child"), "Child not registered")
+            check("Child" in ipopo.get_factories(), "Child not listed")
+            check(ipopo.get_factory_bundle("Child") is ctx.get_bundle(), "wrong bundle")
+            check(ipopo.get_factory_details("Child")["name"] == "Child", "wrong details")
+            check(ipopo.get_instances_providing("dep.a") == [], "unexpected provider")
+        elif validate_call == "waiting":
+            check(ipopo.get_waiting_components() == [], "unexpected waiting component")
         else:
             ipopo.get_instances()
 
@@ -126,7 +137,18 @@ class SignalingLock:
         return self.lock.__enter__()
     def __exit__(self, *args):
         return self.lock.__exit__(*args)
+    def acquire(self, *args, **kwargs):
+        return self.lock.acquire(*args, **kwargs)
+    def release(self):
+        self.lock.release()
 
+class HandlerFactory:
+    def get_handlers(self, component_context, instance):
+        return ()
+
+handler_properties = {"ipopo.handler.id": "test.handler"}
+handler = ctx.register_service("ipopo.handler.factory", HandlerFactory(), handler_properties)
+get_factory_context(F).set_handler("test.handler", None)
 ipopo.register_factory(ctx, F)
 ipopo.register_factory(ctx, Child)
 ipopo.instantiate("F", "c", {})
@@ -140,15 +162,24 @@ call = {
     "properties": ipopo.get_instance_properties,
     "kill": ipopo.kill,
     "invalidate": ipopo.invalidate,
+    "unregister": lambda _: ipopo.unregister_factory("F"),
+    "handler": lambda _: handler.unregister(),
 }[app_call]
-a = thread(lambda: results.append(call("c")), name="app")
+def app():
+    results.append(call("c"))
+    app_waiting.set()
+
+a = thread(app, name="app")
 join_all([w, a])
-if app_call == "kill":
+if app_call in ("kill", "unregister", "handler"):
     check(not ipopo.is_registered_instance("c"), "c not killed")
+    check(app_call != "handler" or [w[0] for w in ipopo.get_waiting_components()] == ["c"], "c not waiting")
 else:
     expected = StoredInstance.INVALID if app_call == "invalidate" else StoredInstance.VALID
     check(state("c") == expected, f"c in state {state('c')}")
-check(results and isinstance(results[0], dict) or app_call in ("kill", "invalidate"), f"result {results}")
+is_dict = app_call in ("details", "properties")
+check(results and (isinstance(results[0], dict) or not is_dict), f"result {results}")
+check(app_call != "details" or results[0]["state"] == StoredInstance.VALIDATING, f"result {results}")
 check(validate_call != "instantiate" or ipopo.is_registered_instance("child"), "child not instantiated")
 fw.stop()
 print("OK")
@@ -224,6 +255,52 @@ wait_interleaved(in_invalidate)
 join_all([killer, thread(reuse)])
 check(reused_during_invalidate == [False], "name reused during the kill")
 check(ipopo.get_instance("n") is new_instance[0], "new instance killed")
+fw.stop()
+print("OK")
+"""
+
+# The waiting list instantiates its components from the REGISTERED event of their factory, sent under the
+# factories lock, while instantiate() and unregister_factory() take the instances lock first: they must
+# neither deadlock with the registration nor run before its end
+REGISTRATION_SCRIPT = """
+from pelix.ipopo.constants import IPopoEvent
+from pelix.ipopo.waiting import IPopoWaitingList
+
+ctx.install_bundle("pelix.ipopo.waiting").start()
+waiting = ctx.get_service(ctx.get_service_reference(IPopoWaitingList))
+events = []
+others = []
+
+@ComponentFactory("late-factory")
+class Late:
+    pass
+
+@ComponentFactory("other-factory")
+class Other:
+    pass
+
+class Listener:
+    def handle_ipopo_event(self, event):
+        events.append((event.get_kind(), event.get_component_name()))
+        if event.get_kind() == IPopoEvent.REGISTERED:
+            others.append(thread(ipopo.instantiate, "other-factory", "other"))
+            others.append(thread(ipopo.unregister_factory, "late-factory"))
+            # Let them reach the locks of the registration
+            others[0].join(.2)
+            check(others[0].is_alive(), "NOT INTERLEAVED")
+
+ipopo.register_factory(ctx, Other)
+# The listener must be called before the waiting list
+ipopo.remove_listener(waiting)
+ipopo.add_listener(Listener())
+ipopo.add_listener(waiting)
+waiting.add("late-factory", "late")
+join_all([thread(ipopo.register_factory, ctx, Late)])
+join_all(others)
+expected = [(IPopoEvent.REGISTERED, None), (IPopoEvent.INSTANTIATED, "late"), (IPopoEvent.VALIDATED, "late")]
+check(events[:3] == expected, f"events during the registration: {events}")
+check((IPopoEvent.UNREGISTERED, None) in events, f"factory not unregistered: {events}")
+check(ipopo.is_registered_instance("other"), "component not instantiated")
 fw.stop()
 print("OK")
 """
@@ -373,6 +450,172 @@ join_all([b, a])
 if scenario != "reader":
     value = x1.get_value()
     check((value.reveal() if kind == "hidden" else value) == new_value, f"x1 value {value!r}")
+fw.stop()
+print("OK")
+"""
+
+
+# Two components whose @Validate read the details of each other, validated in parallel by two service
+# registrations: the readers must not wait for the component lock held by the other callback
+CROSS_DETAILS_SCRIPT = """
+barrier = threading.Barrier(2)
+seen = []
+
+def make(factory, other, spec):
+    @ComponentFactory(factory)
+    @Requires("_dep", spec)
+    class Reader:
+        @Validate
+        def validate(self, context):
+            barrier.wait(WAIT)
+            try:
+                seen.append(ipopo.get_instance_details(other)["state"])
+            except ValueError:
+                pass
+    return Reader
+
+ipopo.register_factory(ctx, make("A", "b", "dep.a"))
+ipopo.register_factory(ctx, make("B", "a", "dep.b"))
+ipopo.instantiate("A", "a", {})
+ipopo.instantiate("B", "b", {})
+join_all([thread(ctx.register_service, spec, object(), {}) for spec in ("dep.a", "dep.b")])
+check(state("a") == state("b") == StoredInstance.VALID, "not both valid")
+check(len(seen) == 2, f"details read {seen}")
+fw.stop()
+print("OK")
+"""
+
+# The details read while other threads change the component (bindings, properties, failed validations,
+# kills) raise no error but a ValueError for a killed component, and are well-formed
+COHERENCE_SCRIPT = """
+import logging, time
+logging.disable(logging.CRITICAL)
+# Switch threads often: the readers can then fall between two steps of a validation
+sys.setswitchinterval(1e-6)
+from pelix.framework import ServiceReference
+from pelix.ipopo.decorators import Property
+stop = threading.Event()
+reads = []
+
+@ComponentFactory("watched-factory")
+@Requires("_single", "dep.single")
+@Requires("_many", "dep.many", aggregate=True, optional=True)
+@Property("_value", "value", 1)
+class Watched:
+    @Validate
+    def validate(self, context):
+        if self._value % 3 == 0:
+            raise KeyError("refused")
+
+def loop(action):
+    while not stop.is_set():
+        try:
+            action()
+        except ValueError:
+            # Component killed meanwhile
+            pass
+
+def toggle(spec):
+    def action():
+        registrations = [ctx.register_service(spec, object(), {}) for _ in range(2)]
+        for registration in registrations:
+            registration.unregister()
+    return action
+
+values = iter(range(1, 1 << 30))
+
+def reconfigure():
+    ipopo.reconfigure("w", {"value": next(values)})
+    # Let the readers see the ERRONEOUS state
+    time.sleep(0.001)
+    ipopo.retry_erroneous("w")
+
+def restart():
+    time.sleep(0.01)
+    ipopo.kill("w")
+    ipopo.instantiate("watched-factory", "w", {})
+
+def read():
+    details = ipopo.get_instance_details("w")
+    error = details["error"]
+    check(error is None or error["type"] == "builtins.KeyError", f"error {error}")
+    dependencies = details["dependencies"]
+    check(set(dependencies) == {"_single", "_many"}, f"dependencies {dependencies}")
+    for info in dependencies.values():
+        bindings = info["bindings"]
+        check(all(isinstance(ref, ServiceReference) for ref in bindings), f"bindings {bindings}")
+    check(len(dependencies["_single"]["bindings"]) <= 1, f"single bindings {dependencies}")
+    check(int(details["properties"]["value"]) > 0, f"properties {details['properties']}")
+    check(int(ipopo.get_instance_properties("w")["value"]) > 0, "properties")
+    reads.append(details["state"])
+
+ipopo.register_factory(ctx, Watched)
+ipopo.instantiate("watched-factory", "w", {})
+actions = (toggle("dep.single"), toggle("dep.many"), reconfigure, restart, read, read)
+threads = [thread(loop, action) for action in actions]
+time.sleep(WAIT)
+# Read both states, bounded: the churn can miss the short ERRONEOUS periods for a while
+deadline = time.monotonic() + JOIN_TIMEOUT
+expected = {StoredInstance.ERRONEOUS, StoredInstance.VALID}
+while not expected <= set(reads.copy()) and time.monotonic() < deadline:
+    time.sleep(0.01)
+stop.set()
+join_all(threads)
+check(StoredInstance.ERRONEOUS in reads and StoredInstance.VALID in reads, f"states read {set(reads)}")
+fw.stop()
+print("OK")
+"""
+
+
+# The properties of a component are read in thread R between its registry lookup and kill(), whose
+# @Invalidate changes them: R must not return them. The registry lock is wrapped to stall R after its lookup
+# until the @Invalidate
+PROPS_AFTER_KILL_SCRIPT = """
+from pelix.ipopo.decorators import Property
+looked_up, invalidated, read_done = threading.Event(), threading.Event(), threading.Event()
+
+class Stall:
+    def __init__(self, lock):
+        self.lock = lock
+
+    def __enter__(self):
+        return self.lock.__enter__()
+
+    def __exit__(self, *args):
+        result = self.lock.__exit__(*args)
+        if threading.current_thread().name == "R" and not looked_up.is_set():
+            looked_up.set()
+            invalidated.wait(WAIT)
+        return result
+
+@ComponentFactory("props-factory")
+@Property("_status", "status", "running")
+class Props:
+    @Invalidate
+    def invalidate(self, context):
+        self._status = "stopped"
+        invalidated.set()
+        # Keep the component context until R has read it
+        read_done.wait(WAIT)
+
+ipopo.register_factory(ctx, Props)
+ipopo.instantiate("props-factory", "p", {})
+ipopo._IPopoService__registry_lock = Stall(ipopo._IPopoService__registry_lock)
+results = []
+
+def read():
+    try:
+        results.append(ipopo.get_instance_properties("p")["status"])
+    except ValueError:
+        results.append("killed")
+    read_done.set()
+
+r = thread(read, name="R")
+wait_interleaved(looked_up)
+ipopo.kill("p")
+join_all([r])
+check(invalidated.is_set(), "NOT INTERLEAVED")
+check(results == ["killed"], f"properties read {results}")
 fw.stop()
 print("OK")
 """
@@ -703,9 +946,10 @@ class LockOrderTest(unittest.TestCase):
     def test_registry_readers_vs_validate(self):
         """
         Reading the registry from an application thread must not deadlock with a @Validate calling
-        iPOPO (reading it, or reconfiguring a component). kill() and invalidate() still deadlock with an
-        instantiate() from @Validate: they hold the lock serializing the registry changes while waiting for
-        the component, so that case is not tested.
+        iPOPO (reading it, or reconfiguring a component), nor the departure of a factory or of a handler
+        factory with a @Validate reading the factories or the waiting components. kill() and invalidate()
+        still deadlock with an instantiate() from @Validate: they hold the lock serializing the registry
+        changes while waiting for the component, so that case is not tested.
         """
         for app_call, validate_call in (
             ("details", "get_instances"),
@@ -716,20 +960,37 @@ class LockOrderTest(unittest.TestCase):
             ("invalidate", "get_instances"),
             ("kill", "reconfigure"),
             ("invalidate", "reconfigure"),
+            ("unregister", "factories"),
+            ("handler", "waiting"),
         ):
             with self.subTest(app=app_call, validate=validate_call):
                 self.assertEqual(run_isolated(D4_SCRIPT, app_call, validate_call), "OK")
 
+    def test_readers_vs_component_lock(self):
+        """
+        The details of a component can be read from the callback of another one, whatever the threads
+        and locks involved, and stay consistent while the component changes
+        """
+        for label, script in (
+            ("cross details", CROSS_DETAILS_SCRIPT),
+            ("coherence", COHERENCE_SCRIPT),
+            ("properties after kill", PROPS_AFTER_KILL_SCRIPT),
+        ):
+            with self.subTest(label):
+                self.assertEqual(run_isolated(script), "OK")
+
     def test_serialized_changes(self):
         """
         The registry changes stay serialized: concurrent instantiate() and kill() of components providing
-        services to each other do not deadlock, a name cannot be reused during the kill of its component
-        and a bundle stop waits for the end of the kill of one of its components. A finalizer run during a
-        registry change can read the registry.
+        services to each other do not deadlock, a name cannot be reused during the kill of its component,
+        a factory is neither used nor unregistered during its registration and a bundle stop waits for the
+        end of the kill of one of its components. A finalizer run during a registry change can read the
+        registry.
         """
         for label, script in (
             ("mutual providers", MUTUAL_PROVIDERS_SCRIPT),
             ("name reuse", NAME_REUSE_SCRIPT),
+            ("factory registration", REGISTRATION_SCRIPT),
             ("bundle stop", BUNDLE_STOP_SCRIPT),
             ("finalizer", FINALIZER_SCRIPT),
         ):
@@ -888,6 +1149,35 @@ class LockOrderRecorderTest(unittest.TestCase):
 
         self.recorder.assert_no_cycle()
 
+    def test_waiting_list_vs_instantiate(self):
+        """
+        The waiting list instantiates its components from the REGISTERED event of their factory, while
+        instantiate() takes the instances lock then the factories lock: no cycle without any callback
+        """
+        waiting_bundle = self.context.install_bundle("pelix.ipopo.waiting")
+        waiting_bundle.start()
+        svc_ref = self.context.get_service_reference(IPopoWaitingList)
+        assert svc_ref is not None
+        waiting = self.context.get_service(svc_ref)
+
+        @decorators.ComponentFactory("late-factory")
+        class Late:
+            pass
+
+        @decorators.ComponentFactory("other-factory")
+        class Other:
+            pass
+
+        self.ipopo.register_factory(self.context, Other)
+        waiting.add("late-factory", "late")
+        self.ipopo.register_factory(self.context, Late)
+        self.assertTrue(self.ipopo.is_registered_instance("late"))
+        self.ipopo.instantiate("other-factory", "other")
+        # Framework.stop() hides the iPOPO service first: the waiting list could not remove its listener
+        waiting_bundle.stop()
+
+        self.recorder.assert_no_cycle()
+
     def test_mutation_in_callback(self):
         """
         A @Validate instantiating a component and an @Invalidate killing it, both run on a service
@@ -979,8 +1269,8 @@ class LockWaitDiagnosticTest(unittest.TestCase):
 
     def test_long_wait(self):
         """
-        A @Bind callback blocks while holding the component lock, another thread asks for the details
-        of the component: past the threshold, one warning with both stacks, then the wait completes
+        A @Bind callback blocks while holding the component lock, another thread reconfigures the
+        component: past the threshold, one warning with both stacks, then the wait completes
         """
         for threshold, expected in ((0.2, 1), (0, 0)):
             with self.subTest(threshold=threshold):
@@ -1172,10 +1462,11 @@ class LockWaitDiagnosticTest(unittest.TestCase):
             holder.start()
             self.assertTrue(in_bind.wait(JOIN_TIMEOUT))
 
-            details: list[dict] = []
+            # The details readers don't take the component lock: reconfigure() does
+            done: list[bool] = []
             waiter = threading.Thread(
                 name="waiter",
-                target=lambda: details.append(ipopo.get_instance_details("watched")),
+                target=lambda: done.append(ipopo.reconfigure("watched", {}) is None),
                 daemon=True,
             )
             waiter.start()
@@ -1188,7 +1479,7 @@ class LockWaitDiagnosticTest(unittest.TestCase):
             holder.join(JOIN_TIMEOUT)
             waiter.join(JOIN_TIMEOUT)
             self.assertFalse(waiter.is_alive() or holder.is_alive(), "wait not completed")
-            self.assertEqual(len(details), 1)
+            self.assertEqual(done, [True])
 
             self.assertEqual(len(handler.records), expected)
             if expected:
@@ -1197,7 +1488,7 @@ class LockWaitDiagnosticTest(unittest.TestCase):
                     "waiter",
                     "held by holder (",
                     "'watched'",
-                    "get_instance_details",
+                    "reconfigure",
                     "bind_blocking",
                 ):
                     self.assertIn(part, message)

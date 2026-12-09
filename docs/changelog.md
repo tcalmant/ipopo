@@ -78,6 +78,12 @@ Unreleased
   nested sub-filters). A filter with 200 criteria is parsed about 5 times faster
 * `BundleContext.install_bundle()` raises a `BundleException` instead of a
   `ValueError` for an invalid module name
+* Fixed a deadlock between a thread logging while the `pelix.misc.log` bundle
+  is active and the installation of a bundle whose module logs when imported:
+  `Framework.get_bundle_by_name()` no longer waits for the lock of the bundles
+  registry, held while the module is imported. A bundle being installed by
+  another thread is not found (`None`) until its installation ends, instead of
+  being waited for
 
 ### Security
 
@@ -510,9 +516,7 @@ Unreleased
   (`get_instances()`, `get_instance_details()`, `get_instance_properties()`,
   `get_instance_error()`, `is_registered_instance()`) and `reconfigure()` no longer wait for the
   lock serializing the changes of the instances registry. A `kill()` or `invalidate()` of a
-  component still deadlocks with an `instantiate()` called by its own `@Validate`, and
-  `get_instances_providing()` and `get_waiting_components()` still wait for the factories and
-  handlers locks, held while components are killed or started.
+  component still deadlocks with an `instantiate()` called by its own `@Validate`.
   The read methods can see the intermediate states of an ongoing change (e.g. a component
   `INVALID` before its start, or briefly absent while a handler factory is removed)
 * Added the "Threads and Component Callbacks" reference card: the locks held
@@ -526,6 +530,43 @@ Unreleased
   that for the lock of a component logs a warning with its stack and the stack
   of the thread holding the lock, then keeps waiting, so that a deadlock
   between components is no longer a silent hang
+* Fixed a deadlock between the registration of a factory (`register_factory()` or the start of
+  its bundle) awaited by the waiting list (or by any iPOPO listener instantiating components on
+  its `REGISTERED` event) and an `instantiate()` or an `unregister_factory()` in another
+  thread: they no longer wait for the lock of the factories registry, held while the
+  `REGISTERED` event is sent, while they hold the lock of the instances registry
+* Fixed a deadlock between a component callback reading the factories (`is_registered_factory()`,
+  `get_factories()`, `get_factory_bundle()`, `get_factory_details()`,
+  `get_instances_providing()`) or the waiting components (`get_waiting_components()`) and
+  another thread killing that component from `unregister_factory()`, the stop of a bundle or the
+  departure of a handler factory: those read methods no longer wait for the locks held while
+  components are killed or started. They can see the intermediate states of those changes, e.g.
+  a factory already unregistered while its components are being killed. While a handler factory
+  starts the components which were waiting for it, the other threads still read them as waiting
+  for it
+* The ConfigAdmin bridge following the components which declare a
+  `service.pid` property registers their managed service outside of its lock:
+  ConfigurationAdmin binds it under its component lock, while the kill of a
+  component takes the bridge lock under the lock of that component. The
+  instances lock of iPOPO hid that cycle. A managed service registered while
+  its component is killed or the bridge invalidated, e.g. by a listener of
+  its registration, is now unregistered instead of being kept
+* Fixed a component killing itself in its `@Validate` (or killed by a call it makes in the same
+  thread): its `@Invalidate` was not called, and its stored instance, already removed from the
+  registry, was set back to `VALID`. `@Invalidate` is now called by the kill, before `@Validate`
+  returns, to clean up what it started, the `INVALIDATED` event is sent before the `KILLED` one
+  and the component stays `KILLED`. Its services are still not registered. A
+  `FrameworkException` raised by `@Validate` still kills the component without calling
+  `@Invalidate`
+* Fixed a deadlock between two components whose callbacks (e.g. `@Validate`) read the details of
+  each other: `get_instance_details()` and `get_instance_properties()` take the lock of the
+  component only if no other thread holds it, and no longer wait for it. A component busy in
+  another thread is read during its change, as its own callbacks see it, and raises a
+  `ValueError` if it is killed meanwhile. `get_bindings()` of the dependency handlers and
+  `StoredInstance.get_handlers()` no longer take the lock of the component
+* Fixed the departure of a handler factory while another thread registers a component factory:
+  the walk through the factories raised a `RuntimeError`, and the components using the handler
+  were left running
 * Fixed a component using `@RequiresConfiguration` validated with its declared
   property values instead of those of its first configuration, when another
   thread checked it while the configuration was being applied (e.g. the
@@ -646,6 +687,12 @@ Unreleased
   log entries, discarding the oldest ones when the consumer is too slow
 * `LogEntry.logger_name`: the name of the Python logger which emitted an entry
   (None for entries given to the log service), also used as the record name
+* Fixed the bundle of the log entries coming from the `logging` module: it was
+  looked for by the name of the source file of the record, without its package
+  (`LogRecord.module`), which only found the bundles without a package and
+  could find the wrong one. It is now the bundle named as the logger of the
+  record (`LogRecord.name`), i.e. the one of a module which logs with
+  `logging.getLogger(__name__)`
 * `InitFileHandler` takes a `search_path` argument: the folders where it looks
   for the default `.pelix.conf` file, instead of `DEFAULT_PATH` (which includes
   the current folder)

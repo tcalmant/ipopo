@@ -8,19 +8,68 @@ Tests the log service
 
 import logging
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 import pelix.framework
 import pelix.misc
 from pelix.ipopo.constants import use_ipopo
 from pelix.misc.log import LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARNING
+from tests.ipopo.test_lock_order import run_isolated
 
 # ------------------------------------------------------------------------------
 
 __version_info__ = (3, 3, 0)
 __version__ = ".".join(str(x) for x in __version_info__)
+
+# A thread logs while another one installs a bundle which logs when imported, i.e. under the bundles
+# lock. The filter holds the importing thread until the other one holds the lock of the handler. The
+# handler looks for the bundle of the record of that one
+INSTALL_SCRIPT = """
+import logging
+log_bundle = ctx.install_bundle("pelix.misc.log")
+log_bundle.start()
+handler = next(h for h in logging.getLogger().handlers if type(h).__name__ == "LogServiceFactory")
+importing = threading.Event()
+handler_locked = threading.Event()
+
+class SignalingLock:
+    def __init__(self, lock):
+        self.lock = lock
+    def acquire(self):
+        self.lock.acquire()
+        if threading.current_thread().name == "logger":
+            handler_locked.set()
+    def release(self):
+        self.lock.release()
+    def __enter__(self):
+        self.acquire()
+    def __exit__(self, *args):
+        self.release()
+
+def hold_import(record):
+    if record.name == "logs_at_import":
+        importing.set()
+        wait_interleaved(handler_locked)
+    return True
+
+def log():
+    wait_interleaved(importing)
+    logging.getLogger("other").warning("during")
+
+handler.lock = SignalingLock(handler.lock)
+handler.addFilter(hold_import)
+join_all([thread(ctx.install_bundle, "logs_at_import", sys.argv[1]), thread(log, name="logger")])
+bundle = fw.get_bundle_by_name("logs_at_import")
+check(bundle is not None and bundle.get_symbolic_name() == "logs_at_import", f"found {bundle}")
+bundle.uninstall()
+check(fw.get_bundle_by_name("logs_at_import") is None, "uninstalled bundle found")
+fw.stop()
+print("OK")
+"""
 
 # ------------------------------------------------------------------------------
 
@@ -357,10 +406,25 @@ class LogServiceTest(unittest.TestCase):
         latest = self.reader.get_log()[-1]
         self.assertIs(latest.bundle, bnd, "Wrong bundle found")
 
+        # A record of the logging module belongs to the bundle named as its logger
+        comp.log_record(logging.WARNING, "Some record")
+        latest = self.reader.get_log()[-1]
+        self.assertIs(latest.bundle, bnd, "Wrong bundle found")
+
         # Call from the framework
         self.logger.log(logging.WARNING, "final log")
         latest = self.reader.get_log()[-1]
         self.assertIs(latest.bundle, self.framework, "Wrong bundle")
+
+    def test_logging_during_install(self):
+        """
+        Tests that logging doesn't wait for the installation of a bundle
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "logs_at_import.py").write_text(
+                "import logging\nlogging.getLogger(__name__).warning('imported')\n", encoding="utf-8"
+            )
+            self.assertEqual(run_isolated(INSTALL_SCRIPT, folder), "OK")
 
     def test_exception(self):
         """

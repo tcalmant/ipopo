@@ -18,6 +18,7 @@ from unittest import mock
 import pelix.framework
 from pelix import services
 from pelix.constants import SERVICE_PID
+from pelix.internals.events import ServiceEvent
 from pelix.ipopo.constants import (
     IPOPO_CONFIG_FACTORY_NAME,
     IPOPO_CONFIG_UPDATE_POLICY,
@@ -49,6 +50,7 @@ from tests.ipopo.configadmin_bundle import (
     SPEC_BASIC,
     SPEC_UNDECLARED_PID,
 )
+from tests.lock_order import LockOrderRecorder
 
 # ------------------------------------------------------------------------------
 
@@ -717,28 +719,68 @@ class ConfiguredInstanceTest(unittest.TestCase):
 
     def testKilledWhileTracked(self) -> None:
         """
-        A component killed while the bridge reads its properties must not keep
-        a managed service registered
+        A component killed while the bridge reads its properties or registers
+        its managed service, a bridge invalidated or failing to register it,
+        must not keep a managed service registered nor a tracking in progress
         """
+        # Invalidation last: the bridge stays invalid
+        for stage in ("properties", "registration", "failure", "invalidation"):
+            with self.subTest(stage=stage):
+                self._check_killed_while_tracked(stage, f"raced-{stage}")
+
+    def _check_killed_while_tracked(self, stage: str, name: str) -> None:
         configurator = self.get_instance("ipopo-configadmin-configurator")
+        context = self.context
 
         # The component declares no PID: it is not followed when it is created
-        with use_ipopo(self.context) as ipopo:
-            ipopo.instantiate(FACTORY_BASIC, "raced-instance", {})
+        with use_ipopo(context) as ipopo:
+            ipopo.instantiate(FACTORY_BASIC, name, {})
 
-        def component_pid(factory: str, name: str) -> str:
-            # The component is killed while its properties are read
-            with use_ipopo(self.context) as ipopo:
-                ipopo.kill(name)
-            return "raced-pid"
+        def component_pid(factory: str, instance_name: str) -> str:
+            if stage == "properties":
+                with use_ipopo(context) as ipopo:
+                    ipopo.kill(name)
+            return instance_name
 
+        class Racer:
+            def service_changed(self, event: ServiceEvent) -> None:
+                # The registration is outside of the bridge lock: the component
+                # can be forgotten or the bridge invalidated meanwhile
+                ref = event.get_service_reference()
+                pid = ref.get_property(SERVICE_PID)
+                if event.get_kind() == ServiceEvent.REGISTERED and pid == name:
+                    with use_ipopo(context) as ipopo:
+                        if stage == "registration":
+                            ipopo.kill(name)
+                        else:
+                            ipopo.invalidate("ipopo-configadmin-configurator")
+
+        racer = Racer()
+        context.add_service_listener(racer, None, services.IManagedService)
         configurator._ConfigAdminConfigurator__component_pid = component_pid
-        configurator._ConfigAdminConfigurator__track(FACTORY_BASIC, "raced-instance")
+        try:
+            if stage == "failure":
+                with mock.patch.object(
+                    configurator._context, "register_service", side_effect=OSError("failure")
+                ):
+                    self.assertRaises(
+                        OSError, configurator._ConfigAdminConfigurator__track, FACTORY_BASIC, name
+                    )
+            else:
+                configurator._ConfigAdminConfigurator__track(FACTORY_BASIC, name)
+        finally:
+            del configurator._ConfigAdminConfigurator__component_pid
+            context.remove_service_listener(racer)
 
-        self.assertNotIn("raced-instance", configurator._registrations)
-        self.assertIsNone(
-            self.context.get_service_reference(services.IManagedService, "(service.pid=raced-pid)")
-        )
+        self.assertNotIn(name, configurator._registrations)
+        self.assertNotIn(name, configurator._tracking)
+        self.assertIsNone(context.get_service_reference(services.IManagedService, f"({SERVICE_PID}={name})"))
+
+        if stage == "invalidation":
+            # The managed services of the bridge are gone too
+            self.assertIsNone(
+                context.get_service_reference(services.IManagedService, f"({SERVICE_PID}={PID_INSTANCE})")
+            )
 
     def testRequiresConfiguration(self) -> None:
         """
@@ -1049,6 +1091,44 @@ class ConfiguredInstanceTest(unittest.TestCase):
         self.pause()
 
         self.assertEqual(instance._name, "default")
+
+
+class ConfiguratorLockOrderTest(unittest.TestCase):
+    """
+    Checks the lock order of the bridge following the components declaring a PID
+    """
+
+    def test_bridge_lock_is_a_leaf(self) -> None:
+        """
+        The bridge must not register a managed service under its lock: ConfigurationAdmin binds it under
+        its component lock, while the KILLED event takes the bridge lock under the lock of the killed
+        component. iPOPO serializes both today, which hides the deadlock but not the order.
+        """
+        shutil.rmtree(conf_folder, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, conf_folder, ignore_errors=True)
+
+        recorder = LockOrderRecorder()
+        recorder.start()
+        self.addCleanup(recorder.stop)
+
+        framework = pelix.framework.create_framework(BRIDGE_BUNDLES, {"configuration.folder": conf_folder})
+        self.addCleanup(pelix.framework.FrameworkFactory.delete_framework)
+        framework.start()
+        context = framework.get_bundle_context()
+
+        # Its components declaring a PID are followed by the bridge, then forgotten when killed
+        context.install_bundle("tests.ipopo.configadmin_bundle").start()
+        with use_ipopo(context) as ipopo:
+            # The lock of the instance: _ManagedInstance creates its own with the same statement
+            bridge = ipopo.get_instance("ipopo-configadmin-configurator")._ConfigAdminConfigurator__lock.site
+            ipopo.kill("configadmin-pid")
+        self.assertIsNone(
+            context.get_service_reference(services.IManagedService, f"({SERVICE_PID}={PID_INSTANCE})")
+        )
+
+        # No lock is taken under the bridge lock
+        edges = [edge.format() for edge in recorder.site_edges() if edge.held == bridge]
+        self.assertFalse(edges, "\n".join(edges))
 
 
 # ------------------------------------------------------------------------------

@@ -12,6 +12,11 @@ The exception is ``@Temporal``: when its service leaves without a replacement,
 a ``threading.Timer`` thread invalidates the component and unbinds the service
 once the timeout expired, under the lock of the component, and so unregisters
 the services of the component from that thread.
+A callback of a component calling the proxy of its ``@Temporal`` field while
+the service is absent always waits until the timeout and raises a
+``TemporalException``: a replacement is bound under the lock of the component,
+which the callback holds, so the thread registering it waits for the end of
+the callback. Do not call the proxy of an absent service from a callback.
 
 Locks held during a callback
 ----------------------------
@@ -62,24 +67,36 @@ They have been reproduced, with the global interpreter lock (after a few
 dozen to a few hundred cycles) and much faster on a free-threaded Python.
 
 **An iPOPO call in a callback, while another thread mutates.**
-A callback calls ``instantiate()``, ``kill()``, ``invalidate()`` or
-``retry_erroneous()`` (lock of the instances registry),
-``get_instances_providing()``, ``is_registered_factory()``,
-``get_factories()``, ``get_factory_bundle()`` or ``get_factory_details()``
-(lock of the factories registry), or ``get_waiting_components()`` (lock of the
-handler factories), while another thread holds that lock and waits for this
-component.
+A callback calls ``instantiate()``, ``kill()``, ``invalidate()``,
+``retry_erroneous()`` or ``unregister_factory()`` (lock of the instances
+registry), or ``register_factory()`` (lock of the factories registry), while
+another thread holds that lock and waits for this component.
+``register_factory()`` also instantiates the components the waiting list
+holds for that factory: it can then deadlock with an ``instantiate()`` or an
+``unregister_factory()`` called by a callback which already runs under the
+lock of the instances registry (e.g. the ``@Validate`` of a component
+started by ``instantiate()``).
 For example, thread 1 calls ``kill("x")`` (or instantiates a provider whose
 service reaches ``x``), and thread 2 handles a service event of ``x`` whose
 ``@Validate`` calls ``instantiate()``. Or thread 1 calls
 ``unregister_factory("F")``, which kills ``x``, and thread 2 handles a service
-event of ``x`` whose ``@Bind`` calls ``is_registered_factory()``.
+event of ``x`` whose ``@Bind`` calls ``register_factory()``.
 iPOPO itself calls ``kill()`` from the callback which raised a
 :class:`~pelix.constants.FrameworkException`.
-``get_instances()``, ``get_instance_error()`` and ``is_registered_instance()``
-only take a leaf lock: they are safe. ``get_instance_details()``,
-``get_instance_properties()`` and ``reconfigure()`` look the component up under
-that leaf lock, then take the lock of the component (see below).
+The read methods only take a leaf lock: ``get_instances()``,
+``get_instance_error()``, ``is_registered_instance()``,
+``is_registered_factory()``, ``get_factories()``, ``get_factory_bundle()``,
+``get_factory_details()``, ``get_instances_providing()`` and
+``get_waiting_components()`` are safe. They can see the intermediate states
+of a change made by another thread, e.g. a factory already unregistered while
+its components are being killed; while a handler factory starts the components
+which were waiting for it, the other threads still read them as waiting for
+it. ``get_instance_details()`` and
+``get_instance_properties()`` are safe too: they take the lock of the
+component only when no other thread holds it, and read a busy component
+without waiting for it, during its change. ``reconfigure()`` looks the
+component up under that leaf lock, then waits for the lock of the component
+(see below).
 
 * Avoid creating or killing components from a callback: let iPOPO do it with
   ``@Instantiate`` and requirements.
@@ -96,9 +113,8 @@ e.g. ``A`` provides ``svc.a`` and requires ``svc.b``, ``B`` provides ``svc.b``
 and requires ``svc.a``, and a dependency of ``A`` and one of ``B`` change at
 the same time in two threads.
 This includes a servlet requiring the HTTP service which binds the servlets.
-A callback of ``A`` calling ``get_instance_details("B")`` or
-``get_instance_properties("B")`` waits for the lock of ``B`` and adds the same
-kind of edge to the graph.
+A callback of ``A`` calling ``reconfigure("B")`` waits for the lock of ``B``
+and adds the same kind of edge to the graph.
 
 * Break the cycle: one side looks the service up when it needs it
   (``get_service_reference()`` then ``get_service()``) instead of requiring it,
@@ -138,23 +154,48 @@ which takes its own lock, while another thread holds that lock and calls the
 framework (registers a service, sets a ``@Property`` field, instantiates a
 component...). Service and iPOPO events are delivered in the thread which
 caused them, under the locks of the components involved; the iPOPO
-``REGISTERED`` events under the lock of the factories registry,
-``UNREGISTERED`` under the ones of the instances and factories registries, and
-``INSTANTIATED`` under the one of the instances registry when it comes from
-``instantiate()``.
+``REGISTERED`` events under the lock of the factories registry (and under the
+lock of the bundle when it starts), ``UNREGISTERED`` under the ones of the
+instances and factories registries, and ``INSTANTIATED`` under the one of the
+instances registry when it comes from ``instantiate()`` or from the arrival of
+a handler factory (then under the lock of the handler factories too).
 Copy what is needed under your lock, release it, then call the framework.
 
-**A service factory which blocks.**
+**A service factory which takes a lock.**
 ``ServiceFactory.get_service()`` and ``unget_service()`` run with the lock of
 the service registry held, which every service registration, unregistration
-and lookup needs.
-It must not wait for another thread which uses the service registry.
+and lookup needs, and which a component takes under its own lock to register
+or unregister its services and to get the ones it requires.
+The factory must not wait for another thread which uses the service registry,
+nor take the lock of a component: a factory which is a component must not set
+one of its ``@Property``, ``@HiddenProperty`` or ``@ServiceController``
+fields to a new value there, nor register, modify or unregister a service
+a component requires.
 
-**Starting or stopping a bundle in a callback.**
+**Starting or stopping a bundle or the framework in a callback.**
 ``Bundle.start()``, ``Bundle.stop()`` and ``Bundle.update()`` hold the lock of
-the bundle while its activator runs and while its components are created,
-validated or killed: calling them from a callback adds that lock to the ones
-held by the callback.
+the bundle while its activator runs, while the bundle listeners are notified
+and while its components are created, validated or killed: calling them from a
+callback adds that lock to the ones held by the callback.
+``Framework.start()`` and ``Framework.stop()`` hold the lock of the framework
+while all the bundles start or stop: a callback stopping the framework, or
+raising a :class:`~pelix.constants.FrameworkException` asking for it, blocks
+with a stop already running in another thread and waiting for its component.
+Stop the framework from another thread and do not wait for it in the callback.
+
+**Taking a lock in a log listener.**
+The ``pelix.misc.log`` bundle adds a handler to the root logger, which calls
+the log listeners under its lock: a listener waiting for a lock blocks with
+the thread holding it as soon as that thread logs.
+The handler itself looks for the bundle of each record without the lock of the
+bundles registry, held by ``install_bundle()`` while it imports a module: a
+module can log while it is imported.
+
+**Updating its own configuration in a callback.**
+The ``@RequiresConfiguration`` handler and the ConfigAdmin bridge reconfigure
+a component with their own lock held, to apply the updates in order: a
+callback of that component updating its own configuration
+(``Configuration.update()``) blocks with an update running in another thread.
 
 Checking the lock order in tests
 --------------------------------
@@ -164,7 +205,12 @@ Started before the framework is created, it wraps the locks created by Pelix,
 records the order in which each thread acquires them, and reports any cycle
 with the creation sites of the locks and the first stack of each edge, even
 when no deadlock happened during the test.
-It does not track the locks created before it started, e.g. when a module is
-imported: start it before importing the modules which create locks.
-``tests/ipopo/test_lock_order.py`` shows it catching the known deadlocks
-above.
+It does not track the locks created before it started, including the locks of
+the ``@Property``, ``@HiddenProperty`` and ``@ServiceController`` fields,
+created when the factory class is decorated (usually when its module is
+imported): start it before importing the factory modules, or define the
+factories after starting it, as the tests do.
+Nor does it track the locks created outside of Pelix (the lock of a logging
+handler, the import lock of Python).
+``tests/ipopo/test_lock_order.py`` shows it catching the first two known
+deadlocks above.

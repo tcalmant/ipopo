@@ -33,7 +33,6 @@ import threading
 import time
 import traceback
 from collections.abc import Iterable, Iterator
-from types import ModuleType
 from typing import Any, Self, cast
 
 from pelix.constants import ActivatorProto, BundleActivator
@@ -484,25 +483,14 @@ class LogServiceFactory(logging.Handler):
         self._framework = context.get_framework()
         self._reader = reader
 
-    def _bundle_from_module(self, module_object: str | ModuleType) -> Bundle | None:
-        """
-        Find the bundle associated to a module
-
-        :param module_object: A Python module object
-        :return: The Bundle object associated to the module, or None
-        """
-        # Get the module name
-        module_name = getattr(module_object, "__name__", str(module_object))
-        return self._framework.get_bundle_by_name(module_name)
-
     def emit(self, record: logging.LogRecord) -> None:
         """
         Handle a message logged with the logger
 
         :param record: A log record
         """
-        # Get the bundle
-        bundle = self._bundle_from_module(record.module)
+        # Get the bundle: a record has the name of its logger, but only the file name of its module
+        bundle = self._framework.get_bundle_by_name(record.name)
 
         # Convert to a LogEntry
         entry = LogEntryImpl(

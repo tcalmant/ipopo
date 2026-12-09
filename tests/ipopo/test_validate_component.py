@@ -150,8 +150,9 @@ class ValidateComponentTest(unittest.TestCase):
     def test_fatal_error(self):
         """
         A FrameworkException in @Validate kills the component without raising to
-        the caller, and stops the framework if asked to
+        the caller nor calling @Invalidate, and stops the framework if asked to
         """
+        invalidated: list[bool] = []
         for needs_stop, state in ((False, Bundle.ACTIVE), (True, Bundle.RESOLVED)):
 
             @decorators.ComponentFactory(f"fatal-{needs_stop}")
@@ -162,8 +163,13 @@ class ValidateComponentTest(unittest.TestCase):
                 def validate(self, _context):
                     raise FrameworkException("fatal", self.stop)
 
+                @decorators.Invalidate
+                def invalidate(self, _context):
+                    invalidated.append(self.stop)
+
             self.ipopo.register_factory(self.framework.get_bundle_context(), Fatal)
             self.ipopo.instantiate(f"fatal-{needs_stop}", "fatal")
+            self.assertEqual(invalidated, [])
             self.assertFalse(self.ipopo.is_registered_instance("fatal"))
             self.assertEqual(self.framework.get_state(), state)
 

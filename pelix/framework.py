@@ -756,6 +756,9 @@ class Framework(Bundle):
         # Bundle ID -> Bundle object
         self.__bundles: dict[int, Bundle] = {}
 
+        # Symbolic name -> Bundle object: written under the bundles lock, read without it
+        self.__bundles_names: dict[str, Bundle] = {}
+
         # Bundles lock
         self.__bundles_lock = threading.RLock()
 
@@ -833,7 +836,8 @@ class Framework(Bundle):
 
     def get_bundle_by_name(self, bundle_name: str) -> Bundle | None:
         """
-        Retrieves the bundle with the given name
+        Retrieves the bundle with the given name, without waiting for the installation or the
+        uninstallation going on in another thread: a bundle being installed is not found yet
 
         :param bundle_name: Name of the bundle to look for
         :return: The requested bundle, None if not found
@@ -846,14 +850,9 @@ class Framework(Bundle):
             # System bundle requested
             return self
 
-        with self.__bundles_lock:
-            for bundle in self.__bundles.values():
-                if bundle_name == bundle.get_symbolic_name():
-                    # Found !
-                    return bundle
-
-            # Not found...
-            return None
+        # Without the bundles lock: a log handler looks for a bundle under its own lock, which a module
+        # logging during its import waits for under the bundles lock. dict.get() is atomic
+        return self.__bundles_names.get(bundle_name)
 
     def get_bundles(self) -> list[Bundle]:
         """
@@ -995,6 +994,7 @@ class Framework(Bundle):
 
             # Store the bundle
             self.__bundles[bundle_id] = bundle
+            self.__bundles_names[name] = bundle
 
             # Update the bundle ID counter
             self.__next_bundle_id += 1
@@ -1384,12 +1384,13 @@ class Framework(Bundle):
             # Notify listeners
             self._dispatcher.fire_bundle_event(BundleEvent(BundleEvent.UNINSTALLED, bundle))
 
-            # Remove it from the dictionary
+            # Remove it from the dictionaries
+            name = bundle.get_symbolic_name()
             del self.__bundles[bundle_id]
+            del self.__bundles_names[name]
 
             # Remove it from the system => avoid unintended behaviors and
             # forces a complete module reload if it is re-installed
-            name = bundle.get_symbolic_name()
             try:
                 del sys.modules[name]
             except KeyError:
