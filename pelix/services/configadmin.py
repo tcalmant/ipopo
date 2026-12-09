@@ -157,6 +157,13 @@ class IConfigurationAdminDirectory(Protocol):
         """
         ...
 
+    def delete_configuration(self, configuration: services.Configuration) -> None:
+        """
+        Forgets the given configuration object, only if it is still the one
+        known for its PID
+        """
+        ...
+
 
 # ------------------------------------------------------------------------------
 
@@ -199,6 +206,9 @@ class Configuration(services.Configuration):
         self.__updated: bool = False
         self.__deleted: bool = False
         self.__change_count = 0
+
+        # Tells this object from another one which took the same PID later
+        self.__id = str(uuid.uuid4())
 
         # A configuration loaded from the persistence gets its location back
         self.__location: str | None = (properties or {}).get(services.CONFIG_PROP_BUNDLE_LOCATION)
@@ -265,6 +275,15 @@ class Configuration(services.Configuration):
         :return: The change count
         """
         return self.__change_count
+
+    def get_id(self) -> str:
+        """
+        Returns the identifier of this configuration object, which is not
+        persisted
+
+        :return: A UUID string
+        """
+        return self.__id
 
     def get_factory_pid(self) -> str | None:
         """
@@ -709,26 +728,45 @@ class ConfigurationDirectory(IConfigurationAdminDirectory):
             # Clean up even if the persistence service failed to remove the
             # stored configuration: the configuration object is deleted anyway
             with self.__lock:
-                # Now that teardown (including the persisted file removal) is
-                # complete, forget about this configuration. Removing it
-                # earlier would let a lookup treat the PID as "unknown to the
-                # directory but still persisted" and recreate a duplicate
-                # configuration. A new configuration can have taken this PID in
-                # the meantime: it must be kept
-                if self.__configurations.get(pid) is config:
-                    del self.__configurations[pid]
+                self.__forget(pid, config)
 
-                # Remove from the factory PIDs set
-                factory_pid = config.get_factory_pid()
-                if factory_pid:
-                    try:
-                        factory_configs = self.__factories[factory_pid]
-                        factory_configs.discard(config)
-                        if not factory_configs:
-                            del self.__factories[factory_pid]
-                    except KeyError:
-                        # Wasn't a known factory configuration
-                        _logger.warning("Trying to delete configuration from unknown factory %s", factory_pid)
+    def delete_configuration(self, configuration: services.Configuration) -> None:
+        """
+        Forgets the given configuration, which is being deleted. A new
+        configuration which took its PID meanwhile is kept
+
+        :param configuration: The configuration being deleted, with its PID
+        """
+        with self.__lock:
+            self.__forget(configuration.get_pid(), configuration)
+
+    def __forget(self, pid: str, config: services.Configuration) -> None:
+        """
+        Removes the given configuration from the directory, with the lock held
+
+        :param pid: PID of the configuration (cleared at the end of its deletion)
+        :param config: The configuration being deleted
+        """
+        # Now that teardown (including the persisted file removal) is
+        # complete, forget about this configuration. Removing it
+        # earlier would let a lookup treat the PID as "unknown to the
+        # directory but still persisted" and recreate a duplicate
+        # configuration. A new configuration can have taken this PID in
+        # the meantime: it must be kept
+        if self.__configurations.get(pid) is config:
+            del self.__configurations[pid]
+
+        # Remove from the factory PIDs set
+        factory_pid = config.get_factory_pid()
+        if factory_pid:
+            try:
+                factory_configs = self.__factories[factory_pid]
+                factory_configs.discard(cast(Configuration, config))
+                if not factory_configs:
+                    del self.__factories[factory_pid]
+            except KeyError:
+                # Wasn't a known factory configuration
+                _logger.warning("Trying to delete configuration from unknown factory %s", factory_pid)
 
 
 # ------------------------------------------------------------------------------
@@ -1408,12 +1446,11 @@ class ConfigurationAdmin(services.IConfigurationAdmin):
         factory_pid = configuration.get_factory_pid()
         pid = configuration.get_pid()
 
-        # Remove the configuration from the directory outside of the lock: a
-        # new configuration can have taken the PID meanwhile, and its deletion
-        # notifies the services in this thread, which would then call them
-        # holding the lock (a component being killed takes it under its own)
+        # Remove this object only, outside of the lock: a new configuration
+        # can have taken the PID meanwhile and must be kept. The directory is
+        # a service: it must not be called with the lock held
         if not directory_updated:
-            self._directory.delete(pid)
+            self._directory.delete_configuration(configuration)
 
         with self.__lock:
             factories: list[services.IManagedServiceFactory] = []
@@ -1453,7 +1490,7 @@ class ConfigurationAdmin(services.IConfigurationAdmin):
             return
 
         event = services.ConfigurationEvent(
-            event_type, configuration.get_pid(), configuration.get_factory_pid()
+            event_type, configuration.get_pid(), configuration.get_factory_pid(), configuration.get_id()
         )
         for listener in listeners:
             try:

@@ -263,8 +263,8 @@ location of a configuration change. It is not persisted.
 same and returns ``True`` if the configuration has changed.
 
 A service providing ``pelix.configadmin.listener`` (``IConfigurationListener``)
-receives a ``ConfigurationEvent`` (type, PID, factory PID) from
-``configuration_event()``:
+receives a ``ConfigurationEvent`` (type, PID, factory PID, configuration
+identifier) from ``configuration_event()``:
 
 * ``CM_UPDATED`` after the properties are stored and the managed services
   notified;
@@ -279,8 +279,15 @@ As each thread sends its own events, the events of a PID changed by several
 threads can arrive out of order: a ``CM_DELETED`` can arrive after the
 ``CM_UPDATED`` of a new configuration which took the same PID meanwhile. A
 listener keeping a state per PID must check that the configuration is really
-gone before forgetting it, e.g. with
-``list_configurations(f"(service.pid={event.pid})")``.
+gone before forgetting it: the ``configuration_id`` of the event is the
+identifier of the configuration object (``Configuration.get_id()``), drawn when
+it is created and not persisted. A ``CM_DELETED`` whose ``configuration_id``
+differs from the one of the last ``CM_UPDATED`` of its PID is about an older
+configuration, and can be ignored. ``list_configurations(f"(service.pid={event.pid})")``
+tells as well whether a configuration currently holds the PID.
+
+.. versionadded:: 3.3.0
+   ``Configuration.get_id()`` and ``ConfigurationEvent.configuration_id``.
 
 .. note:: Not implemented from the OSGi specification: configuration plugins,
    targeted PIDs, location based visibility, read-only configurations and

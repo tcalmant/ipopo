@@ -395,6 +395,16 @@ Unreleased
   entry of the properties
 * ConfigAdmin: managed service factories (and managed services) sharing a PID
   are notified by decreasing service ranking
+* ConfigAdmin: added `Configuration.get_id()`, an identifier of the
+  configuration object which is not persisted, given to the listeners as the
+  new `configuration_id` field of `ConfigurationEvent`: a listener can tell
+  whether a `CM_DELETED` is about the configuration of its last `CM_UPDATED`,
+  or about an older one of the same PID
+* Fixed `Configuration.delete()` deleting the new configuration which took its
+  PID while the deletion was in progress. The configuration directory service
+  (`IConfigurationAdminDirectory`) has the new `delete_configuration()`
+  method, which removes a configuration object only if it is still the one of
+  its PID
 * **Breaking:** ConfigAdmin keeps the `str` and `bytes` values of the keys
   matching the new `pelix.security.secret_keys` framework property as
   `pelix.security.Secret` objects owned by the configuration PID: they are what

@@ -432,6 +432,9 @@ class ConfigurationEvent:
     factory_pid: str | None
     """ PID of the factory, None if the configuration isn't a factory one """
 
+    configuration_id: str
+    """ Identifier of the configuration object, see Configuration.get_id() """
+
 
 class Configuration(Protocol):
     """
@@ -476,6 +479,16 @@ class Configuration(Protocol):
         Returns the PID of this configuration
 
         :return: The configuration PID
+        """
+        ...
+
+    def get_id(self) -> str:
+        """
+        Returns the identifier of this configuration object, drawn when it is
+        created and not persisted: a configuration which takes the PID of a
+        deleted one has another identifier
+
+        :return: The configuration identifier
         """
         ...
 
