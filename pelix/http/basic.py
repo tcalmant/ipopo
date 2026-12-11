@@ -337,6 +337,24 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if timeout is not None:
             self.connection.settimeout(timeout)
 
+    def parse_request(self) -> bool:
+        """
+        Parses the request line and headers, refusing a request which declares
+        both a Transfer-Encoding and a Content-Length (RFC 9112, section 6.1)
+
+        :return: True if the request can be handled
+        """
+        if not super().parse_request():
+            return False
+
+        if "transfer-encoding" in self.headers and "content-length" in self.headers:
+            # A front proxy might frame the body differently (request smuggling):
+            # send_error() also closes the connection, as the RFC requires
+            self.send_error(400, "Both Transfer-Encoding and Content-Length are set")
+            return False
+
+        return True
+
     def handle(self) -> None:
         """
         Does the TLS handshake, under the socket timeout, before handling the
