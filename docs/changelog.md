@@ -661,6 +661,8 @@ Unreleased
   keyed by the origin of the peer
 * New `pelix.remote.import.filter` framework property: an LDAP filter the
   endpoints must match to be imported
+* The XML-RPC, JSON-RPC and Jabsorb-RPC importers only replace `{server}` in the
+  access URL of the endpoints
 * The multicast discovery signs its packets with a key shared by the group,
   and ignores the others, when `pelix.remote.discovery.key.file` is set
 * The MQTT discovery signs its messages the same way with
