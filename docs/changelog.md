@@ -399,6 +399,8 @@ Unreleased
   of `ConfigurationEvent`, see the ConfigAdmin reference card
 * Fixed `Configuration.delete()` removing a new configuration of the same PID,
   with the new `IConfigurationAdminDirectory.delete_configuration()` method
+* Fixed the JSON persistence deleting the new configuration of a PID when the
+  file of the old one is removed late
 * **Breaking:** ConfigAdmin keeps the `str` and `bytes` values of the keys
   matching the new `pelix.security.secret_keys` framework property as
   `pelix.security.Secret` objects owned by the configuration PID: they are what

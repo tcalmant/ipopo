@@ -1413,6 +1413,74 @@ class FileInstallTest(unittest.TestCase):
             self.assertIn(pid, svc.configurations, "Managed service factory not notified")
             self.assertEqual(svc.configurations[pid]["config.value"], 42)
 
+    def test_late_file_deletion(self) -> None:
+        """
+        The removal of the file of a deleted configuration, seen late by
+        FileInstall, must not delete the new configuration which took its PID
+        """
+        context = self.framework.get_bundle_context()
+        persistence_ref = context.get_service_reference(services.IConfigurationAdminPersistence)
+        assert persistence_ref is not None
+        persistence = cast(JsonPersistence, context.get_service(persistence_ref))
+        self.addCleanup(context.unget_service, persistence_ref)
+
+        pid = "late-file-deletion"
+        filename = pid + ".config.js"
+        real_store = persistence.store
+
+        def remove_during_store(store_pid: str, properties: dict[str, Any]) -> None:
+            # FileInstall reports the removal while the first update is stored
+            persistence.folder_change(conf_folder, [], [], [filename])
+            real_store(store_pid, properties)
+
+        for case in "not stored", "stored", "removed during store":
+            with self.subTest(case=case):
+                old = self.config.get_configuration(pid)
+                old.update({"a": 1})
+                old.delete()
+
+                new = self.config.get_configuration(pid)
+                self.addCleanup(new.delete)
+                if case == "stored":
+                    new.update({"a": 2})
+                elif case == "removed during store":
+                    with mock.patch.object(persistence, "store", remove_during_store):
+                        self.assertTrue(new.update_if_different({"a": 2}))
+
+                # What FileInstall gives for the removal of the old file
+                persistence.folder_change(conf_folder, [], [], [filename])
+                self.assertFalse(new.is_deleted())
+                self.assertTrue(new.update_if_different({"a": 3}))
+                new.delete()
+
+    def test_empty_file_deletion(self) -> None:
+        """
+        The removal of a configuration file without properties deletes its
+        configuration
+        """
+        context = self.framework.get_bundle_context()
+        persistence_ref = context.get_service_reference(services.IConfigurationAdminPersistence)
+        assert persistence_ref is not None
+        persistence = cast(JsonPersistence, context.get_service(persistence_ref))
+        self.addCleanup(context.unget_service, persistence_ref)
+
+        pid = "empty-file-deletion"
+        filename = pid + ".config.js"
+        filepath = os.path.join(conf_folder, filename)
+        for loader in "FileInstall", "get_configuration":
+            with self.subTest(loader=loader):
+                with open(filepath, "w") as filep:
+                    filep.write("{}")
+
+                if loader == "FileInstall":
+                    persistence.folder_change(conf_folder, [filename], [], [])
+                config = self.config.get_configuration(pid)
+                self.addCleanup(config.delete)
+
+                os.remove(filepath)
+                persistence.folder_change(conf_folder, [], [], [filename])
+                self.assertTrue(config.is_deleted())
+
 
 # ------------------------------------------------------------------------------
 
