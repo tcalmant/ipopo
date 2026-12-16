@@ -51,6 +51,7 @@ from pelix.rsa import (
     SERVICE_IMPORTED,
     SERVICE_IMPORTED_CONFIGS,
     SERVICE_INTENTS,
+    SERVICE_RANKING,
     ImportRegistration,
     RemoteServiceAdmin,
     RemoteServiceError,
@@ -751,6 +752,8 @@ class ImportContainer(Container, abc.ABC):
         if intents:
             result_props[SERVICE_INTENTS] = intents
         result_props[SERVICE_IMPORTED] = True
+        # Below the default ranking, so that a local service always wins, even registered after
+        result_props[SERVICE_RANKING] = -1
         result_props[SERVICE_IMPORTED_CONFIGS] = endpoint_description.get_imported_configs()
         result_props[ENDPOINT_ID] = endpoint_description.get_id()
         result_props[ENDPOINT_FRAMEWORK_UUID] = endpoint_description.get_framework_uuid()

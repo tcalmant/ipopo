@@ -652,6 +652,9 @@ Unreleased
   `pelix.remote.permission` to `*` on the service to allow every caller
 * The XML-RPC importer of Remote Service Admin sends the credentials the
   `pelix.remote.credentials.provider` services give for `remote.xmlrpc`
+* **WARNING:** the services imported by Remote Service Admin have a
+  `service.ranking` of -1: give a ranking below -1 to the local services an
+  imported one must win over
 * **Breaking:** imported services have a `service.ranking` of at most -1, so
   that a peer can't outrank the local services. The
   `pelix.remote.import.max_ranking` framework property changes the cap

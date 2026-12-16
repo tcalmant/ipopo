@@ -84,10 +84,15 @@ importers do, with the transport name of their XML-RPC importer,
 send no credentials can only call the services exported on a loopback HTTP
 service or with a ``pelix.remote.permission`` of ``"*"``.
 
+The services imported by RSA have a ``service.ranking`` of -1, whatever the
+ranking announced by the peer: a local service of the default ranking always
+wins over an imported one, even when it is registered after the import.
+
 .. versionchanged:: 3.3.0
    The calls to the services exported by the XML-RPC provider are checked as
    in Pelix Remote Services, and run as the authenticated caller. The XML-RPC
-   importer sends credentials.
+   importer sends credentials. Imported services have a ranking of -1 instead
+   of the default ranking.
 
 Providers included with Pelix/iPOPO
 ===================================

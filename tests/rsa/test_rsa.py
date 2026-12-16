@@ -19,6 +19,7 @@ import pelix.rsa.remoteserviceadmin as rsa
 from pelix.ipopo.constants import use_ipopo
 from pelix.remote import security
 from pelix.rsa.edef import EDEFReader, EDEFWriter
+from pelix.rsa.endpointdescription import EndpointDescription
 from pelix.security import UsernamePassword
 
 # ------------------------------------------------------------------------------
@@ -301,6 +302,42 @@ class RSABasicFeatures(unittest.TestCase):
         self.assertEqual(provider.requests, [("remote.xmlrpc", ed.get_remoteservice_id()[0][1])])
         headers = make_transport.call_args.args[2]
         self.assertTrue(headers["Authorization"].startswith("Basic "))
+
+    def _import_ranked_hello(self) -> Any:
+        """
+        Imports a HelloService exported with a high ranking, then registers a local one
+
+        :return: The import registration and the endpoint description of the export
+        """
+        _, exported = self._export_hello("127.0.0.1", {})
+        # A peer can announce any ranking in its endpoint description
+        ed = EndpointDescription.fromprops(
+            {**exported.get_properties(), pelix.constants.SERVICE_RANKING: 100}
+        )
+        import_reg = self.rsa.import_service(ed)
+        assert import_reg is not None
+        self.assertIsNone(import_reg.get_exception())
+        self.framework.get_bundle_context().register_service("test.hello", HelloService(), {"local": True})
+        return import_reg, ed
+
+    def _assert_local_wins(self) -> None:
+        """
+        Checks that the local service registered after the import wins over the imported one
+        """
+        context = self.framework.get_bundle_context()
+        imported = context.get_service_reference("test.hello", "(service.imported=*)")
+        assert imported is not None
+        self.assertEqual(imported.get_property(pelix.constants.SERVICE_RANKING), -1)
+        best = context.get_service_reference("test.hello", "(|(service.imported=*)(local=*))")
+        assert best is not None
+        self.assertTrue(best.get_property("local"))
+
+    def test_import_ranking(self):
+        """
+        An imported service has a ranking of -1, whatever the ranking of the exported one
+        """
+        self._import_ranked_hello()
+        self._assert_local_wins()
 
     def test_export_import_update(self):
         """
