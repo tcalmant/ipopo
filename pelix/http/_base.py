@@ -780,18 +780,32 @@ class AbstractHttpService(http.HTTPService):
                 self._address,
             )
 
-    def _normalize_live_configuration(self) -> None:
+    def _normalize_live_configuration(self, previous: _LiveConfiguration | None = None) -> None:
         """
         Normalizes the properties applied to each request: limits, header checks
         and authentication. They can change while the server runs.
+
+        :param previous: The configuration of the running server, whose values
+                         replace the invalid ones of an update
+        :raise TypeError: Invalid host or proxy list, at validation
+        :raise ValueError: Invalid host or proxy list, at validation
         """
         # Normalize the resource limits: a non-positive value removes the limit
         try:
             self._max_body_size = normalize_max_body_size(self._max_body_size)
         except ValueError:
-            # Fail closed, as for the timeout
-            self.log(logging.WARNING, "Invalid maximum body size %r: using 1 MiB", self._max_body_size)
-            self._max_body_size = 1024 * 1024
+            # Fail closed: a typo must not remove nor loosen the running limit
+            if previous is None:
+                self.log(logging.WARNING, "Invalid maximum body size %r: using 1 MiB", self._max_body_size)
+                self._max_body_size = 1024 * 1024
+            else:
+                self.log(
+                    logging.WARNING,
+                    "Invalid %s %r: keeping the previous value",
+                    http.HTTP_MAX_BODY_SIZE,
+                    self._max_body_size,
+                )
+                self._max_body_size = previous.max_body_size
 
         # None: already normalized as "no timeout" by a previous validation
         if self._socket_timeout is not None:
@@ -810,8 +824,20 @@ class AbstractHttpService(http.HTTPService):
         if self._allowed_hosts is None and self._loopback_bind:
             # Only a local client can reach a loopback address: another name is DNS rebinding
             self._allowed_hosts = LOOPBACK_HOST_NAMES
-        self._allowed_hosts = normalize_allowed_hosts(self._allowed_hosts)
-        self._proxy_trusted = normalize_trusted_proxies(self._proxy_trusted)
+        for field, name, normalize in (
+            ("_allowed_hosts", http.HTTP_ALLOWED_HOSTS, normalize_allowed_hosts),
+            ("_proxy_trusted", http.HTTP_PROXY_TRUSTED, normalize_trusted_proxies),
+        ):
+            try:
+                setattr(self, field, normalize(getattr(self, field)))
+            except (TypeError, ValueError):
+                if previous is None:
+                    raise
+                # The other properties of the update must still apply
+                self.log(
+                    logging.WARNING, "Invalid %s %r: keeping the previous value", name, getattr(self, field)
+                )
+                setattr(self, field, getattr(previous, field[1:]))
 
         # Normalize the authentication configuration
         self._auth_required = _to_bool(self._auth_required)
@@ -857,7 +883,7 @@ class AbstractHttpService(http.HTTPService):
                 ", ".join(sorted(restart)),
             )
 
-        self._normalize_live_configuration()
+        self._normalize_live_configuration(self._live)
 
     def get_max_body_size(self) -> int | None:
         """

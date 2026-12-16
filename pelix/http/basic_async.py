@@ -60,6 +60,7 @@ from pelix.http._base import (
     AbstractHttpService,
     RequestRouting,
     SessionContext,
+    _LiveConfiguration,
     compute_sub_path,
 )
 from pelix.internals.registry import ServiceReference
@@ -1216,11 +1217,11 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         self._stop_event: asyncio.Event = asyncio.Event()
         self._stop_done_event: threading.Event = threading.Event()
 
-    def _normalize_live_configuration(self) -> None:
+    def _normalize_live_configuration(self, previous: _LiveConfiguration | None = None) -> None:
         """
         Also normalizes the size of the write queue, read by each synchronous servlet
         """
-        super()._normalize_live_configuration()
+        super()._normalize_live_configuration(previous)
         try:
             size = int(self._write_queue_size)
         except (TypeError, ValueError):

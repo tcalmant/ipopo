@@ -368,6 +368,51 @@ class HostTest(unittest.TestCase):
                 else:
                     self.assertEqual(service.resolve_max_body_size(parameters), expected)
 
+    def test_invalid_live_update(self) -> None:
+        """
+        An invalid value updated while the server runs keeps the previous one,
+        and doesn't stop the other properties, nor the next updates, to apply
+        """
+        for field, name, value in (
+            ("_proxy_trusted", http.HTTP_PROXY_TRUSTED, "10.0.0.1, proxy.local"),
+            ("_allowed_hosts", http.HTTP_ALLOWED_HOSTS, 5),
+        ):
+            with self.subTest(name=name):
+                service = HttpServiceImpl()
+                service._proxy_trusted = "10.0.0.1"
+                service._normalize_configuration()
+                previous = getattr(service._live, field[1:])
+
+                setattr(service, field, value)
+                service._debug_errors = True
+                with self.assertLogs("pelix.http._base", "WARNING"):
+                    service._modified({name: value, http.HTTP_DEBUG_ERRORS: True}, {})
+                self.assertEqual(getattr(service._live, field[1:]), previous)
+                self.assertTrue(service._live.debug_errors)
+
+                service._auth_required = True  # type: ignore[assignment]
+                service._max_body_size = 10
+                service._modified({http.HTTP_AUTH_REQUIRED: True, http.HTTP_MAX_BODY_SIZE: 10}, {})
+                self.assertTrue(service._live.auth_required)
+                self.assertEqual(service._live.max_body_size, 10)
+
+                # Still refused when the service starts
+                setattr(service, field, value)
+                self.assertRaises((TypeError, ValueError), service._normalize_configuration)
+
+        # A typo must not loosen a stricter running limit: only the start gives the default
+        service = HttpServiceImpl()
+        service._max_body_size = 10
+        service._normalize_configuration()
+        for value in ("1Mo", float("inf")):
+            with self.subTest(name=http.HTTP_MAX_BODY_SIZE, value=value):
+                service._max_body_size = value  # type: ignore[assignment]
+                service._debug_errors = True
+                with self.assertLogs("pelix.http._base", "WARNING"):
+                    service._modified({http.HTTP_MAX_BODY_SIZE: value, http.HTTP_DEBUG_ERRORS: True}, {})
+                self.assertEqual(service._live.max_body_size, 10)
+                self.assertTrue(service._live.debug_errors)
+
 
 class ProxyTest(unittest.TestCase):
     """

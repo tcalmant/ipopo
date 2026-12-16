@@ -41,6 +41,7 @@ pelix.http.max_body_size        1048576   Maximum size, in bytes, of the body of
                                           answered with a 413 error code. A value
                                           lesser than or equal to 0 removes the
                                           limit, an invalid one gives the default
+                                          (the previous limit in an update)
 pelix.http.socket_timeout       60        Timeout, in seconds, of the sockets
                                           handling the requests. A client which
                                           takes longer to send its request gets a
@@ -141,7 +142,9 @@ Steps to migrate from 3.2:
 ``pelix.http.socket_timeout`` and the ``pelix.http.auth.*`` properties apply to
 the running server when the component is reconfigured, for example by
 :ref:`ipopo_configadmin` with the default ``reconfigure`` update policy: the
-next requests use them, without restarting the server. The address, the port,
+next requests use them, without restarting the server. An invalid host or proxy
+list or body size in such an update keeps the previous one, with a warning: the
+other properties of the update still apply. The address, the port,
 the TLS and the session properties are only read when the server starts: the
 running server keeps its previous values, with a warning, unless the
 configuration uses the ``restart`` update policy.
