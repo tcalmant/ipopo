@@ -819,7 +819,7 @@ class SendFileTest(unittest.TestCase):
     """
 
     def send(
-        self, file: IO[bytes], offset: int, count: int, length: int | None = None
+        self, file: IO[bytes], offset: int, count: int, length: int | None = None, command: str = "GET"
     ) -> tuple[int, bytes, bool]:
         """
         Sends a part of a file through a response on a pair of sockets, after
@@ -837,7 +837,10 @@ class SendFileTest(unittest.TestCase):
         reader = threading.Thread(target=read)
         reader.start()
         handler = types.SimpleNamespace(
-            command="GET", connection=sender, wfile=sender.makefile("wb", buffering=0), close_connection=False
+            command=command,
+            connection=sender,
+            wfile=sender.makefile("wb", buffering=0),
+            close_connection=False,
         )
         response = basic._HTTPServletResponse(handler)
         if length is not None:
@@ -887,6 +890,12 @@ class SendFileTest(unittest.TestCase):
             # Without os.sendfile(), as on Windows, the file is copied
             with unittest.mock.patch.object(basic, "_HAS_SENDFILE", False):
                 self.assertEqual(self.send(regular, 1, size - 1), (size - 1, data[1:], False))
+
+            # No body in an answer to HEAD, whatever the file
+            for file in (regular, io.BytesIO(data)):
+                with self.subTest(file=type(file).__name__, command="HEAD"):
+                    self.assertEqual(self.send(file, 0, size, size, "HEAD"), (0, b"", False))
+                    self.assertFalse(self.close_connection)
 
             # A file shorter than the announced length: the client must not wait for the rest
             for file, length, closed in (

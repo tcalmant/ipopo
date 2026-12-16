@@ -340,6 +340,10 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         ``socket.sendfile()`` on a plain connection. Like ``write()``, it sends
         what is asked, even beyond the announced ``Content-Length``
         """
+        if self._handler.command == "HEAD":
+            # Same as write() and the asynchronous server: no body in an answer to HEAD (RFC 9110, 9.3.2)
+            return 0
+
         connection = self._handler.connection
         # On TLS, Windows or a non-regular file, socket.sendfile() would copy by
         # blocks of 8 KiB: the default implementation copies bigger ones
