@@ -1011,6 +1011,55 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
 
         self.assertEqual(b"", idle.recv(1))
 
+    def test_late_tracked_connection_is_closed(self) -> None:
+        """
+        A connection accepted just before the stop, whose thread is tracked
+        after the idle connections were cut, is closed at once: it neither
+        holds the stop for the grace period nor waits for the socket timeout
+        """
+        cut_original = self.basic._HttpServerFamily.cut_idle_connections
+        track_original = self.basic._HttpServerFamily.track
+        for name in ("after_cut", "after_stop"):
+            with self.subTest(name):
+                self.serve()
+                tracking = threading.Event()
+                release = threading.Event()
+                self.addCleanup(release.set)
+
+                def track(
+                    server: Any,
+                    handler: Any,
+                    tracking: threading.Event = tracking,
+                    release: threading.Event = release,
+                ) -> None:
+                    tracking.set()
+                    release.wait(10)
+                    track_original(server, handler)
+
+                def cut_idle_connections(
+                    server: Any, name: str = name, release: threading.Event = release
+                ) -> None:
+                    cut_original(server)
+                    if name == "after_cut":
+                        release.set()
+
+                with (
+                    mock.patch.object(self.basic._HttpServerFamily, "track", track),
+                    mock.patch.object(
+                        self.basic._HttpServerFamily, "cut_idle_connections", cut_idle_connections
+                    ),
+                    mock.patch.object(self.basic, "_STOP_GRACE", 30, create=True),
+                ):
+                    late = self.connect()
+                    self.assertTrue(tracking.wait(10))
+                    with self.assertNoLogs(level=logging.WARNING):
+                        self.check_stopped(self.stop_in_thread())
+
+                    release.set()
+                    # Far below the socket timeout of the server
+                    late.settimeout(5)
+                    self.assertEqual(b"", late.recv(1))
+
     def test_pipelined_request_is_served(self) -> None:
         """
         A request received with the previous one is served at once: waiting

@@ -421,12 +421,14 @@ class _RequestHandler(BaseHTTPRequestHandler):
         :return: False if the server stops
         :raise TimeoutError: Nothing came within the socket timeout
         """
+        # Read on all platforms: the stop may have listed the connections to
+        # cut before this one was tracked
+        if getattr(self.server, "stopping", False):
+            return False
+
         wake = getattr(self.server, "wake_socket", None)
         if wake is None:
             return True
-
-        if getattr(self.server, "stopping", False):
-            return False
 
         readable, _, _ = select.select([self.connection, wake], [], [], self.connection.gettimeout())
         if not readable:
@@ -443,7 +445,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         :raise TimeoutError: Nothing came within the socket timeout
         """
         if getattr(self.server, "wake_socket", None) is None:
-            return True
+            return self._wait_client()
 
         # Look into the buffers without blocking: select() can't see them
         timeout = self.connection.gettimeout()
