@@ -581,6 +581,7 @@ class EventAdminMqttBridgeUnitTest(unittest.TestCase):
             (b"3", ...),
             (b'"text"', ...),
             (b"{", ...),
+            (b"[" * 200000, ...),
             # Loop back
             (json.dumps({uid_key: "local", **propagate}).encode(), ...),
             # Posted with the source UID, even unknown, to never be sent back

@@ -261,8 +261,8 @@ class MqttEventAdminBridge(services.ServiceEventHandler):
         try:
             # Parse the event payload
             properties = json.loads(payload)
-        except ValueError as ex:
-            # Oops...
+        except (ValueError, RecursionError) as ex:
+            # Invalid or too deeply nested JSON
             _logger.error("Error parsing the payload of %s: %s", evt_topic, ex)
             return
 
