@@ -528,8 +528,10 @@ def cap_ranking(context: "BundleContext", properties: Mapping[str, Any]) -> dict
     :param properties: Properties of the imported service
     :return: A copy of the properties, with the capped ranking
     """
+    value = context.get_property(PROP_IMPORT_MAX_RANKING)
     try:
-        cap = int(context.get_property(PROP_IMPORT_MAX_RANKING) or DEFAULT_IMPORT_MAX_RANKING)
+        # Only an unset property gives the default: 0 is a valid cap
+        cap = DEFAULT_IMPORT_MAX_RANKING if value is None or value == "" else int(value)
     except (TypeError, ValueError):
         _logger.error("Invalid %s: using %d", PROP_IMPORT_MAX_RANKING, DEFAULT_IMPORT_MAX_RANKING)
         cap = DEFAULT_IMPORT_MAX_RANKING

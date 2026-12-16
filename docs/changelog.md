@@ -696,6 +696,8 @@ Unreleased
   called as the subject of the HTTP request
 * The XML-RPC provider of Remote Service Admin shuts down its pool of threads
   when its container is invalidated
+* A `pelix.remote.import.max_ranking` framework property of `0` caps the ranking
+  of the imported services to `0`
 
 ### Misc
 

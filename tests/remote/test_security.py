@@ -221,6 +221,9 @@ class RemoteSecurityTest(unittest.TestCase):
             (-5, None, -5),
             ("100", None, -1),
             (100, 2**31 - 1, 100),
+            (100, 0, 0),
+            (100, "0", 0),
+            (100, "", -1),
             (100, "invalid", -1),
         ):
             with self.subTest(ranking=ranking, cap=cap):
