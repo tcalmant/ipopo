@@ -278,11 +278,8 @@ Unreleased
 
 ### HTTP service
 
-* Fixed the HTTP service and the remote shell on Windows: their server socket
-  had `SO_REUSEADDR`, which lets another local socket bind the same port while
-  it is in use, with an undefined delivery of the connections. They now reserve
-  their port with `SO_EXCLUSIVEADDRUSE` there, and keep `SO_REUSEADDR`
-  elsewhere (`pelix.utilities.set_reuse_address()`, new)
+* The HTTP service and the remote shell reserve their port with
+  `SO_EXCLUSIVEADDRUSE` on Windows (`pelix.utilities.set_reuse_address()`)
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform
@@ -689,9 +686,8 @@ Unreleased
 * Fixed the mDNS discovery between frameworks of a Windows host: the browsers
   ask for multicast answers there, as Windows gives a unicast answer to a single
   one of the sockets sharing the mDNS port
-* Fixed the etcd3 discovery: its default session id was computed once, when the
-  module was imported, and shared by every framework of the process and its
-  forks. Each instance now generates its own when it is validated
+* Fixed the etcd3 discovery: each instance now generates its own default
+  session id
 
 ### Misc
 
