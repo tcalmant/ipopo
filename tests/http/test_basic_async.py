@@ -1045,6 +1045,41 @@ class RetryBindTest(unittest.TestCase):
         """
         FrameworkFactory.delete_framework()
 
+    def test_stop_signals(self) -> None:
+        """
+        Tests that the stop of the server sends the shutdown and cleanup signals of its
+        application once each
+        """
+        # Imported here: the module is skipped without aiohttp
+        import aiohttp.web
+
+        sent: list[str] = []
+
+        real_application = aiohttp.web.Application
+
+        async def on_shutdown(app: aiohttp.web.Application) -> None:
+            sent.append("shutdown")
+
+        async def on_cleanup(app: aiohttp.web.Application) -> None:
+            sent.append("cleanup")
+
+        def application(*args: Any, **kwargs: Any) -> aiohttp.web.Application:
+            # aiohttp warns against subclasses of its applications
+            app = real_application(*args, **kwargs)
+            app.on_shutdown.append(on_shutdown)
+            app.on_cleanup.append(on_cleanup)
+            return app
+
+        framework = FrameworkFactory.get_framework()
+        framework.start()
+        ipopo = install_ipopo(framework)
+        framework.install_bundle("pelix.http.basic_async").start()
+        with mock.patch.object(aiohttp.web, "Application", application):
+            instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-signals", DEFAULT_HOST, 0)
+        ipopo.kill("test-async-signals")
+
+        self.assertEqual(sent, ["shutdown", "cleanup"])
+
     def test_retry_bind(self) -> None:
         """
         Tests that the service starts when the first bind fails with WSAEADDRINUSE

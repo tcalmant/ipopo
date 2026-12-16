@@ -1481,10 +1481,8 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                 # next turn of the loop, and only closes the idle connections already started
                 await asyncio.sleep(0)
                 await self._close_websockets()
-                await runner.shutdown()
+                # Sends the shutdown and cleanup signals of the application
                 await runner.cleanup()
-                await app.shutdown()
-                await app.cleanup()
         except Exception as ex:  # noqa: BLE001
             # Anything went wrong, log the error
             self._logger.error("Error running the HTTP server: %s", ex)
