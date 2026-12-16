@@ -456,17 +456,21 @@ class SimpleDependency(_RuntimeDependency):
             if self.requirement is None:
                 raise ValueError("Requirement not set")
 
-            ref: ServiceReference[Any] | None
             if self._pending_ref is not None:
                 # Get the reference we chose to keep this component valid
-                ref = self._pending_ref
+                pending = self._pending_ref
                 self._pending_ref = None
-            else:
-                # Get the first matching service
-                ref = self._context.get_service_reference(
-                    self.requirement.lookup_specification, self.requirement.lookup_filter
-                )
+                try:
+                    self.on_service_arrival(pending)
+                    return
+                except BundleException as ex:
+                    # Gone since it was chosen: fall back to the best remaining service
+                    _logger.debug("Pending service %s is gone: %s", pending, ex)
 
+            # Get the first matching service
+            ref: ServiceReference[Any] | None = self._context.get_service_reference(
+                self.requirement.lookup_specification, self.requirement.lookup_filter
+            )
             if ref is not None:
                 # Found a service
                 self.on_service_arrival(ref)

@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest import mock
 
-from pelix.constants import BundleException
+from pelix.constants import SERVICE_RANKING, BundleException
 from pelix.framework import Bundle, FrameworkFactory
 from pelix.internals.events import ServiceEvent
 from pelix.internals.registry import ServiceRegistration
@@ -841,6 +841,41 @@ class RequirementTest(unittest.TestCase):
                                 registration.unregister()
                         if self.ipopo.is_registered_instance(name):
                             self.ipopo.kill(name)
+
+        # Better-ranked service gone before it replaces the bound one: the bound one stays
+        @ComponentFactory("late-event-best")
+        @RequiresBest("_svc", spec)
+        class BestConsumer:
+            pass
+
+        self.ipopo.register_factory(context, BestConsumer)
+        low_svc = object()
+        low = context.register_service(spec, low_svc, {})
+        try:
+            consumer = self.ipopo.instantiate("late-event-best", "late-best")
+            armed = [True]
+            registrations.clear()
+
+            def check_best(instance, event):
+                result = original(instance, event)
+                if armed and result and event.get_kind() == ServiceEvent.REGISTERED:
+                    armed.clear()
+                    registrations[0].unregister()
+                return result
+
+            with (
+                mock.patch.object(StoredInstance, "check_event", check_best),
+                mock.patch.object(ServiceRegistration, "__init__", init),
+                self.assertNoLogs(level="ERROR"),
+            ):
+                context.register_service(spec, object(), {SERVICE_RANKING: 10})
+
+            self.assertIs(consumer._svc, low_svc)
+            details = self.ipopo.get_instance_details("late-best")
+            self.assertEqual(details["dependencies"]["_svc"]["bindings"], [low.get_reference()])
+            self.assertEqual(details["state"], StoredInstance.VALID)
+        finally:
+            low.unregister()
 
 
 # ------------------------------------------------------------------------------
