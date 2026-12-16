@@ -6,8 +6,10 @@ Tests the Remote Services Imports Registry
 :author: Thomas Calmant
 """
 
+import sys
+import threading
 import unittest
-from typing import Any
+from typing import Any, cast
 
 import pelix.constants
 import pelix.framework
@@ -228,6 +230,37 @@ class ImportsRegistryTest(unittest.TestCase):
         self.assertFalse(self.service.remove(endpoint.uid), "Removal of a lost endpoint has been accepted")
         self.assertFalse(self.service.update(endpoint.uid, {}), "Update of a lost endpoint has been accepted")
         self.assertTrue(self.service.add(endpoint), "Addition refused")
+
+    def testConcurrentAddRemove(self) -> None:
+        """
+        The framework storage must follow the registry when endpoints are added and removed concurrently
+        """
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        sys.setswitchinterval(1e-6)
+        registry = cast(Any, self.service)
+        for round_idx in range(50):
+            endpoints = [
+                beans.ImportEndpoint(f"{round_idx}-{i}", "peer", ["config"], f"name-{i}", "test.spec", {})
+                for i in range(100)
+            ]
+
+            def add(endpoints: list[beans.ImportEndpoint]) -> None:
+                for endpoint in endpoints:
+                    self.service.add(endpoint)
+
+            def remove(endpoints: list[beans.ImportEndpoint]) -> None:
+                for endpoint in endpoints:
+                    while not self.service.remove(endpoint.uid):
+                        pass
+
+            threads = [threading.Thread(target=func, args=(endpoints,)) for func in (add, remove)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            self.assertDictEqual(registry._registry, {})
+            self.assertDictEqual(registry._frameworks, {})
 
     def testListener(self) -> None:
         """
