@@ -16,6 +16,8 @@ Unreleased
 * The tests also run on Windows in the CI, with the latest supported Python
 * The source distribution only holds the package, its tests, samples and
   documentation, the README and the license
+* The publication workflow checks the contents of the source distribution before
+  uploading it
 
 ### Framework
 
