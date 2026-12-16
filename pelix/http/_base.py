@@ -816,7 +816,9 @@ class AbstractHttpService(http.HTTPService):
         if self._socket_timeout is not None:
             try:
                 self._socket_timeout = float(self._socket_timeout)
-            except (TypeError, ValueError):
+                if not math.isfinite(self._socket_timeout):
+                    raise ValueError("Not a finite timeout")
+            except (TypeError, ValueError, OverflowError):
                 # Fail closed: an invalid value must not remove the timeout
                 self.log(logging.WARNING, "Invalid socket timeout %r: using 60 seconds", self._socket_timeout)
                 self._socket_timeout = 60.0

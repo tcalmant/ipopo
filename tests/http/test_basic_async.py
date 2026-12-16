@@ -604,7 +604,13 @@ class ExecutorSizeTest(unittest.TestCase):
             http.HTTP_SERVLET, ThreadsServlet(), {http.HTTP_SERVLET_PATH: "/threads"}
         )
         try:
-            for size, expected in (("2048", 2048), ("0", default), (-1, default), ("x", default)):
+            for size, expected in (
+                ("2048", 2048),
+                ("0", default),
+                (-1, default),
+                ("x", default),
+                (float("inf"), default),
+            ):
                 with self.subTest(update=size):
                     self.ipopo.reconfigure("test-queue", {http.HTTP_WRITE_QUEUE_SIZE: size})
                     self.assertEqual(svc._write_queue_size, expected)

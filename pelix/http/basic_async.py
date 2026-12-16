@@ -1239,7 +1239,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         super()._normalize_live_configuration(previous)
         try:
             size = int(self._write_queue_size)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             size = 0
         if size <= 0:
             self.log(
