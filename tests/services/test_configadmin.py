@@ -1742,6 +1742,23 @@ class PersistenceDefaultsTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(service.received, [1, 2])
 
+        # Any error on a PID doesn't keep the next ones from their services
+        admin = context.get_service(config_ref)
+        get_configuration = admin.get_configuration
+
+        def failing_get_configuration(pid: str) -> services.Configuration:
+            if pid == "boom":
+                raise RuntimeError("boom")
+            return get_configuration(pid)
+
+        with (
+            mock.patch.object(admin, "get_configuration", side_effect=failing_get_configuration),
+            mock.patch.object(admin, "_update") as update,
+        ):
+            admin._ConfigurationAdmin__notify_pids(["boom", self.PID])  # type: ignore[attr-defined]
+        update.assert_called_once()
+        self.assertEqual(update.call_args.args[0].get_pid(), self.PID)
+
     def test_invalidated_json_persistence(self) -> None:
         """
         Once invalidated, the JSON persistence doesn't fall back on the working
