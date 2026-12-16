@@ -168,7 +168,11 @@ class XMPPShellConfigTest(unittest.TestCase):
 
         @CommandPermission(None)
         def ask(session: beans.ShellSession) -> None:
-            session.write_line("Got: {0}", session.prompt("Value: ").strip())
+            try:
+                value = session.prompt("Value: ").strip()
+            except EOFError:
+                value = "end of input"
+            session.write_line("Got: {0}", value)
 
         @CommandPermission(None)
         def hello(session: beans.ShellSession) -> None:
@@ -211,7 +215,7 @@ class XMPPShellConfigTest(unittest.TestCase):
         # Nobody answers: the command ends, then the idle sessions
         on_message(message("alice@example.com/a", "test.ask"))
         self.assertEqual(REPLIES.get(timeout=5), ("alice@example.com/a", "Value:"))
-        self.assertEqual(REPLIES.get(timeout=5), ("alice@example.com/a", "Got:"))
+        self.assertEqual(REPLIES.get(timeout=5), ("alice@example.com/a", "Got: end of input"))
         for _ in range(50):
             if not self.sessions:
                 break
