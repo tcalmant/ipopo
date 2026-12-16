@@ -233,8 +233,6 @@ class AsyncHeaderNamesTest(basic_tests.HeaderNamesTest):
     Tests the checks of the headers set on the responses of the async HTTP service
     """
 
-    checks_values = False
-
     def responses(self) -> list[http.AbstractHTTPServletResponse | http.AbstractAsyncHTTPServletResponse]:
         from pelix.http.basic_async import _AsyncHTTPServletResponse, _SyncHTTPServletResponse
 

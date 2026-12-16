@@ -635,6 +635,19 @@ def _check_header_name(name: str) -> None:
         raise ValueError(f"Invalid header name: {name!r}")
 
 
+def _check_header_value(value: Any) -> str:
+    """
+    Refuses a header value which would split the response
+
+    :param value: Header value
+    :return: The value as a string
+    :raise ValueError: The value holds a line break
+    """
+    if "\r" in (text := str(value)) or "\n" in text:
+        raise ValueError("A header value can't hold a line break")
+    return text
+
+
 # Size of the blocks of a file copied by send_file() when it can't be sent by the kernel
 _FILE_BLOCK_SIZE = 64 * 1024
 

@@ -822,9 +822,6 @@ class HeaderNamesTest(unittest.TestCase):
     Tests the checks of the headers set on the responses of the basic HTTP service
     """
 
-    # aiohttp refuses the line breaks in values itself, when it sends them
-    checks_values = True
-
     def responses(self) -> list[http.AbstractHTTPServletResponse | http.AbstractAsyncHTTPServletResponse]:
         """
         :return: The responses to test, not tied to a client
@@ -843,9 +840,9 @@ class HeaderNamesTest(unittest.TestCase):
             ("Content Length", "5"),
             ("Name:", "value"),
             ("", "value"),
+            ("X-Value", "a\r\nSet-Cookie: evil=1"),
+            ("X-Value", "a\nb"),
         ]
-        if self.checks_values:
-            cases += [("X-Value", "a\r\nSet-Cookie: evil=1"), ("X-Value", "a\nb")]
         for response in self.responses():
             for name, value in cases:
                 for method in (response.set_header, response.add_header):

@@ -240,7 +240,7 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         :param value: Header value
         """
         http._check_header_name(name)
-        text = None if value is None else self._check_header(value)
+        text = None if value is None else http._check_header_value(value)
         if self._sent:
             # Too late: ignored, as it always was
             return
@@ -254,20 +254,9 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         See :meth:`pelix.http.AbstractHTTPServletResponse.add_header`
         """
         http._check_header_name(name)
-        text = self._check_header(value)
+        text = http._check_header_value(value)
         if not self._sent:
             self._headers.setdefault(name.lower(), []).append(text)
-
-    @staticmethod
-    def _check_header(value: Any) -> str:
-        """
-        Refuses a value which would split the response: ``send_header()`` doesn't
-
-        :raise ValueError: The value holds a line break
-        """
-        if "\r" in (text := str(value)) or "\n" in text:
-            raise ValueError("A header value can't hold a line break")
-        return text
 
     def is_header_set(self, name: str) -> bool:
         """

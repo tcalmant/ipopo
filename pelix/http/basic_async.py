@@ -399,7 +399,7 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         if value is None:
             self._headers.popall(name, None)
         else:
-            self._headers[name] = str(value)
+            self._headers[name] = http._check_header_value(value)
 
     def add_header(self, name: str, value: Any) -> None:
         """
@@ -409,7 +409,7 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 
-        self._headers.add(name, str(value))
+        self._headers.add(name, http._check_header_value(value))
 
     def is_header_set(self, name: str) -> bool:
         """
@@ -871,7 +871,7 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         if value is None:
             self._response.headers.popall(name, None)
         else:
-            self._response.headers[name] = str(value)
+            self._response.headers[name] = http._check_header_value(value)
 
     def add_header(self, name: str, value: Any) -> None:
         """
@@ -881,7 +881,7 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 
-        self._response.headers.add(name, str(value))
+        self._response.headers.add(name, http._check_header_value(value))
 
     def is_header_set(self, name: str) -> bool:
         """

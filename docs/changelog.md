@@ -384,7 +384,7 @@ Unreleased
 * The HTTP services close the connection of a servlet failing after sending
   its headers, and log a client leaving as a debug line
 * `set_header()` and `add_header()` raise a `ValueError` for an invalid header
-  name
+  name or a value holding a line break
 * Stricter validation of the HTTP properties, also in live updates: an invalid
   value gives the default or keeps the previous one, with a warning
 * The basic HTTP service only dispatches the upper-case request methods, and
