@@ -636,7 +636,8 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
     """
 
     daemon_threads = False
-    # HTTPServer sets SO_REUSEADDR, which lets another socket hijack the port on Windows
+    # HTTPServer sets SO_REUSEADDR: on Windows, it lets another socket bind the port in use,
+    # and which socket then gets the connections is undefined (see set_reuse_address())
     allow_reuse_address = False
 
     # Set when the server stops: until then, connections are closed as socketserver does
