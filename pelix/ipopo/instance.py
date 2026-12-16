@@ -529,7 +529,7 @@ class StoredInstance:
                     continue
 
                 old_value = current.get(name)
-                if new_value != old_value:
+                if name not in current or new_value != old_value:
                     if name in current:
                         previous[name] = old_value
                     current[name] = new_value

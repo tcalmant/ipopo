@@ -596,6 +596,7 @@ Unreleased
   component making that handler factory leave while it starts was lost, neither running nor
   waiting. A component now leaves the waiting list when it starts, not once all of them are
   started
+* `reconfigure()` adds a new property even when its value is `None`
 
 ### Shell
 
