@@ -35,6 +35,7 @@ from pelix.internals.events import ServiceEvent
 from pelix.internals.hooks import EventListenerHook
 from pelix.internals.registry import ServiceReference
 from pelix.ipopo.decorators import Invalidate, Provides, Requires, Validate
+from pelix.remote import security
 from pelix.rsa import (
     SERVICE_EXPORTED_INTERFACES,
     SERVICE_RSA_EVENT_LISTENER,
@@ -62,10 +63,16 @@ __version__ = ".".join(str(x) for x in __version_info__)
 # Documentation strings format
 __docformat__ = "restructuredtext en"
 
-__all__ = ["TopologyManager"]
+__all__ = ["PROP_IMPORT_FILTER", "TopologyManager"]
 
 # Standard logging
 _logger = logging.getLogger(__name__)
+
+PROP_IMPORT_FILTER = "pelix.rsa.topologymanager.import.filter"
+"""
+Framework property: LDAP filter the properties of an endpoint must match to be imported by
+the topology managers (distinct from the one of Pelix Remote Services)
+"""
 
 # ------------------------------------------------------------------------------
 
@@ -94,6 +101,15 @@ class TopologyManager(EventListenerHook, RemoteServiceAdminListener, EndpointEve
     def _invalidate(self, _: BundleContext) -> None:
         self._context = None
 
+    def _accept_import(self, endpoint_description: EndpointDescription) -> bool:
+        """
+        Checks an endpoint against the import filter of the framework
+        """
+        assert self._context is not None
+        return security.accept_import(
+            self._context, endpoint_description.get_properties(), PROP_IMPORT_FILTER
+        )
+
     def _import_added_endpoint(self, endpoint_description: EndpointDescription) -> ImportRegistration:
         return self._rsa.import_service(endpoint_description)
 
@@ -103,11 +119,19 @@ class TopologyManager(EventListenerHook, RemoteServiceAdminListener, EndpointEve
             if import_reg.match_ed(endpoint_description):
                 import_reg.close()
 
-    def _update_imported_endpoint(self, endpoint_description: EndpointDescription) -> None:
+    def _update_imported_endpoint(self, endpoint_description: EndpointDescription) -> bool:
+        """
+        Updates the imports of the given endpoint
+
+        :return: True if the endpoint was imported
+        """
+        found = False
         import_regs = cast(rsa_impl.RemoteServiceAdminImpl, self._rsa)._get_import_regs()
         for import_reg in import_regs:
             if import_reg.match_ed(endpoint_description):
                 import_reg.update(endpoint_description)
+                found = True
+        return found
 
     def _handle_service_registered(self, service_ref: ServiceReference[Any]) -> None:
         exp_intfs = get_exported_interfaces(service_ref)

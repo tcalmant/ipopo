@@ -659,6 +659,8 @@ Unreleased
   rules to its properties as the import
 * The endpoint listeners of Remote Service Admin get the new `MODIFIED_ENDMATCH`
   event, see the RSA reference card
+* New `pelix.rsa.topologymanager.import.filter` framework property, an LDAP
+  filter on the endpoints to import, see the RSA reference card
 * **Breaking:** imported services have a `service.ranking` of at most -1, so
   that a peer can't outrank the local services. The
   `pelix.remote.import.max_ranking` framework property changes the cap

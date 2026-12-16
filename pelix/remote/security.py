@@ -540,15 +540,18 @@ def cap_ranking(context: "BundleContext", properties: Mapping[str, Any]) -> dict
     return {**properties, SERVICE_RANKING: min(ranking, cap)}
 
 
-def accept_import(context: "BundleContext", properties: dict[str, Any]) -> bool:
+def accept_import(
+    context: "BundleContext", properties: dict[str, Any], filter_property: str = PROP_IMPORT_FILTER
+) -> bool:
     """
     Checks an endpoint against the import filter of the framework
 
     :param context: A bundle context, to read the framework property
     :param properties: Properties of the endpoint
+    :param filter_property: Name of the framework property holding the filter
     :return: True if the endpoint can be imported
     """
-    ldap_filter = context.get_property(PROP_IMPORT_FILTER)
+    ldap_filter = context.get_property(filter_property)
     if not ldap_filter:
         return True
 
@@ -556,7 +559,7 @@ def accept_import(context: "BundleContext", properties: dict[str, Any]) -> bool:
         parsed = get_ldap_filter(ldap_filter)
     except (TypeError, ValueError) as ex:
         # Fail closed: a typo must not open the imports to everybody
-        _logger.error("Invalid %s, refusing every import: %s", PROP_IMPORT_FILTER, ex)
+        _logger.error("Invalid %s, refusing every import: %s", filter_property, ex)
         return False
 
     return parsed is None or parsed.matches(properties)

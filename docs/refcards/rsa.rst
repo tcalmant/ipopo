@@ -101,11 +101,22 @@ update of the endpoint applies the same rules as the import: the reserved
 properties of the endpoint (RSA and ECF ones, ``service.ranking``...) stay out
 of the imported service.
 
+The ``pelix.rsa.topologymanager.import.filter`` framework property gives an
+LDAP filter the properties of an endpoint (``objectClass`` included) must match
+to be imported by the basic topology manager, on top of its scope, for example
+``(&(objectClass=sample.*)(endpoint.framework.uuid=...))``. It is distinct from
+the ``pelix.remote.import.filter`` property of Pelix Remote Services. The filter
+is checked when an endpoint is added and each time it is modified: an imported
+endpoint whose new properties don't match it is removed, and an endpoint which
+matches it after an update is imported. An invalid filter refuses every
+endpoint. The property is read at each event: changing it doesn't affect the
+endpoints already imported until their next update.
+
 .. versionchanged:: 3.3.0
    The calls to the services exported by the XML-RPC provider are checked as
    in Pelix Remote Services, and run as the authenticated caller. The XML-RPC
    importer sends credentials. Imported services have a ranking of -1 instead
-   of the default ranking.
+   of the default ranking. Added the import filter of the topology manager.
 
 Providers included with Pelix/iPOPO
 ===================================
