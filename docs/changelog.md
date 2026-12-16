@@ -593,8 +593,8 @@ Unreleased
   component making that handler factory leave while it starts was lost, neither running nor
   waiting. A component now leaves the waiting list when it starts, not once all of them are
   started
-* Fixed the "Missing context for iPOPO waiting list" error logged when the
-  framework stops
+* Fixed several issues in the stop of the iPOPO waiting list, like the "Missing
+  context for iPOPO waiting list" error logged when the framework stops
 
 ### Shell
 

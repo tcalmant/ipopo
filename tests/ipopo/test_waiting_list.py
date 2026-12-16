@@ -7,10 +7,14 @@ Tests the iPOPO waiting list service
 """
 
 import unittest
+from typing import Any
+from unittest import mock
 
 from pelix.framework import FrameworkFactory
+from pelix.internals.events import ServiceEvent
 from pelix.ipopo import constants
 from pelix.ipopo.decorators import ComponentFactory
+from pelix.ipopo.waiting import IPopoWaitingListImpl
 from tests.ipopo import install_bundle, install_ipopo
 
 # ------------------------------------------------------------------------------
@@ -339,6 +343,34 @@ class WaitingListTest(unittest.TestCase):
 
         with self.assertNoLogs(level="ERROR"):
             self.framework.stop()
+
+    def testEventDuringClear(self):
+        """
+        An event handled while the waiting list is cleared, from the thread
+        stopping its bundle, must be ignored without an error
+        """
+        assert self.framework is not None
+        install_ipopo(self.framework)
+        context = self.framework.get_bundle_context()
+
+        for handler, kind in (
+            ("handle_ipopo_event", constants.IPopoEvent.REGISTERED),
+            ("service_changed", ServiceEvent.REGISTERED),
+        ):
+            with self.subTest(handler=handler):
+                # Not the registered one: its bundle can't stop once cleared
+                waiting = IPopoWaitingListImpl(context)
+
+                def get_kind(waiting: IPopoWaitingListImpl = waiting, kind: int = kind) -> int:
+                    # Cleared right after the handler checked its context
+                    waiting._clear()
+                    return kind
+
+                event: Any = mock.Mock(get_kind=get_kind, get_factory_name=lambda: FACTORY_A)
+                getattr(waiting, handler)(event)
+
+                # A late event, once cleared, is ignored too
+                getattr(waiting, handler)(event)
 
 
 # ------------------------------------------------------------------------------

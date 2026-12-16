@@ -32,7 +32,7 @@ components.
 import logging
 import threading
 from collections.abc import Iterable
-from typing import Any, cast
+from typing import Any
 
 # Pelix
 from pelix.constants import ActivatorProto, BundleActivator, BundleException
@@ -88,10 +88,13 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         # Some locking
         self.__lock = threading.RLock()
 
-    def _try_instantiate(self, ipopo: IPopoService, factory: str, component: str) -> None:
+    def _try_instantiate(
+        self, context: BundleContext, ipopo: IPopoService, factory: str, component: str
+    ) -> None:
         """
         Tries to instantiate a component from the queue. Hides all exceptions.
 
+        :param context: The bundle context read by the caller
         :param ipopo: The iPOPO service
         :param factory: Component factory
         :param component: Component name
@@ -126,7 +129,7 @@ class IPopoWaitingListImpl(IPopoWaitingList):
                     # attempt failed because the component didn't exist yet.
                     # Finish the job now that it does
                     try:
-                        with use_ipopo(cast(BundleContext, self.__context)) as ipopo_svc:
+                        with use_ipopo(context) as ipopo_svc:
                             ipopo_svc.kill(component)
                     except (BundleException, ValueError):
                         pass
@@ -188,13 +191,16 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         """
         Handles an event about the iPOPO service
         """
-        if self.__context is None:
-            raise ValueError("Missing context for iPOPO waiting list")
+        # Read once: _clear() can reset it from the thread stopping the bundle
+        context = self.__context
+        if context is None:
+            # Late event, received after the clean up
+            return
 
         kind = event.get_kind()
         if kind == ServiceEvent.REGISTERED:
             # iPOPO service registered: register to factory events
-            with use_ipopo(self.__context) as ipopo:
+            with use_ipopo(context) as ipopo:
                 ipopo.add_listener(self)
 
     def handle_ipopo_event(self, event: IPopoEvent) -> None:
@@ -203,7 +209,9 @@ class IPopoWaitingListImpl(IPopoWaitingList):
 
         :param event: iPOPO event bean
         """
-        if self.__context is None:
+        # Read once: _clear() can reset it from the thread stopping the bundle
+        context = self.__context
+        if context is None:
             # Stopped during the framework stop: iPOPO was hidden, so _stop() couldn't
             # remove this listener, and the last events of iPOPO are of no use
             return
@@ -212,7 +220,7 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         if kind == IPopoEvent.REGISTERED:
             # A factory has been registered
             try:
-                with use_ipopo(self.__context) as ipopo:
+                with use_ipopo(context) as ipopo:
                     factory = event.get_factory_name()
 
                     with self.__lock:
@@ -220,7 +228,7 @@ class IPopoWaitingListImpl(IPopoWaitingList):
                         components = self.__queue[factory].copy()
 
                     for component in components:
-                        self._try_instantiate(ipopo, factory, component)
+                        self._try_instantiate(context, ipopo, factory, component)
             except BundleException:
                 # iPOPO not yet started
                 pass
@@ -238,7 +246,8 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         :raise ValueError: Component name already reserved in the queue
         :raise Exception: Error instantiating the component
         """
-        if self.__context is None:
+        context = self.__context
+        if context is None:
             raise ValueError("Missing context for iPOPO waiting list")
 
         with self.__lock:
@@ -256,9 +265,9 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         # Instantiate outside of the lock: the callbacks of the component can
         # call back into this service from another thread
         try:
-            with use_ipopo(self.__context) as ipopo:
+            with use_ipopo(context) as ipopo:
                 # Try to instantiate the component right now
-                self._try_instantiate(ipopo, factory, component)
+                self._try_instantiate(context, ipopo, factory, component)
         except BundleException:
             # iPOPO not yet started
             pass
@@ -284,7 +293,8 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         :raise KeyError: Unknown component
         :raise ValueError: The waiting list has no bundle context
         """
-        if self.__context is None:
+        context = self.__context
+        if context is None:
             raise ValueError("Missing context for iPOPO waiting list")
 
         with self.__lock:
@@ -301,7 +311,7 @@ class IPopoWaitingListImpl(IPopoWaitingList):
 
         # Reconfigure outside of the lock (see add())
         try:
-            with use_ipopo(self.__context) as ipopo:
+            with use_ipopo(context) as ipopo:
                 # Update the running component, if any
                 ipopo.reconfigure(component, properties)
         except BundleException:
@@ -320,7 +330,8 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         :param component: A component name
         :raise KeyError: Unknown component
         """
-        if self.__context is None:
+        context = self.__context
+        if context is None:
             raise ValueError("Missing context for iPOPO waiting list")
 
         with self.__lock:
@@ -336,7 +347,7 @@ class IPopoWaitingListImpl(IPopoWaitingList):
 
         # Kill the component outside of the lock (see add())
         try:
-            with use_ipopo(self.__context) as ipopo:
+            with use_ipopo(context) as ipopo:
                 try:
                     ipopo.kill(component)
                 except ValueError:
@@ -349,7 +360,7 @@ class IPopoWaitingListImpl(IPopoWaitingList):
                 if new_factory is not None and not ipopo.is_registered_instance(component):
                     # add() raced with this removal: the kill() above destroyed
                     # the component it had just instantiated. Create it again
-                    self._try_instantiate(ipopo, new_factory, component)
+                    self._try_instantiate(context, ipopo, new_factory, component)
         except BundleException:
             # iPOPO not yet started
             pass
