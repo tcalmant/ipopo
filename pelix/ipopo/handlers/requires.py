@@ -56,6 +56,28 @@ __all__ = ["AggregateDependency", "SimpleDependency"]
 # ------------------------------------------------------------------------------
 
 
+class _ServiceGone(BundleException):
+    """
+    The service of an event has been unregistered before it could be injected
+    """
+
+
+def _get_service(context: BundleContext, svc_ref: ServiceReference[Any]) -> Any:
+    """
+    Gets the service to inject, telling a late event apart from the errors of
+    the injection itself (see ``service_changed()``)
+
+    :raise _ServiceGone: The service has been unregistered since the event
+    """
+    try:
+        return context.get_service(svc_ref)
+    except BundleException as ex:
+        raise _ServiceGone(str(ex)) from ex
+
+
+# ------------------------------------------------------------------------------
+
+
 class _HandlerFactory(constants.HandlerFactory):
     """
     Factory service for service registration handlers
@@ -291,8 +313,9 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener, abc.ABC):
                 elif kind == ServiceEvent.MODIFIED:
                     # Modified properties (can be a new injection)
                     self.on_service_modify(svc_ref, event.get_previous_properties() or {})
-            except BundleException as ex:
-                # Late event: the service has been unregistered since (get_service() failed)
+            except _ServiceGone as ex:
+                # Late event: the service has been unregistered since. Other errors, from
+                # the injection itself, are left to the dispatcher, which logs them
                 _logger.debug("Ignoring the event of a service already gone: %s", ex)
 
     def start(self) -> None:
@@ -359,7 +382,7 @@ class SimpleDependency(_RuntimeDependency):
         with self._lock:
             if self._value is None and self._context is not None and self._ipopo_instance is not None:
                 # Inject the service (get it first: it can be gone already)
-                self._value = self._context.get_service(svc_ref)
+                self._value = _get_service(self._context, svc_ref)
                 self.reference = svc_ref
 
                 self._ipopo_instance.bind(self, self._value, self.reference)
@@ -549,7 +572,7 @@ class AggregateDependency(_RuntimeDependency):
                     raise ValueError("StoredInstance not set")
 
                 # Get the new service
-                service = self._context.get_service(svc_ref)
+                service = _get_service(self._context, svc_ref)
 
                 if self._future_value is None:
                     # First value

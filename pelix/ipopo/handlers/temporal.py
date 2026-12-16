@@ -310,7 +310,7 @@ class TemporalDependency(requires.SimpleDependency):
                 assert self._context is not None and self._ipopo_instance is not None
 
                 # Inject the service
-                service = self._context.get_service(svc_ref)
+                service = requires._get_service(self._context, svc_ref)
                 self.reference = svc_ref
                 self._value.set_service(service)
                 self.__still_valid = True

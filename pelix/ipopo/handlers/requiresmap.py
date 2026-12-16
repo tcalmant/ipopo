@@ -38,7 +38,7 @@ from pelix.framework import BundleContext
 from pelix.internals.events import ServiceEvent
 from pelix.internals.registry import ServiceListener, ServiceReference, ServiceRegistration
 from pelix.ipopo.contexts import ComponentContext, Requirement
-from pelix.ipopo.handlers import constants
+from pelix.ipopo.handlers import constants, requires
 from pelix.ipopo.instance import StoredInstance
 
 CONFIG = tuple[Requirement, str, bool]
@@ -346,8 +346,9 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
                 elif kind == ServiceEvent.MODIFIED:
                     # Modified properties (can be a new injection)
                     self.on_service_modify(svc_ref, event.get_previous_properties() or {})
-            except BundleException as ex:
-                # Late event: the service has been unregistered since (get_service() failed)
+            except requires._ServiceGone as ex:
+                # Late event: the service has been unregistered since. Other errors, from
+                # the injection itself, are left to the dispatcher, which logs them
                 _logger.debug("Ignoring the event of a service already gone: %s", ex)
 
     def start(self) -> None:
@@ -442,7 +443,7 @@ class SimpleDependency(_RuntimeDependency):
                 prop_value = svc_ref.get_property(self._key)
                 if prop_value not in self._future_value and (prop_value is not None or self._allow_none):
                     # Matching new property value
-                    service = self._context.get_service(svc_ref)
+                    service = requires._get_service(self._context, svc_ref)
 
                     # Store the information
                     self._future_value[prop_value] = service
@@ -587,7 +588,7 @@ class AggregateDependency(_RuntimeDependency):
                 prop_value = svc_ref.get_property(self._key)
                 if prop_value is not None or self._allow_none:
                     # Get the new service
-                    service = self._context.get_service(svc_ref)
+                    service = requires._get_service(self._context, svc_ref)
 
                     # Store the information
                     self.__store_service(prop_value, service)

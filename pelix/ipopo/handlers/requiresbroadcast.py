@@ -313,7 +313,7 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
                 raise ValueError("Requirement not set up")
 
             # Keep track of the service
-            svc = self._services[svc_ref] = self._context.get_service(svc_ref)
+            svc = self._services[svc_ref] = requires._get_service(self._context, svc_ref)
             self._future_len += 1
 
             # Bind it
@@ -379,8 +379,9 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
                 if kind == ServiceEvent.REGISTERED:
                     # Service coming
                     self.on_service_arrival(svc_ref)
-            except BundleException as ex:
-                # Late event: the service has been unregistered since (get_service() failed)
+            except requires._ServiceGone as ex:
+                # Late event: the service has been unregistered since. Other errors, from
+                # the injection itself, are left to the dispatcher, which logs them
                 self._logger.debug("Ignoring the event of a service already gone: %s", ex)
 
     def start(self) -> None:

@@ -877,6 +877,54 @@ class RequirementTest(unittest.TestCase):
         finally:
             low.unregister()
 
+    def testInjectionBundleException(self):
+        """
+        Tests that a BundleException raised while injecting a registered
+        service is logged, unlike a late event
+        """
+        context = self.framework.get_bundle_context()
+        spec = "test.inject.error"
+        for idx, requirement in enumerate(
+            (
+                Requires("_svc", spec, optional=True),
+                Requires("_svc", spec, aggregate=True, optional=True),
+                RequiresBest("_svc", spec, optional=True),
+                RequiresMap("_svc", spec, "key", optional=True),
+                RequiresMap("_svc", spec, "key", aggregate=True, optional=True),
+                RequiresBroadcast("_svc", spec),
+            )
+        ):
+
+            @ComponentFactory(f"inject-error-{idx}")
+            @requirement
+            class Consumer:
+                armed = False
+
+                def __setattr__(self, name, value):
+                    # The requirement decorator replaces a property: fail in __setattr__
+                    if name == "_svc" and self.armed:
+                        raise BundleException("injection failure")
+                    super().__setattr__(name, value)
+
+            self.ipopo.register_factory(context, Consumer)
+            with self.subTest(requirement=type(requirement).__name__, idx=idx):
+                name = f"inject-error-{idx}"
+                consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
+                consumer.armed = True
+                registration = None
+                try:
+                    with self.assertLogs(level="ERROR") as logs:
+                        registration = context.register_service(spec, object(), {"key": 1})
+                    self.assertIn(
+                        "injection failure",
+                        [str(record.exc_info[1]) for record in logs.records if record.exc_info],
+                    )
+                finally:
+                    consumer.armed = False
+                    if registration is not None:
+                        registration.unregister()
+                    self.ipopo.kill(name)
+
     def testLateModifiedEvent(self):
         """
         Tests a MODIFIED event carrying a key older than the one the service is

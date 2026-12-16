@@ -156,7 +156,7 @@ class BestDependency(requires.SimpleDependency):
                     self._ipopo_instance.unbind(self, old_value, old_ref)
             else:
                 # No ranking yet: inject the service (get it first: it can be gone already)
-                self._value = self._context.get_service(svc_ref)
+                self._value = requires._get_service(self._context, svc_ref)
                 self.reference = svc_ref
                 self._current_ranking = new_ranking
                 self._pending_ref = None
