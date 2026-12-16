@@ -84,6 +84,7 @@ Unreleased
   registry, held while the module is imported. A bundle being installed by
   another thread is not found (`None`) until its installation ends, instead of
   being waited for
+* `Bundle.stop()` stops a bundle once, even when called concurrently
 
 ### Security
 

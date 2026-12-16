@@ -529,6 +529,10 @@ class Bundle:
 
         exception = None
         with self._lock:
+            if self._state != Bundle.ACTIVE:
+                # Stopped by another thread while waiting for the lock
+                return False
+
             # Stopping...
             self._state = Bundle.STOPPING
             self._fire_bundle_event(BundleEvent.STOPPING)
