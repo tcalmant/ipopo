@@ -620,6 +620,8 @@ _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")
 _BOUNDARY = re.compile(r"[0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-]")
 _COOKIE_PATH = re.compile(r"[\x20-\x3a\x3c-\x7e]*")
+# Same set as aiohttp (http_writer._FORBIDDEN_HEADER_CHARS_RE)
+_HEADER_VALUE_FORBIDDEN = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 
 
 def _check_header_name(name: str) -> None:
@@ -637,14 +639,16 @@ def _check_header_name(name: str) -> None:
 
 def _check_header_value(value: Any) -> str:
     """
-    Refuses a header value which would split the response
+    Refuses a header value with a control character other than tab (RFC 9110,
+    5.5): a line break would split the response, and aiohttp refuses the
+    others once the handler returned, dropping the connection
 
     :param value: Header value
     :return: The value as a string
-    :raise ValueError: The value holds a line break
+    :raise ValueError: The value holds a control character
     """
-    if "\r" in (text := str(value)) or "\n" in text:
-        raise ValueError("A header value can't hold a line break")
+    if _HEADER_VALUE_FORBIDDEN.search(text := str(value)):
+        raise ValueError("A header value can't hold a control character")
     return text
 
 

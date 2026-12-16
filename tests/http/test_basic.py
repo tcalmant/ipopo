@@ -830,8 +830,8 @@ class HeaderNamesTest(unittest.TestCase):
 
     def test_invalid_headers(self) -> None:
         """
-        A name which is not a token, or a value with a line break, would add a
-        header or hide one from the checks of the server
+        A name which is not a token, or a value with a control character, would
+        add a header, hide one from the checks of the server or drop the connection
         """
         cases = [
             ("X-A\r\nSet-Cookie: evil=1\r\nX-B", "value"),
@@ -842,6 +842,9 @@ class HeaderNamesTest(unittest.TestCase):
             ("", "value"),
             ("X-Value", "a\r\nSet-Cookie: evil=1"),
             ("X-Value", "a\nb"),
+            ("X-Value", "a\x00b"),
+            ("X-Value", "a\x1fb"),
+            ("X-Value", "a\x7fb"),
         ]
         for response in self.responses():
             for name, value in cases:
