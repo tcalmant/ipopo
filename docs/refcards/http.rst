@@ -114,6 +114,19 @@ pelix.http.auth.realm           Pelix     Protection space given in the
    The asynchronous service accepts the property, as it is common to all the
    implementations, but leaves the timeouts of the connections to ``aiohttp``.
 
+.. note:: The two services don't listen on the same addresses for a host name
+   resolving to several ones, like ``localhost`` (``127.0.0.1`` and ``::1``).
+
+   The synchronous service listens on the first address of
+   ``pelix.http.address`` only. An IPv6 socket also accepts IPv4 there (dual
+   stack): bound to ``::``, it serves both families.
+
+   The asynchronous service listens on each address of the name, as
+   ``aiohttp``'s ``TCPSite`` does, each IPv6 socket accepting IPv6 only
+   (``IPV6_V6ONLY``): bound to ``::``, it doesn't serve IPv4. With a random
+   port (``0``), it listens on the first address only, as a port is drawn per
+   socket. ``get_access()`` gives the address of the first socket.
+
 .. _http_host_checks:
 
 Host checks and configuration updates
@@ -186,9 +199,11 @@ The same update from the Pelix shell (``pelix.shell.configadmin`` bundle):
 Restart on the same port, on Windows
 ------------------------------------
 
-On Windows, the basic implementation reserves its port with
+On Windows, both implementations reserve their port with
 ``SO_EXCLUSIVEADDRUSE``, instead of the ``SO_REUSEADDR`` used elsewhere, which
-would let another socket bind the port in use. Microsoft documents the cost of
+would let another socket bind the port in use. The async implementation
+creates its listening sockets itself for that, as ``asyncio`` sets no option on
+them on Windows. Microsoft documents the cost of
 that option for a server (`SO_EXCLUSIVEADDRUSE socket option`_): once its
 listening socket is closed, another exclusive socket can't bind the port
 (``WSAEADDRINUSE``) until the connections it accepted are no longer active.

@@ -31,6 +31,7 @@ import asyncio
 import collections
 import concurrent.futures
 import contextvars
+import errno
 import functools
 import io
 import logging
@@ -40,7 +41,7 @@ import threading
 import time
 import traceback
 import urllib.parse
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from typing import IO, TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar, cast
 
 import aiohttp.client_exceptions
@@ -50,6 +51,7 @@ from aiohttp.abc import AbstractStreamWriter
 from multidict import CIMultiDict
 
 import pelix.constants as fw_constants
+import pelix.ipv6utils
 from pelix import http, utilities
 from pelix.http._base import (
     _RESTART_FIELDS,
@@ -136,6 +138,45 @@ within the socket timeout: asyncio doesn't tell how much of a call is sent
 """
 
 _T = TypeVar("_T")
+
+
+def _bind_addresses(addresses: Sequence[tuple[int, int, int, Any]]) -> list[socket.socket]:
+    """
+    Binds a new server socket per address, as asyncio.loop.create_server() does,
+    with the options of utilities.set_reuse_address()
+
+    :param addresses: The (family, type, protocol, socket address) to bind
+    :return: The bound sockets, in the order of the addresses
+    :raise OSError: Error binding an address, all sockets are closed
+    """
+    sockets: list[socket.socket] = []
+    try:
+        for family, kind, proto, sockaddr in addresses:
+            try:
+                sock = socket.socket(family, kind, proto)
+            except OSError:
+                # A family the system doesn't support, skipped as asyncio does
+                continue
+            sockets.append(sock)
+            utilities.set_reuse_address(sock)
+            if family == socket.AF_INET6:
+                # As asyncio: the IPv4 addresses get their own socket
+                pelix.ipv6utils.set_double_stack(sock, False)
+            try:
+                sock.bind(sockaddr)
+            except OSError as ex:
+                if ex.errno != errno.EADDRNOTAVAIL:
+                    raise
+                # A family which isn't enabled, skipped as asyncio does (bpo-30945)
+                sockets.pop().close()
+
+        if not sockets:
+            raise OSError(f"Could not bind any of {[address[3] for address in addresses]}")
+        return sockets
+    except BaseException:
+        for sock in sockets:
+            sock.close()
+        raise
 
 
 class _SyncHTTPServletRequest(http.AbstractHTTPServletRequest):
@@ -1444,25 +1485,27 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                     password=self._key_password.reveal() if self._key_password else None,
                 )
 
-            host = self._address
-            if not self._port:
-                # A random port is drawn per bound address: bind the first address of
-                # the name only, as the synchronous server and the clients' first try do
-                infos = await asyncio.get_running_loop().getaddrinfo(host, 0, type=socket.SOCK_STREAM)
-                host = str(infos[0][4][0])
-
             with (
                 concurrent.futures.ThreadPoolExecutor(max_workers=self._executor_size) as executor,
                 concurrent.futures.ThreadPoolExecutor(max_workers=self._executor_size) as auth_executor,
             ):
                 self._executor, self._auth_executor = executor, auth_executor
 
-                # Start the site
-                site = await self._start_site(runner, host, ssl_context)
+                # Start the sites, which take over the sockets
+                sockets = await self._bind_sockets()
+                sites = [aiohttp.web.SockSite(runner, sock, ssl_context=ssl_context) for sock in sockets]
+                try:
+                    for site in sites:
+                        await site.start()
+                except BaseException:
+                    # Closes the sockets of the started sites
+                    await runner.cleanup()
+                    for sock in sockets:
+                        sock.close()
+                    raise
 
                 # Get bound address and port
-                sock = cast(asyncio.Server, site._server).sockets[0]
-                host, port = sock.getsockname()[:2]
+                host, port = sockets[0].getsockname()[:2]
 
                 # We're ready
                 self._start_done_event.set((host, port))
@@ -1475,7 +1518,8 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                 await asyncio.sleep(0)
 
                 # Clean up the server: no new connection, then end the sessions
-                await site.stop()
+                for site in sites:
+                    await site.stop()
 
                 # Before Python 3.12, aiohttp starts the handler of a new connection in the
                 # next turn of the loop, and only closes the idle connections already started
@@ -1488,35 +1532,38 @@ class AsyncHttpServiceImpl(AbstractHttpService):
             self._logger.error("Error running the HTTP server: %s", ex)
             self._start_done_event.raise_exception(ex)
 
-    async def _start_site(
-        self, runner: aiohttp.web.AppRunner, host: str | None, ssl_context: ssl.SSLContext | None
-    ) -> aiohttp.web.TCPSite:
+    async def _bind_sockets(self) -> list[socket.socket]:
         """
-        Starts the server site, with the retries of utilities.retry_bind()
+        Binds a socket per address of the configured host name, as
+        asyncio.loop.create_server() does for aiohttp's TCPSite, with the options of
+        utilities.set_reuse_address(), which asyncio doesn't set on Windows. A bind
+        refused by Windows is tried again with new sockets, see utilities.retry_bind().
 
-        :param runner: The application runner
-        :param host: The address to bind
-        :param ssl_context: The SSL context, if any
-        :return: The started site
+        :return: The bound sockets, the first one holding the announced address
         :raise OSError: The last bind error
         """
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            self._address, self._port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
+        # Unlike create_server(), keep the order of the resolution: clients try it too
+        addresses = list(
+            dict.fromkeys((family, kind, proto, sockaddr) for family, kind, proto, _, sockaddr in infos)
+        )
+        if not self._port:
+            # A random port is drawn per bound address: bind the first address of
+            # the name only, as the synchronous server and the clients' first try do
+            del addresses[1:]
+
         for _ in range(utilities.BIND_ATTEMPTS - 1):
-            site = aiohttp.web.TCPSite(runner, host, self._port, ssl_context=ssl_context)
             try:
-                await site.start()
-                return site
+                return _bind_addresses(addresses)
             except OSError as ex:
                 if not utilities.is_bind_retryable(ex):
                     raise
 
-                # A failed start leaves the site registered in the runner
-                await site.stop()
-
             await asyncio.sleep(utilities.BIND_RETRY_DELAY)
 
-        site = aiohttp.web.TCPSite(runner, host, self._port, ssl_context=ssl_context)
-        await site.start()
-        return site
+        return _bind_addresses(addresses)
 
     async def _close_websockets(self) -> None:
         """

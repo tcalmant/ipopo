@@ -281,7 +281,7 @@ Unreleased
 
 ### HTTP service
 
-* The HTTP service and the remote shell reserve their port with
+* The HTTP services and the remote shell reserve their port with
   `SO_EXCLUSIVEADDRUSE` on Windows (`pelix.utilities.set_reuse_address()`)
 * Restart on the same port on Windows: graceful close at stop and retried
   bind, see the HTTP and Shell reference cards

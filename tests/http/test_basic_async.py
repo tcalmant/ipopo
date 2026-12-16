@@ -1034,9 +1034,9 @@ class DefaultExecutorStopTest(unittest.TestCase):
         self.assertEqual([], [str(entry.exc_value) for entry in unraisable])
 
 
-class RetryBindTest(unittest.TestCase):
+class ListeningSocketTest(unittest.TestCase):
     """
-    Tests that the async service retries a bind refused by Windows
+    Tests the listening sockets the async service creates itself
     """
 
     def tearDown(self) -> None:
@@ -1089,7 +1089,7 @@ class RetryBindTest(unittest.TestCase):
         ipopo = install_ipopo(framework)
         framework.install_bundle("pelix.http.basic_async").start()
 
-        calls: list[Any] = []
+        calls: list[tuple[socket.socket, Any]] = []
         real_bind = socket.socket.bind
 
         def bind(sock: socket.socket, address: Any) -> None:
@@ -1098,7 +1098,7 @@ class RetryBindTest(unittest.TestCase):
                 real_bind(sock, address)
                 return
 
-            calls.append(address)
+            calls.append((sock, address))
             if len(calls) == 1:
                 # As Windows does while a connection of the previous server is active
                 raise OSError(10048, "WSAEADDRINUSE")
@@ -1111,7 +1111,49 @@ class RetryBindTest(unittest.TestCase):
             svc = instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-retry", DEFAULT_HOST, 0)
 
         self.assertEqual(len(calls), 2)
+        # Windows may refuse a new bind on the same socket
+        self.assertIsNot(calls[0][0], calls[1][0])
         self.assertNotEqual(svc.get_access()[1], 0)
+
+    def test_sockets(self) -> None:
+        """
+        Tests the options of the listening sockets: those of set_reuse_address(), which
+        asyncio doesn't set on Windows, and one socket per address as aiohttp's TCPSite
+        """
+        framework = FrameworkFactory.get_framework()
+        framework.start()
+        ipopo = install_ipopo(framework)
+        framework.install_bundle("pelix.http.basic_async").start()
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            free_port = probe.getsockname()[1]
+
+        for name, port in (("random port", 0), ("given port", free_port)):
+            with (
+                self.subTest(name),
+                mock.patch.object(utilities, "set_reuse_address", wraps=utilities.set_reuse_address) as spy,
+            ):
+                svc = instantiate_server(
+                    ipopo, http.FACTORY_HTTP_ASYNC, "test-async-sockets", DEFAULT_HOST, port
+                )
+                try:
+                    sockets = [call.args[0] for call in spy.call_args_list]
+                    resolved = socket.getaddrinfo(
+                        DEFAULT_HOST, svc.get_access()[1], type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+                    )
+                    # A random port is drawn for the first address only
+                    expected = list(dict.fromkeys(info[4] for info in resolved))[: 1 if port == 0 else None]
+                    self.assertEqual([sock.getsockname()[:2] for sock in sockets], [a[:2] for a in expected])
+                    self.assertEqual(svc.get_access(), sockets[0].getsockname()[:2])
+                    for sock in sockets:
+                        if sock.family == socket.AF_INET6:
+                            self.assertTrue(sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY))
+                finally:
+                    ipopo.kill("test-async-sockets")
+
+                # The sockets are closed with the server
+                self.assertTrue(all(sock.fileno() == -1 for sock in sockets))
 
 
 # ------------------------------------------------------------------------------
