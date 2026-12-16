@@ -643,7 +643,8 @@ class DiscoverySigner:
         except (KeyError, TypeError, ValueError):
             return None
 
-        if not hmac.compare_digest(mac, self.__mac(content, signature["ts"], nonce)):
+        # compare_digest refuses a str holding a non-ASCII character, which no MAC holds
+        if not mac.isascii() or not hmac.compare_digest(mac, self.__mac(content, signature["ts"], nonce)):
             return None
 
         now = time.time()

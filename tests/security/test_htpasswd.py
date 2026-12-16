@@ -306,7 +306,12 @@ class TimingTest(StoreTestCase):
         The fake check uses the most expensive scheme the file really holds, or it would
         be visibly cheaper than a real one
         """
-        self.assertEqual(self.store._dummy_scheme, _crypt.Scheme.SHA512)
+        self.assertEqual(self.store._dummy_hash, _crypt.dummy_hash(_crypt.Scheme.SHA512))
+
+        # Down to the rounds of the entry, which a reload picks up
+        self.users_file.write_text(f"thomas:{GOOD_SHA512}\nslow:$6$rounds=20000$Salt1234$x\n")
+        self.store.reload()
+        self.assertTrue(self.store._dummy_hash.startswith("$6$rounds=20000$"))
 
 
 class MembershipTest(StoreTestCase):

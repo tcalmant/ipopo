@@ -390,7 +390,20 @@ anything else                treated as a plaintext password, refused unless all
 ============================ ==========================================================
 
 The ``rounds=`` parameter of a SHA-crypt hash is capped at 100000. The format allows
-999999999, which one login would turn into minutes of CPU.
+999999999, which one login would turn into minutes of CPU. A candidate password longer
+than 511 bytes (UTF-8) is refused before any hashing, as the cost of SHA-crypt grows
+with the password length.
+
+A candidate password checked against a bcrypt hash is truncated to its first 72 bytes
+(UTF-8), as Apache does. The algorithm reads no more than that: Apache checks a
+password with ``apr_password_validate`` of APR-util, whose `crypt_blowfish
+implementation <https://github.com/apache/apr-util/blob/1.6.x/crypto/crypt_blowfish.c>`_
+takes 18 words of four bytes of the password in ``BF_set_key`` and ignores the rest.
+A longer password is therefore accepted by Apache when its first 72 bytes match. The
+`bcrypt distribution <https://pypi.org/project/bcrypt/5.0.0/>`_ truncated it the same
+way until its version 5.0.0, which raises a ``ValueError`` instead: without the
+explicit truncation, the long password of a user created with ``htpasswd -B`` would
+be refused.
 
 The whole file is parsed when it is loaded, not entry by entry at login. An entry this
 build cannot verify is reported with its file and line number, and its user is left
@@ -398,8 +411,13 @@ build cannot verify is reported with its file and line number, and its user is l
 operator at deploy time. A world-readable password file is reported too.
 
 An unknown user is checked against a dummy hash before the store abstains, so that it
-does not answer visibly faster than a known one. One residual leak cannot be closed
-there and is worth knowing: with several stores registered, an unknown user is
+does not answer visibly faster than a known one. The dummy hash has the scheme and the
+rounds or cost factor of the most expensive entry of the file, the schemes ranked from
+bcrypt down to SHA-512, SHA-256, ``$apr1$``, ``{SHA}`` and plaintext: in a file mixing
+schemes or costs, a user with a cheaper entry still answers faster. The cost of a
+bcrypt dummy is capped at 14, as it is computed at each reload: a known user with a
+costlier entry answers slower than an unknown one. Another residual difference cannot be
+closed there and is worth knowing: with several stores registered, an unknown user is
 consulted against every one of them while a known user stops at the first.
 
 The policy file
