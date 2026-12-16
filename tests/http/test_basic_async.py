@@ -11,6 +11,7 @@ import importlib.util
 import io
 import logging
 import socket
+import sys
 import threading
 import unittest
 from typing import Any, cast
@@ -302,6 +303,11 @@ class RetryBindTest(unittest.TestCase):
         real_bind = socket.socket.bind
 
         def bind(sock: socket.socket, address: Any) -> None:
+            if sys._getframe(1).f_globals.get("__name__") == "socket":
+                # socket.socketpair() binds too on Windows, for the self-pipe of the loop
+                real_bind(sock, address)
+                return
+
             calls.append(address)
             if len(calls) == 1:
                 # As Windows does while a connection of the previous server is active

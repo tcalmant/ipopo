@@ -15,7 +15,6 @@ __docformat__ = "restructuredtext en"
 
 # ------------------------------------------------------------------------------
 
-import errno
 import io
 import logging
 import random
@@ -688,7 +687,8 @@ class MiscUtilitiesTest(unittest.TestCase):
         renewing the socket before each new try
         """
         in_use = OSError(10048, "WSAEADDRINUSE")
-        posix_in_use = OSError(errno.EADDRINUSE, "EADDRINUSE")
+        # Linux value: errno.EADDRINUSE is WSAEADDRINUSE on Windows
+        posix_in_use = OSError(98, "EADDRINUSE")
         attempts = utilities.BIND_ATTEMPTS
         for name, errors, calls, raised in (
             ("first try", [], 1, None),
