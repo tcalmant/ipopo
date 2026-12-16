@@ -1113,8 +1113,9 @@ class _ImportEndpoint:
             # Make a new endpoint description
             self.__ed = EndpointDescription.fromprops(ed_props)
 
-            # Update the exported service
-            self.__svc_reg.set_properties(self.__ed.get_properties())
+            # Update the imported service with the properties of its creation only: the
+            # reserved properties of the endpoint, its ranking included, stay out of it
+            self.__svc_reg.set_properties(new_props)
             return self.__ed
 
     def close(self, import_reg: ImportRegistration) -> bool:

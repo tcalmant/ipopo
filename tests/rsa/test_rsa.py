@@ -339,6 +339,18 @@ class RSABasicFeatures(unittest.TestCase):
         self._import_ranked_hello()
         self._assert_local_wins()
 
+    def test_import_update_ranking(self):
+        """
+        An update of an import keeps the properties of its creation, the ranking of -1 included
+        """
+        import_reg, ed = self._import_ranked_hello()
+        imported = import_reg.get_reference()
+        before = imported.get_properties()
+        self.assertTrue(import_reg.update(ed))
+        self._assert_local_wins()
+        # The update applies the same rules as the creation: no reserved property comes back
+        self.assertDictEqual(imported.get_properties(), before)
+
     def test_export_import_update(self):
         """
         Tests an export of a service (with XML-RPC)

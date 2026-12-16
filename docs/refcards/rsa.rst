@@ -86,7 +86,10 @@ service or with a ``pelix.remote.permission`` of ``"*"``.
 
 The services imported by RSA have a ``service.ranking`` of -1, whatever the
 ranking announced by the peer: a local service of the default ranking always
-wins over an imported one, even when it is registered after the import.
+wins over an imported one, even when it is registered after the import. An
+update of the endpoint applies the same rules as the import: the reserved
+properties of the endpoint (RSA and ECF ones, ``service.ranking``...) stay out
+of the imported service.
 
 .. versionchanged:: 3.3.0
    The calls to the services exported by the XML-RPC provider are checked as

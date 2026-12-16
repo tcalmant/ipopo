@@ -655,6 +655,8 @@ Unreleased
 * **WARNING:** the services imported by Remote Service Admin have a
   `service.ranking` of -1: give a ranking below -1 to the local services an
   imported one must win over
+* The update of a service imported by Remote Service Admin applies the same
+  rules to its properties as the import
 * **Breaking:** imported services have a `service.ranking` of at most -1, so
   that a peer can't outrank the local services. The
   `pelix.remote.import.max_ranking` framework property changes the cap
