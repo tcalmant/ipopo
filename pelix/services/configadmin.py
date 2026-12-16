@@ -1026,6 +1026,9 @@ class ConfigurationAdmin(services.IConfigurationAdmin):
                     self._update(config, wait=False)
             except (OSError, ValueError) as ex:
                 _logger.error("Error loading configuration %s: %s", pid, ex)
+            except Exception:
+                # One bad configuration must not deprive the next ones
+                _logger.exception("Error loading configuration %s", pid)
 
     def __get_matching_factories(self, factory_pid: str) -> list[services.IManagedServiceFactory]:
         """
@@ -1771,7 +1774,21 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
             value = obj.get(_JSON_SECRET)
             return Secret(value, pid) if len(obj) == 1 and isinstance(value, str) else obj
 
-        return cast(dict[str, Any], json.loads(data, object_hook=load_secret))
+        try:
+            properties = json.loads(data, object_hook=load_secret)
+        except RecursionError as ex:
+            # Raised by the decoder on a too deeply nested document
+            raise ValueError(f"Configuration file too deeply nested: {path}") from ex
+
+        # Callers only expect a ValueError from a bad file content
+        if not isinstance(properties, dict):
+            raise ValueError(f"Configuration file doesn't hold a JSON object: {path}")  # noqa: TRY004
+
+        factory_pid = properties.get(services.CONFIG_PROP_FACTORY_PID)
+        if factory_pid is not None and not isinstance(factory_pid, str):
+            raise ValueError(f"Invalid factory PID in configuration file: {path}")
+
+        return properties
 
     def store(self, pid: str, properties: dict[str, Any]) -> None:
         """

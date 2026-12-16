@@ -1572,6 +1572,26 @@ class JsonPersistencePidTest(unittest.TestCase):
 
         self.assertEqual(set(self.persistence.get_pids()), {"spam"})
 
+    def test_load_refuses_bad_content(self) -> None:
+        """
+        A file which doesn't hold a configuration is refused with a ValueError,
+        the error expected by the callers
+        """
+        for content in (
+            "[1]",
+            '"spam"',
+            "42",
+            "null",
+            '{"$secret": "value"}',
+            '{"service.factoryPid": [1]}',
+            '{"service.factoryPid": 42}',
+            "[" * 100000 + "]" * 100000,
+        ):
+            with self.subTest(content=content[:30]):
+                with open(os.path.join(self.conf_folder, "bad.config.js"), "w") as filep:
+                    filep.write(content)
+                self.assertRaises(ValueError, self.persistence.load, "bad")
+
 
 class JsonPersistenceAtomicTest(unittest.TestCase):
     """
@@ -1673,6 +1693,54 @@ class PersistenceDefaultsTest(unittest.TestCase):
         config.update({"answer": 42})
         self.assertEqual(config.get_properties(), {"answer": 42, services.CONFIG_PROP_PID: self.PID})
         self.assertEqual(os.listdir(self.temp_dir), [])
+
+    def test_bad_file_doesnt_stop_others(self) -> None:
+        """
+        A file which doesn't hold a configuration doesn't keep the other
+        configurations from their managed services, at start-up and on a
+        FileInstall notification
+        """
+        bad_contents = ("[1]", '"spam"', '{"$secret": "value"}', '{"service.factoryPid": [1]}', "[" * 100000)
+        for idx, content in enumerate(bad_contents):
+            with open(os.path.join(self.temp_dir, f"bad{idx}.config.js"), "w") as filep:
+                filep.write(content)
+        with open(os.path.join(self.temp_dir, f"{self.PID}.config.js"), "w") as filep:
+            json.dump({"index": 1}, filep)
+
+        framework = pelix.framework.create_framework(
+            ("pelix.ipopo.core",), {"configuration.folder": self.temp_dir}
+        )
+        self.addCleanup(pelix.framework.FrameworkFactory.delete_framework)
+        framework.start()
+        context = framework.get_bundle_context()
+
+        # Registered before ConfigurationAdmin: configured with the stored PIDs
+        service = _RecordingService()
+        context.register_service(services.IManagedService, service, {constants.SERVICE_PID: self.PID})
+        context.install_bundle("pelix.services.configadmin").start()
+
+        deadline = time.monotonic() + 5
+        while not service.received and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(service.received, [1])
+
+        config_ref = context.get_service_reference(services.IConfigurationAdmin)
+        assert config_ref is not None
+        self.assertRaises(ValueError, context.get_service(config_ref).get_configuration, "bad0")
+
+        # A FileInstall notification goes on after the bad files
+        persistence_ref = context.get_service_reference(services.IConfigurationAdminPersistence)
+        assert persistence_ref is not None
+        persistence = cast(JsonPersistence, context.get_service(persistence_ref))
+        with open(os.path.join(self.temp_dir, f"{self.PID}.config.js"), "w") as filep:
+            json.dump({"index": 2}, filep)
+        names = [f"bad{idx}.config.js" for idx in range(len(bad_contents))]
+        persistence.folder_change(self.temp_dir, [], [*names, f"{self.PID}.config.js"], [])
+
+        deadline = time.monotonic() + 5
+        while len(service.received) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(service.received, [1, 2])
 
     def test_memory_persistence(self) -> None:
         """
