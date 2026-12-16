@@ -602,7 +602,7 @@ Unreleased
 * Fixed several issues in the handling of service events by the dependency
   handlers
 * The dependency handlers log once the error of a component refusing an
-  injected value, and release the service
+  injected value or its reset, and release the service
 
 ### Shell
 

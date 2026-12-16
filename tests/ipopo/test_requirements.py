@@ -8,6 +8,7 @@ Tests the component requirements behavior
 
 import contextlib
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -1018,6 +1019,100 @@ class RequirementTest(unittest.TestCase):
                         self.assertEqual(second.get_using_bundles(), [])
                     finally:
                         Consumer.armed = False
+                        for registration in registrations:
+                            registration.unregister()
+                        if self.ipopo.is_registered_instance(name):
+                            self.ipopo.kill(name)
+
+    def testUnbindingRefused(self):
+        """
+        Tests a component refusing the reset of its field after an unbind: the
+        error is logged once and the service is released anyway
+        """
+        context = self.framework.get_bundle_context()
+        spec = "test.unbind.error"
+        # Provided by another bundle: the framework ignores the services a bundle uses from itself
+        provider_bundle = context.install_bundle("tests.framework.simple_bundle")
+        provider_bundle.start()
+        provider = provider_bundle.get_bundle_context()
+        for idx, requirement in enumerate(
+            (
+                Requires("_svc", spec),
+                Requires("_svc", spec, aggregate=True),
+                RequiresBest("_svc", spec),
+                RequiresMap("_svc", spec, "key"),
+                RequiresMap("_svc", spec, "key", aggregate=True),
+                RequiresBroadcast("_svc", spec, optional=False),
+                RequiresVarFilter("_svc", spec, spec_filter="(key=*)"),
+                RequiresVarFilter("_svc", spec, aggregate=True, spec_filter="(key=*)"),
+                Temporal("_svc", spec, timeout=0.1),
+            )
+        ):
+
+            @ComponentFactory(f"unbind-error-{idx}")
+            @requirement
+            @Property("_key", "key", 1)
+            class Consumer:
+                refuse = False
+
+                def __init__(self):
+                    self.calls = []
+
+                def __setattr__(self, name, value):
+                    # The requirement decorator replaces a property: fail in __setattr__
+                    if name == "_svc" and self.refuse:
+                        raise BundleException("unbinding failure")
+                    super().__setattr__(name, value)
+
+                @Bind
+                def bind(self, svc, ref):
+                    self.calls.append(("bind", ref))
+
+                @Unbind
+                def unbind(self, svc, ref):
+                    self.calls.append(("unbind", ref))
+
+            self.ipopo.register_factory(context, Consumer)
+            for path in ("departure", "kill"):
+                with self.subTest(requirement=type(requirement).__name__, idx=idx, path=path):
+                    name = f"unbind-error-{idx}-{path}"
+                    registrations: list[ServiceRegistration] = []
+                    try:
+                        consumer = self.ipopo.instantiate(f"unbind-error-{idx}", name)
+                        registrations.append(provider.register_service(spec, object(), {"key": 1}))
+                        first = registrations[0].get_reference()
+                        Consumer.refuse = True
+                        with self.assertLogs(level="ERROR") as logs:
+                            if path == "kill":
+                                self.ipopo.kill(name)
+                            else:
+                                registrations.pop().unregister()
+                                # Temporal unbinds once its grace period is over
+                                deadline = time.time() + 5
+                                while len(consumer.calls) < 2 and time.time() < deadline:
+                                    time.sleep(0.01)
+
+                        self.assertEqual(
+                            [str(record.exc_info[1]) for record in logs.records if record.exc_info],
+                            ["unbinding failure"],
+                        )
+                        self.assertEqual(consumer.calls, [("bind", first), ("unbind", first)])
+                        self.assertEqual(first.get_using_bundles(), [])
+                        if path == "kill":
+                            self.assertFalse(self.ipopo.is_registered_instance(name))
+                            continue
+
+                        # Forgotten by the handler, component invalid until the next service
+                        details = self.ipopo.get_instance_details(name)
+                        self.assertEqual(details["dependencies"]["_svc"]["bindings"], [])
+                        self.assertEqual(details["state"], StoredInstance.INVALID)
+                        Consumer.refuse = False
+                        registrations.append(provider.register_service(spec, object(), {"key": 1}))
+                        second = registrations[0].get_reference()
+                        self.assertEqual(self.ipopo.get_instance_details(name)["state"], StoredInstance.VALID)
+                        self.assertEqual(consumer.calls[-1], ("bind", second))
+                    finally:
+                        Consumer.refuse = False
                         for registration in registrations:
                             registration.unregister()
                         if self.ipopo.is_registered_instance(name):

@@ -1248,7 +1248,8 @@ class StoredInstance:
 
     def __inject(self, field: str, dependency: handlers_const.DependencyHandler) -> bool:
         """
-        Sets the value of an injected field, before any call back
+        Sets the value of an injected field: before any call back when binding,
+        after them when unbinding
 
         :return: False if the component refused the value (error logged)
         """
@@ -1321,8 +1322,9 @@ class StoredInstance:
 
         self.safe_callback(constants.IPOPO_CALLBACK_UNBIND, service, reference)
 
-        # Update the injected field
-        setattr(self.instance, field, dependency.get_value())
+        # Update the injected field. If the component refuses the new value, the
+        # handler has forgotten the service anyway: release it
+        self.__inject(field, dependency)
 
         self.__fire_binding_event(constants.IPopoEvent.UNBOUND, field)
 
