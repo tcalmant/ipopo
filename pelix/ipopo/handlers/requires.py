@@ -49,6 +49,8 @@ __version__ = ".".join(str(x) for x in __version_info__)
 # Documentation strings format
 __docformat__ = "restructuredtext en"
 
+_logger = logging.getLogger(__name__)
+
 __all__ = ["AggregateDependency", "SimpleDependency"]
 
 # ------------------------------------------------------------------------------
@@ -274,20 +276,24 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener, abc.ABC):
             kind = event.get_kind()
             svc_ref = event.get_service_reference()
 
-            if kind == ServiceEvent.REGISTERED:
-                # Service coming
-                self.on_service_arrival(svc_ref)
-
-            elif kind in (
+            if kind in (
                 ServiceEvent.UNREGISTERING,
                 ServiceEvent.MODIFIED_ENDMATCH,
             ):
                 # Service gone or not matching anymore
                 self.on_service_departure(svc_ref)
+                return
 
-            elif kind == ServiceEvent.MODIFIED:
-                # Modified properties (can be a new injection)
-                self.on_service_modify(svc_ref, event.get_previous_properties() or {})
+            try:
+                if kind == ServiceEvent.REGISTERED:
+                    # Service coming
+                    self.on_service_arrival(svc_ref)
+                elif kind == ServiceEvent.MODIFIED:
+                    # Modified properties (can be a new injection)
+                    self.on_service_modify(svc_ref, event.get_previous_properties() or {})
+            except BundleException as ex:
+                # Late event: the service has been unregistered since (get_service() failed)
+                _logger.debug("Ignoring the event of a service already gone: %s", ex)
 
     def start(self) -> None:
         if self._context is None:
@@ -352,9 +358,9 @@ class SimpleDependency(_RuntimeDependency):
         """
         with self._lock:
             if self._value is None and self._context is not None and self._ipopo_instance is not None:
-                # Inject the service
-                self.reference = svc_ref
+                # Inject the service (get it first: it can be gone already)
                 self._value = self._context.get_service(svc_ref)
+                self.reference = svc_ref
 
                 self._ipopo_instance.bind(self, self._value, self.reference)
                 return True

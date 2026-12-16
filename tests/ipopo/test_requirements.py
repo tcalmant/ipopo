@@ -6,10 +6,12 @@ Tests the component requirements behavior
 :author: Thomas Calmant
 """
 
+import contextlib
 import threading
 import unittest
 from unittest import mock
 
+from pelix.constants import BundleException
 from pelix.framework import Bundle, FrameworkFactory
 from pelix.internals.events import ServiceEvent
 from pelix.internals.registry import ServiceRegistration
@@ -762,8 +764,9 @@ class RequirementTest(unittest.TestCase):
 
     def testLateServiceEvent(self):
         """
-        Tests the service events handled after the component has been killed:
-        they are ignored without error logs
+        Tests the service events handled after the component has been killed,
+        or after the service has been unregistered: they are ignored without
+        error logs
         """
         context = self.framework.get_bundle_context()
         spec = "test.late"
@@ -793,7 +796,7 @@ class RequirementTest(unittest.TestCase):
                 pass
 
             self.ipopo.register_factory(context, Consumer)
-            for change in ("kill",):
+            for change in ("kill", "unregister"):
                 with self.subTest(requirement=type(requirement).__name__, idx=idx, change=change):
                     name = f"late-{idx}-{change}"
                     self.ipopo.instantiate(f"late-event-{idx}", name)
@@ -814,22 +817,30 @@ class RequirementTest(unittest.TestCase):
                                 registrations[0].unregister()
                         return result
 
-                    with (
-                        mock.patch.object(StoredInstance, "check_event", check_event),
-                        mock.patch.object(ServiceRegistration, "__init__", init),
-                        self.assertNoLogs(level="ERROR"),
-                    ):
-                        reg = context.register_service(spec, object(), {"key": 1})
+                    try:
+                        with (
+                            mock.patch.object(StoredInstance, "check_event", check_event),
+                            mock.patch.object(ServiceRegistration, "__init__", init),
+                            self.assertNoLogs(level="ERROR"),
+                        ):
+                            context.register_service(spec, object(), {"key": 1})
 
-                    if change == "kill":
-                        killer.join(5)
-                        self.assertFalse(self.ipopo.is_registered_instance(name))
-                        reg.unregister()
-                    else:
-                        self.assertEqual(
-                            self.ipopo.get_instance_details(name)["dependencies"]["_svc"]["bindings"], []
-                        )
-                        self.ipopo.kill(name)
+                        if change == "kill":
+                            killer.join(5)
+                            self.assertFalse(self.ipopo.is_registered_instance(name))
+                        else:
+                            self.assertEqual(
+                                self.ipopo.get_instance_details(name)["dependencies"]["_svc"]["bindings"], []
+                            )
+                    finally:
+                        # Leave nothing to the next sub-tests, even after a failure
+                        if killer.ident is not None:
+                            killer.join(5)
+                        for registration in registrations:
+                            with contextlib.suppress(BundleException):
+                                registration.unregister()
+                        if self.ipopo.is_registered_instance(name):
+                            self.ipopo.kill(name)
 
 
 # ------------------------------------------------------------------------------

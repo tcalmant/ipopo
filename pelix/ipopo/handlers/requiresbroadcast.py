@@ -367,16 +367,21 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
             kind = event.get_kind()
             svc_ref = event.get_service_reference()
 
-            if kind == ServiceEvent.REGISTERED:
-                # Service coming
-                self.on_service_arrival(svc_ref)
-
-            elif kind in (
+            if kind in (
                 ServiceEvent.UNREGISTERING,
                 ServiceEvent.MODIFIED_ENDMATCH,
             ):
                 # Service gone or not matching anymore
                 self.on_service_departure(svc_ref)
+                return
+
+            try:
+                if kind == ServiceEvent.REGISTERED:
+                    # Service coming
+                    self.on_service_arrival(svc_ref)
+            except BundleException as ex:
+                # Late event: the service has been unregistered since (get_service() failed)
+                self._logger.debug("Ignoring the event of a service already gone: %s", ex)
 
     def start(self) -> None:
         """
