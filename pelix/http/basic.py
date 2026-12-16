@@ -32,6 +32,7 @@ import logging
 import socket
 import ssl
 import threading
+import time
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -638,6 +639,9 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
     # HTTPServer sets SO_REUSEADDR, which lets another socket hijack the port on Windows
     allow_reuse_address = False
 
+    # Set when the server stops: until then, connections are closed as socketserver does
+    graceful_deadline: float | None = None
+
     def __init__(
         self,
         server_address: tuple[str, int],
@@ -697,6 +701,15 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         self.socket.close()
         self.socket = socket.socket(self.address_family, self.socket_type)
         self._setup_socket()
+
+    def shutdown_request(self, request: Any) -> None:
+        """
+        While the server stops, lets the client end its connection before closing it,
+        so that the port can be bound again on Windows (see utilities.close_gracefully())
+        """
+        if self.graceful_deadline is not None:
+            utilities.close_gracefully(request, self.graceful_deadline - time.monotonic())
+        super().shutdown_request(request)
 
     def server_bind(self) -> None:
         """
@@ -915,6 +928,10 @@ class HttpServiceImpl(AbstractHttpService):
 
         # Shutdown server (if active)
         if self._server is not None:
+            # The connections ending from now on are closed gracefully, all within this delay
+            cast(_HttpServerFamily, self._server).graceful_deadline = (
+                time.monotonic() + utilities.GRACEFUL_CLOSE_TIMEOUT
+            )
             self._server.shutdown()
 
             # Wait for the thread to stop...

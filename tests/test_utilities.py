@@ -708,6 +708,31 @@ class MiscUtilitiesTest(unittest.TestCase):
                 self.assertEqual(bind.call_count, calls)
                 self.assertEqual(renew.call_count, calls - 1)
 
+    def testCloseGracefully(self) -> None:
+        """
+        Tests that close_gracefully() ends the sending side, drops what the peer still
+        sends, and waits for the peer no longer than its timeout
+        """
+        for name, peer_closes in (("peer closes", True), ("peer silent", False)):
+            with self.subTest(name):
+                server, peer = socket.socketpair()
+                with server, peer:
+                    peer.settimeout(2)
+                    peer.sendall(b"late data")
+                    if peer_closes:
+                        peer.shutdown(socket.SHUT_WR)
+
+                    start = time.monotonic()
+                    utilities.close_gracefully(server, 0.5)
+                    elapsed = time.monotonic() - start
+
+                    # The peer sees the end of the stream
+                    self.assertEqual(peer.recv(4096), b"")
+                    if peer_closes:
+                        self.assertLess(elapsed, 0.4)
+                    else:
+                        self.assertGreaterEqual(elapsed, 0.4)
+
     def testRetryBindServers(self) -> None:
         """
         Tests that the HTTP service and the remote shell retry a bind refused by Windows,

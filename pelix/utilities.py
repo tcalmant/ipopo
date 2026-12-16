@@ -79,6 +79,7 @@ __all__ = [
     "SynchronizedClassMethod",
     "add_listener",
     "check_xml_no_doctype",
+    "close_gracefully",
     "get_log_level",
     "get_method_arguments",
     "get_remote_method",
@@ -915,7 +916,8 @@ def set_reuse_address(sock: socket.socket) -> None:
     ``SO_EXCLUSIVEADDRUSE`` instead. There, a new server can't bind the port while a
     connection accepted by the previous one is still active (being closed, with data
     not yet acknowledged by its peer): binding it again right after a stop can then
-    fail with ``WSAEADDRINUSE``, which retry_bind() tries again for a short while. See
+    fail with ``WSAEADDRINUSE``, which retry_bind() tries again for a short while, and
+    which close_gracefully() avoids. See
     "SO_EXCLUSIVEADDRUSE socket option",
     https://learn.microsoft.com/windows/win32/winsock/so-exclusiveaddruse
 
@@ -958,10 +960,9 @@ def retry_bind(bind: Callable[[], Any], renew: Callable[[], Any]) -> None:
     that a socket can be bound again after a failed bind.
 
     This lets a server restart on the port it just released on Windows, once the
-    connections it accepted end their close. It doesn't cover the longer blocks: a
-    peer which never acknowledges the close, or a connection left in TIME_WAIT
-    (``TcpTimedWaitDelay``, 120 seconds by default). On other platforms, the error
-    never happens and the bind is done once.
+    connections it accepted end their close. It doesn't cover a peer which never
+    acknowledges the close. On other platforms, the error never happens and the
+    bind is done once.
 
     :param bind: The method binding the server socket
     :param renew: The method closing the server socket and replacing it by a new
@@ -980,3 +981,34 @@ def retry_bind(bind: Callable[[], Any], renew: Callable[[], Any]) -> None:
         time.sleep(BIND_RETRY_DELAY)
 
     bind()
+
+
+GRACEFUL_CLOSE_TIMEOUT = 1.0
+""" Seconds a stopping server waits for its peers to end their connections, see close_gracefully() """
+
+
+def close_gracefully(sock: socket.socket, timeout: float = GRACEFUL_CLOSE_TIMEOUT) -> None:
+    """
+    Ends the sending side of an accepted connection, then reads and drops what the
+    peer still sends, until it ends its own side or the timeout expires. The caller
+    closes the socket afterwards.
+
+    On Windows, the port of a server with ``SO_EXCLUSIVEADDRUSE`` can't be bound
+    again while one of its connections is still active: Microsoft recommends this
+    sequence, ``shutdown(SD_SEND)`` then ``recv`` until zero bytes, to avoid it. See
+    "SO_EXCLUSIVEADDRUSE socket option",
+    https://learn.microsoft.com/windows/win32/winsock/so-exclusiveaddruse
+
+    :param sock: A connected socket
+    :param timeout: Maximum time to wait for the peer, in seconds
+    """
+    deadline = time.monotonic() + timeout
+    try:
+        sock.shutdown(socket.SHUT_WR)
+        while (remaining := deadline - time.monotonic()) > 0:
+            sock.settimeout(remaining)
+            if not sock.recv(4096):
+                break
+    except OSError:
+        # Reset, already gone or too slow (TimeoutError is an OSError): it gets closed anyway
+        pass

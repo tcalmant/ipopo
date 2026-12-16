@@ -717,6 +717,9 @@ class _ClientLimitMixin(socketserver.ThreadingMixIn):
     # Provided by the socketserver classes this is mixed with
     server_address: Any
 
+    # Set when the server stops: until then, connections are closed as socketserver does
+    graceful_deadline: float | None = None
+
     def _init_limits(self, max_clients: int | None) -> None:
         """
         Prepares the client counter
@@ -820,6 +823,16 @@ class _ClientLimitMixin(socketserver.ThreadingMixIn):
         except BaseException:
             self._release_client()
             raise
+
+    def shutdown_request(self, request: Any) -> None:
+        """
+        While the server stops, lets the client end its session before closing it, so
+        that the port can be bound again on Windows (see utilities.close_gracefully())
+        """
+        if self.graceful_deadline is not None:
+            utilities.close_gracefully(request, self.graceful_deadline - time.monotonic())
+        # The socketserver class this is mixed with does the actual close
+        cast(socketserver.BaseServer, super()).shutdown_request(request)
 
     def _release_client(self) -> None:
         """
@@ -1573,6 +1586,10 @@ class IPopoRemoteShell(pelix.shell.RemoteShell):
         """
         # Stop the clients loops
         if self._server is not None:
+            # The sessions ending from now on are closed gracefully, all within this delay
+            cast(_ClientLimitMixin, self._server).graceful_deadline = (
+                time.monotonic() + utilities.GRACEFUL_CLOSE_TIMEOUT
+            )
             self._server_flag.set_value(False)
 
             # Shutdown the server

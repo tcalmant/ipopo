@@ -9,10 +9,13 @@ Pelix basic HTTP service test module.
 import logging
 import socket
 import sys
+import threading
+import time
 import unittest
 from typing import Any
+from unittest import mock
 
-from pelix import http
+from pelix import http, utilities
 from pelix.framework import Framework, FrameworkFactory
 from pelix.ipopo.constants import IPopoService
 from tests import log_off, log_on
@@ -529,6 +532,61 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
         )[0]
         with socket.socket(family, socktype, proto) as sock:
             sock.connect(sockaddr)
+
+    def test_graceful_close(self) -> None:
+        """
+        At the stop of the server, it reads until the client ends a connection the server
+        closes, instead of resetting it on what the client sends meanwhile. Before the stop,
+        connections are closed as before.
+        """
+        if self.http_bundle != "pelix.http.basic":
+            self.skipTest("aiohttp closes the connections itself")
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingServlet:
+            def do_GET(
+                self, request: http.AbstractHTTPServletRequest, response: http.AbstractHTTPServletResponse
+            ) -> None:
+                if request.get_path() == "/blocking/wait":
+                    entered.set()
+                    release.wait(10)
+                response.send_content(200, "done")
+
+        self.framework.get_bundle_context().register_service(
+            http.HTTP_SERVLET, BlockingServlet(), {http.HTTP_SERVLET_PATH: "/blocking"}
+        )
+        address = (DEFAULT_HOST, self.http_svc.get_access()[1])
+        killer = threading.Thread(target=self.kill_server)
+        with mock.patch.object(utilities, "close_gracefully", wraps=utilities.close_gracefully) as spy:
+            for path in ("/blocking", "/blocking/wait"):
+                with socket.create_connection(address) as sock:
+                    sock.sendall(f"GET {path} HTTP/1.0\r\nHost: {DEFAULT_HOST}\r\n\r\n".encode())
+                    if path == "/blocking/wait":
+                        # The response is sent while the server stops
+                        self.assertTrue(entered.wait(5))
+                        killer.start()
+                        time.sleep(0.2)
+                        release.set()
+
+                    # Up to the end of the response
+                    while sock.recv(4096):
+                        pass
+
+                    if path == "/blocking":
+                        self.assertEqual(spy.call_count, 0)
+                    else:
+                        # Closed at once, the server would answer this with a reset, failing
+                        # the next send
+                        sock.sendall(b"late")
+                        time.sleep(0.2)
+                        sock.sendall(b"more")
+                        sock.shutdown(socket.SHUT_WR)
+                        self.assertEqual(sock.recv(4096), b"")
+
+            killer.join(10)
+            self.assertEqual(spy.call_count, 1)
 
     def testGetServerInfo(self) -> None:
         """
