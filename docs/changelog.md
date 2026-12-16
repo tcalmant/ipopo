@@ -275,6 +275,8 @@ Unreleased
   service listener is given several specifications: the filters are now
   combined as objects, instead of being formatted and parsed again. A
   trusted criterion is no longer equal to its untrusted twin
+* The `.htpasswd` store refuses the passwords longer than 511 bytes, and
+  SHA-crypt uses less memory for the long ones
 
 ### HTTP service
 

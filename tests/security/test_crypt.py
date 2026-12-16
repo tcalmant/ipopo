@@ -11,7 +11,11 @@ expectation with the code under test proves nothing here.
 :author: Thomas Calmant
 """
 
+import base64
+import hashlib
 import importlib.util
+import time
+import tracemalloc
 import unittest
 from typing import ClassVar
 
@@ -59,6 +63,53 @@ class ClassifyTest(unittest.TestCase):
         for stored in ("hunter2", "", "$9$unknown$scheme", "{MD5}abcd"):
             with self.subTest(stored=stored):
                 self.assertEqual(_crypt.classify(stored), _crypt.Scheme.PLAINTEXT)
+
+
+class VerifyTest(unittest.TestCase):
+    """
+    Tests what verify() does whatever the scheme
+    """
+
+    def test_an_over_long_password_is_refused(self) -> None:
+        """
+        The cost of SHA-crypt grows with the password length: a longer candidate than
+        the cap is a mismatch, even against the hash of that very candidate
+        """
+        # Two-byte characters, so that the cap counts bytes and not characters
+        accepted = "é" * (_crypt.MAX_PASSWORD_LENGTH // 2) + "a" * (_crypt.MAX_PASSWORD_LENGTH % 2)
+        refused = f"{accepted}x"
+        for password, expected in ((accepted, True), (refused, False)):
+            digest = base64.b64encode(hashlib.sha1(password.encode("utf-8")).digest()).decode("ascii")
+            with self.subTest(length=len(password.encode("utf-8"))):
+                self.assertEqual(_crypt.verify(password, f"{{SHA}}{digest}"), expected)
+
+        for scheme in (_crypt.Scheme.APR1, _crypt.Scheme.SHA256, _crypt.Scheme.SHA512):
+            with self.subTest(scheme=scheme):
+                start = time.perf_counter()
+                self.assertFalse(_crypt.verify("a" * 65536, _crypt.dummy_hash(scheme)))
+                self.assertLess(time.perf_counter() - start, 1.0)
+
+    def test_a_long_password(self) -> None:
+        """
+        The repeated password of SHA-crypt is hashed piecewise: pinned against the
+        system libcrypt, whose own limit is 511 bytes
+        """
+        stored = (
+            "$6$Salt1234$phmz06Daso.og/oVeT9pVit79m2bxAk44pnE7NwzXEy4NL9cuHO5aLeTUoQ2Crvy"
+            "XxV7HNmQsoFeVyWCTJ4uu0"
+        )
+        self.assertTrue(_crypt.verify("a" * 511, stored))
+        self.assertFalse(_crypt.verify("a" * 510, stored))
+
+        # The repeated password would take the square of its length
+        tracemalloc.start()
+        try:
+            _crypt.sha_crypt("a" * 4000, "$6$Salt1234$", _crypt.Scheme.SHA512)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        self.assertLess(peak, 1 << 20)
 
 
 class Sha1Test(unittest.TestCase):

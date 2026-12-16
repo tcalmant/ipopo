@@ -390,7 +390,9 @@ anything else                treated as a plaintext password, refused unless all
 ============================ ==========================================================
 
 The ``rounds=`` parameter of a SHA-crypt hash is capped at 100000. The format allows
-999999999, which one login would turn into minutes of CPU.
+999999999, which one login would turn into minutes of CPU. A candidate password longer
+than 511 bytes (UTF-8) is refused before any hashing, as the cost of SHA-crypt grows
+with the password length.
 
 The whole file is parsed when it is loaded, not entry by entry at login. An entry this
 build cannot verify is reported with its file and line number, and its user is left

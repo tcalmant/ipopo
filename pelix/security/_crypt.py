@@ -59,6 +59,7 @@ __docformat__ = "restructuredtext en"
 
 __all__ = [
     "DUMMY_PASSWORD",
+    "MAX_PASSWORD_LENGTH",
     "MAX_ROUNDS",
     "WEAK_SCHEMES",
     "Scheme",
@@ -106,6 +107,14 @@ Highest accepted SHA-crypt rounds parameter.
 
 The format allows up to 999999999, which a password file can turn into a self-inflicted
 denial of service: one login would burn minutes of CPU.
+"""
+
+MAX_PASSWORD_LENGTH = 511
+"""
+Longest accepted candidate password, in UTF-8 bytes.
+
+The cost of SHA-crypt grows with the password length, and the candidate comes from an
+unauthenticated caller: a longer one is refused before any hashing.
 """
 
 # Alphabet of the crypt base64 variant, in its own order: neither RFC 4648 nor the
@@ -235,6 +244,8 @@ def verify(password: str, stored: str) -> bool:
     :raise UnsupportedHash: The format cannot be verified by this build
     """
     scheme = classify(stored)
+    if len(password.encode("utf-8")) > MAX_PASSWORD_LENGTH:
+        return False
 
     match scheme:
         case Scheme.BCRYPT:
@@ -421,7 +432,12 @@ def sha_crypt(password: str, stored: str, scheme: Scheme) -> str:
     result = context.digest()
 
     # Sequences P and S: the password and the salt, stretched to their own lengths
-    digest_p = digest_factory(raw_password * len(raw_password)).digest()
+    # Fed piecewise: the repeated password would take the square of its length in memory
+    context_p = digest_factory()
+    for _ in range(len(raw_password)):
+        context_p.update(raw_password)
+
+    digest_p = context_p.digest()
     sequence_p = (digest_p * (len(raw_password) // size + 1))[: len(raw_password)]
 
     digest_s = digest_factory(raw_salt * (16 + result[0])).digest()
