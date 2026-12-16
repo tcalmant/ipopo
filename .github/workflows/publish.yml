@@ -64,6 +64,11 @@ jobs:
       - name: Build the distributions
         run: uv build
 
+      - name: Check the source distribution contents
+        # Repository tooling files must not be shipped in the sdist. A failure
+        # here fails the build job, so the jobs that need it (publish) are skipped
+        run: python .github/scripts/check_sdist.py dist/*.tar.gz
+
       - name: Check the distributions
         # Ensures PyPI will accept the description rendered from README.rst
         run: uvx twine check --strict dist/*
