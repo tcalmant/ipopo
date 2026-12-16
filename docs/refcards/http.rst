@@ -238,8 +238,20 @@ seconds by default) is the time a socket *pair* can't be reused after its close
 shutdown it recommends has the server close first. On other platforms, the bind
 is done once, and ``SO_REUSEADDR`` binds over the connections in TIME_WAIT.
 
+.. note:: On Windows, before Python 3.14.11 and 3.15.3, the event loop of
+   ``asyncio`` (the proactor) closes the listening socket of a server when a
+   client resets a connection the server has not accepted yet
+   (`CPython issue gh-93821`_): the asynchronous HTTP service then stops
+   accepting connections until it is restarted. The only trace is the
+   "Accept failed on a socket" error on the ``asyncio`` logger. Python 3.14.11
+   and 3.15.3 fix it; 3.11 to 3.13 don't get the fix, as they only receive
+   security updates. On Windows, run the asynchronous service with one of the
+   fixed versions. The synchronous service doesn't use ``asyncio`` and isn't
+   concerned.
+
 .. _SO_EXCLUSIVEADDRUSE socket option: https://learn.microsoft.com/windows/win32/winsock/so-exclusiveaddruse
 .. _TcpTimedWaitDelay: https://learn.microsoft.com/biztalk/technical-guides/settings-that-can-be-modified-to-improve-network-performance
+.. _CPython issue gh-93821: https://github.com/python/cpython/issues/93821
 
 Request paths
 -------------
