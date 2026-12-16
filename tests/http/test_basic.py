@@ -1016,12 +1016,19 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
         A connection accepted just before the stop, whose thread is tracked
         after the idle connections were cut or once the stop waited for the
         handlers, is closed at once: it neither holds the stop for the grace
-        period nor waits for the socket timeout
+        period nor waits for the socket timeout. The request it already
+        received is answered with a 503
         """
         cut_original = self.basic._HttpServerFamily.cut_idle_connections
         track_original = self.basic._HttpServerFamily.track
-        for name in ("after_cut", "during_wait", "after_stop"):
-            with self.subTest(name):
+        for name, sent in (
+            ("after_cut", False),
+            ("during_wait", False),
+            ("after_stop", False),
+            ("after_cut", True),
+            ("after_stop", True),
+        ):
+            with self.subTest(name, sent=sent):
                 svc = cast(Any, self.serve())
                 tracking = threading.Event()
                 release = threading.Event()
@@ -1094,6 +1101,8 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
                     mock.patch.object(self.basic, "_STOP_GRACE", 30, create=True),
                 ):
                     late = self.connect()
+                    if sent:
+                        late.sendall(f"GET /test HTTP/1.1\r\nHost: {DEFAULT_HOST}\r\n\r\n".encode())
                     self.assertTrue(tracking.wait(10))
                     with self.assertNoLogs(level=logging.WARNING):
                         self.check_stopped(self.stop_in_thread())
@@ -1102,7 +1111,14 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
                     hold.set()
                     # Far below the socket timeout of the server
                     late.settimeout(5)
-                    self.assertEqual(b"", late.recv(1))
+                    data = b""
+                    while chunk := late.recv(4096):
+                        data += chunk
+
+                    if sent:
+                        self.assertTrue(data.startswith(b"HTTP/1.0 503 "), data)
+                    else:
+                        self.assertEqual(b"", data)
 
     def test_pipelined_request_is_served(self) -> None:
         """

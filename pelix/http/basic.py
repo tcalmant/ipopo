@@ -444,10 +444,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
         :return: False if the server stops
         :raise TimeoutError: Nothing came within the socket timeout
         """
-        if getattr(self.server, "wake_socket", None) is None:
-            return self._wait_client()
-
-        # Look into the buffers without blocking: select() can't see them
+        # Look into the buffers without blocking: select() can't see them, and
+        # a request received before the stop is answered on all platforms
         timeout = self.connection.gettimeout()
         self.connection.settimeout(0)
         try:
