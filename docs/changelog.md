@@ -621,6 +621,7 @@ Unreleased
   "Raising KeyboardInterrupt to stop main thread", in every front-end
 * Fixed the shell completion without the `readline` module (Windows): it
   raised a `NameError`
+* Fixed the timeouts and the stop of the remote shell over TLS
 
 ### Remote
 
