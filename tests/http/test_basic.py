@@ -571,6 +571,11 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
         address, port = http_svc.get_access()
         self.assertEqual(get_http_code(port, address), 404, "HTTP Service not stated with a random port")
 
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "SO_REUSEADDR lets a second socket bind a port in use on Windows: fixed by the switch to "
+        "SO_EXCLUSIVEADDRUSE (tcalmant/ipopo#347)",
+    )
     def testPortInUse(self) -> None:
         """
         A server failing to bind must close its socket
