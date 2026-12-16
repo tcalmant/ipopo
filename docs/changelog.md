@@ -382,6 +382,7 @@ Unreleased
 * **WARNING:** EventAdmin and its MQTT bridge match topics case-sensitively,
   with `/` as the only separator, on every platform (it differed on Windows):
   see the EventAdmin reference card
+* Fixed the EventAdmin MQTT bridge with the events sent with `copy=False`
 * Added the Typed Event bus (`pelix.services.typedevent`, component factory
   `pelix-services-typedevent-factory`), inspired by the OSGi Typed Event
   specification: events are dataclass instances, delivered to handlers by topic

@@ -19,6 +19,7 @@ import pelix.framework
 import pelix.services
 from pelix.internals.registry import ServiceRegistration
 from pelix.ipopo.constants import use_ipopo
+from pelix.services.eventdelivery import EventProperties
 
 try:
     from pelix.misc.mqtt_client import MqttClient, MqttMessage
@@ -536,3 +537,29 @@ class EventAdminMqttBridgeUnitTest(unittest.TestCase):
                 self.assertEqual(event.post.called, shared)
                 if shared:
                     self.assertEqual(event.post.call_args[0][0], topic)
+
+    def test_event_properties(self) -> None:
+        """
+        Tests the bridge with the read-only properties given by EventAdmin with copy=False
+        """
+        for props_type in (dict, EventProperties):
+            for topic in ("/with/slash", "no/slash"):
+                with self.subTest(props_type=props_type.__name__, topic=topic):
+                    bridge = self._make_bridge("*")
+                    props = props_type({pelix.services.EVENT_PROP_PROPAGATE: True, "a": 1})
+
+                    bridge.handle_event(topic, cast(dict[str, Any], props))
+
+                    mqtt = cast(MagicMock, bridge._mqtt)
+                    mqtt_topic, payload = mqtt.publish.call_args[0]
+                    self.assertEqual(mqtt_topic, f"{self.PREFIX}/{topic.lstrip('/')}")
+                    self.assertEqual(
+                        json.loads(payload),
+                        {
+                            pelix.services.EVENT_PROP_PROPAGATE: True,
+                            "a": 1,
+                            **({EVENT_PROP_STARTING_SLASH: True} if topic.startswith("/") else {}),
+                        },
+                    )
+                    # The properties given to the other handlers are untouched
+                    self.assertNotIn(EVENT_PROP_STARTING_SLASH, props)

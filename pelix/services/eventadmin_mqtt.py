@@ -226,14 +226,17 @@ class MqttEventAdminBridge(services.ServiceEventHandler):
             # Not a topic to share
             return
 
+        # Work on a dict: the properties can be a read-only EventProperties (copy=False)
+        props = dict(properties)
+
         # Remove starting '/' in the event, and set up the flag
         if topic[0] == "/":
             topic = topic[1:]
-            properties[EVENT_PROP_STARTING_SLASH] = True
+            props[EVENT_PROP_STARTING_SLASH] = True
 
         # Prepare MQTT data
         mqtt_topic = self._make_topic(topic)
-        payload = json.dumps(properties).encode("utf-8")
+        payload = json.dumps(props).encode("utf-8")
 
         # Publish the event to everybody, with QOS 2
         if self._mqtt is not None:
