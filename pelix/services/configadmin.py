@@ -377,17 +377,16 @@ class Configuration(services.Configuration):
             if properties == self.__properties:
                 return False
 
-            # Store the copy (before storing data)
+            # Store first, so that a persistence error leaves the configuration
+            # unchanged. FileInstall will update this configuration again from
+            # its own thread, but only once it gets the lock: it will find the
+            # same properties and ignore them
+            if self.__persistence is not None:
+                self.__persistence.store(self.__pid, properties)
+
             self.__properties = properties
             self.__updated = True
             self.__change_count += 1
-
-            # Store the data
-            # it will cause FileInstall to update this configuration again, but
-            # this will ignored because self.__properties has already been
-            # saved
-            if self.__persistence is not None:
-                self.__persistence.store(self.__pid, properties)
             return True
 
     def reload(self) -> None:

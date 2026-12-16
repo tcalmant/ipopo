@@ -1008,7 +1008,7 @@ class _DeletionCounter(services.IManagedService):
 
 class PersistenceErrorTest(unittest.TestCase):
     """
-    Tests the deletion of a configuration when the persistence service fails
+    Tests a configuration when the persistence service fails
     """
 
     PID = "test.persistence.error"
@@ -1076,6 +1076,25 @@ class PersistenceErrorTest(unittest.TestCase):
         self.assertEqual(self.service.deletions, 1)
         self.assertFalse(configuration.is_valid())
         self.assertRaises(KeyError, self.directory.get_configuration, self.PID)
+
+    def test_store_error_keeps_properties(self) -> None:
+        """
+        A configuration which can't be stored must keep its previous properties
+        """
+        configuration = self.config.get_configuration(self.PID)
+        configuration.update({"answer": 42})
+        properties = configuration.get_properties()
+        change_count = configuration.get_change_count()
+
+        for error in (OSError("disk full"), ValueError("persistence invalidated")):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch.object(self.persistence, "store", side_effect=error):
+                    self.assertRaises(type(error), configuration.update, {"answer": 0})
+                    self.assertRaises(type(error), configuration.update_if_different, {"answer": 0})
+
+                self.assertEqual(configuration.get_properties(), properties)
+                self.assertEqual(configuration.get_change_count(), change_count)
+                self.assertEqual(self.persistence.storage[self.PID]["answer"], 42)
 
     def testDirectoryDeletionErrorCleansUp(self) -> None:
         """
