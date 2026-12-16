@@ -252,7 +252,9 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
         """
         A listener has been updated
         """
-        old_topics = set(old_props[services.PROP_MQTT_TOPICS] if old_props else [])
+        old_topics = set(
+            cast(Iterable[str], to_iterable((old_props or {}).get(services.PROP_MQTT_TOPICS), False))
+        )
         topics = set(cast(Iterable[str], to_iterable(svc_ref.get_property(services.PROP_MQTT_TOPICS), False)))
 
         # New topics

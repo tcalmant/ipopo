@@ -330,6 +330,30 @@ class MqttConnectionFactoryTest(unittest.TestCase):
             stop.set()
             thread.join()
 
+    def test_update_listener(self) -> None:
+        """
+        Tests the update of the topics of a listener
+        """
+        for old_topics, new_topics, expected in (
+            ("a/b", "c/d", {"c/d"}),
+            (["a/b"], ["c/d"], {"c/d"}),
+            ("a/b", ["a/b", "c/d"], {"a/b", "c/d"}),
+            (None, "c/d", {"c/d"}),
+            (..., "c/d", {"c/d"}),
+        ):
+            with self.subTest(old_topics=old_topics, new_topics=new_topics):
+                factory = MqttConnectionFactory()
+                listener = mock.MagicMock()
+                ref = mock.MagicMock()
+                ref.get_property.return_value = old_topics if old_topics is not ... else None
+                factory._bind_listener("_listeners", listener, ref)
+
+                # Ellipsis: old properties without the topics
+                old_props = {"other": 1} if old_topics is ... else {services.PROP_MQTT_TOPICS: old_topics}
+                ref.get_property.return_value = new_topics
+                factory._update_listener("_listeners", listener, ref, old_props)
+                self.assertEqual(set(factory._topics), expected)
+
     def test_loop_errors(self) -> None:
         """
         Tests that an error in a client loop keeps the other connections serviced
