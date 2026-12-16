@@ -1070,6 +1070,10 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                 # Keep the thread alive until the server is stopped
                 await self._stop_event.wait()
 
+                # Let the accept tasks already created build their transport:
+                # it requires the server to be open (asyncio Server._attach())
+                await asyncio.sleep(0)
+
                 # Clean up the server: no new connection, then end the sessions
                 await site.stop()
                 await self._close_websockets()

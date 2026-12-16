@@ -7,10 +7,12 @@ Pelix async HTTP service test module.
 """
 
 import asyncio
+import gc
 import http.client as httplib
 import importlib.util
 import io
 import logging
+import socket
 import sys
 import threading
 import time
@@ -441,6 +443,30 @@ class DefaultExecutorStopTest(unittest.TestCase):
 
         self.assertTrue(requested.is_set())
         self.assertIsInstance(ipopo.get_instance_error("test-async-in-use"), OSError)
+
+    def test_stop_after_accept(self) -> None:
+        """
+        A stop right after a connection was accepted lets the loop build its
+        transport before closing the server: else the half-built transport
+        fails when it is collected
+        """
+        framework = FrameworkFactory.get_framework()
+        framework.start()
+        self.addCleanup(FrameworkFactory.delete_framework)
+        ipopo = install_ipopo(framework)
+        framework.install_bundle("pelix.http.basic_async").start()
+
+        unraisable: list[Any] = []
+        with mock.patch.object(sys, "unraisablehook", unraisable.append):
+            # The window is short: repeat to hit it
+            for _ in range(20):
+                svc = instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-accept", "127.0.0.1", 0)
+                client = socket.create_connection(("127.0.0.1", svc.get_access()[1]), timeout=5)
+                kill_server(ipopo, "test-async-accept")
+                client.close()
+                gc.collect()
+
+        self.assertEqual([], [str(entry.exc_value) for entry in unraisable])
 
 
 # ------------------------------------------------------------------------------
