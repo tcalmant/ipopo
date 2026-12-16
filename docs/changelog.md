@@ -17,16 +17,9 @@ Unreleased
 
 ### Framework
 
-* `ThreadPool`: the count of pending tasks no longer drifts, when tasks are
-  queued before the pool starts, dropped by `clear()` or interrupted while
-  waiting for room in the queue. An idle worker no longer stops while a task is
-  being queued for it, which could leave that task without a worker
-* `ThreadPool.enqueue()` waits for room in a full bounded queue without holding
-  the lock of the pool: the workers need it to finish their tasks, so they were
-  stalled until the end of the wait
-* Added `ThreadPool.offer()`, which queues a task only if the queue has room
-  and never waits for it, and `ThreadPool.backlog`, the number of tasks waiting
-  for a thread
+* Fixed several issues in the queue and the workers of `ThreadPool`
+* Added `ThreadPool.offer()`, which queues a task only if the queue has room,
+  and `ThreadPool.backlog`, the number of tasks waiting for a thread
 * The LDAP filters match a `pelix.security.Secret` as they would match its
   value (equality, substrings, approximate and ordering operators), without
   raising its audit event. A filter given by a remote caller must be parsed
@@ -288,19 +281,9 @@ Unreleased
 
 ### HTTP service
 
-* `get_registered_paths()` reads the servlets under the lock: it is called by
-  request threads for the 404 page in debug mode
-* The requests read a normalized snapshot of the live configuration (body size
-  limit, socket timeout, allowed hosts, trusted proxies, CORS and authentication
-  settings, debug pages, HTTPS flag, case of the paths, session cookie), replaced
-  at once: during an update of the properties, they could read a raw value
-  before the component normalized it
-* `pelix.http.debug` given as a string is read as a boolean: `"false"` from the
-  shell or a configuration file showed the stack traces and the registered paths
-  to the clients
-* An update of `pelix.http.case_sensitive_paths` or `pelix.https` is only
-  applied when the HTTP service starts again, like the port: the keys of the
-  registered servlets depend on the first, the second comes from the certificate
+* Fixed several issues in the live configuration updates of the HTTP services
+* An update of `pelix.http.case_sensitive_paths` or `pelix.https` is applied
+  when the HTTP service starts again, like the port
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform
@@ -384,61 +367,24 @@ Unreleased
   address of its host name, like the basic one. It listened on each address of
   the name (`::1` and `127.0.0.1` for `localhost`), on a different port each,
   and only announced one of them
-* Async HTTP service: once streamed, the writes of a synchronous servlet are
-  queued for the event loop, which sends them while the servlet goes on, up to
-  256 KiB by default (new `pelix.http.write_queue_size` property): the servlet
-  thread no longer waits for each write to be sent, and an update of the size
-  applies to the running server. A write
-  failing in the event loop is reported by the next one, by `flush()` or when
-  the servlet returns
-* Async HTTP service: an asynchronous servlet failing after sending its
-  headers gets its connection cut, instead of an error page written in its
-  body. A connection lost while a servlet answers is logged as a debug line
-* Async HTTP service: the new `pelix.http.executor_size` property sets the
-  number of threads running the synchronous servlets (5 by default, as before),
-  only read when the service starts
-* `AbstractHTTPServletResponse.send_file()` sends a part of a file; the basic
-  HTTP service uses `socket.sendfile()` when the connection allows it, and
-  copies blocks otherwise (TLS, files which aren't regular). The static files
-  servlet sends its files with it. Both HTTP services close the connection
-  when the file is shorter than the announced `Content-Length`
-* Basic HTTP service: a client leaving while its answer is sent is logged as a
-  debug line instead of two tracebacks, also when the write times out or fails
-  on TLS: no "request timeout" page is appended to the body anymore, and the
-  connection is closed
-* Basic HTTP service: the `pelix.http.request_queue_size` property (size of the
-  listen queue) is applied again: it was ignored since 3.2.2. Like the port, an
-  update is only applied when the service starts again
-* `AbstractAsyncHTTPServletResponse.send_file()` sends a part of a file; the
-  async HTTP service uses the `sendfile` system call when the connection allows
-  it, and writes from a thread otherwise (TLS, chunked encoding)
-* Async HTTP service: a service providing both the synchronous and the
-  asynchronous servlet specifications is handled as an asynchronous servlet on
-  the paths of `pelix.http.path` too, its synchronous methods answering the
-  verbs it has no coroutine for. Behavior changes for such existing servlets:
-  `accept_binding()` and `bound_to()` get `http.async=True` on those paths, and
-  a coroutine (`do_async_GET`) takes precedence over the synchronous method of
-  the same verb (`do_GET`). An asynchronous-only servlet with a stray `do_X`
-  method now answers that verb, running it in the executor
-* The static files component is also an asynchronous servlet: on the async HTTP
-  service, it opens the files and sends them from the event loop with
-  `send_file()`, without holding a thread of the service
-* Async HTTP service: `pelix.http.socket_timeout` is applied to the answers of
-  the servlets: a client which stops reading for longer gets its connection
-  cut, and the servlet a `TimeoutError`. Such a client kept a thread of the
-  executor forever, and a few of them stalled all the synchronous servlets.
-  The `send_file()` of the asynchronous servlets sends the file by blocks of
-  1 MiB, each one under the timeout
-* Async HTTP service: the passwords are checked by their own threads, as many
-  as `pelix.http.executor_size`: synchronous servlets taking all the threads
-  of the executor blocked the authentication of every request
-* HTTP services: `set_header()` and `add_header()` raise a `ValueError` for a
-  header name which is not a token (RFC 9110). The basic service wrote a name
-  holding a line break as is, adding headers to the response, and a name with
-  a trailing space (`Content-Length `) went past the checks of both services
-* Basic HTTP service: a servlet failing after sending its headers gets its
-  connection closed, as on the async HTTP service, instead of a second status
-  line and an error page (with the stack trace in debug mode) in its body
+* Async HTTP service: the writes of the synchronous servlets are queued for the
+  event loop (`pelix.http.write_queue_size`), see the async HTTP reference card
+* New `pelix.http.executor_size` property of the async HTTP service
+* `send_file()` on the servlet responses, synchronous and asynchronous, using
+  `sendfile` when possible
+* The basic HTTP service applies `pelix.http.request_queue_size` again
+* **WARNING:** on the async HTTP service, a servlet providing both servlet
+  specifications is asynchronous on all its paths, its coroutines first: see
+  the async HTTP reference card
+* The static files servlet is also an asynchronous servlet, sending its files
+  from the event loop of the async HTTP service
+* Async HTTP service: `pelix.http.socket_timeout` also applies to the answers
+  of the servlets, see the async HTTP reference card
+* Async HTTP service: the passwords are checked in their own threads
+* The HTTP services close the connection of a servlet failing after sending
+  its headers, and log a client leaving as a debug line
+* `set_header()` and `add_header()` raise a `ValueError` for an invalid header
+  name
 
 ### Services
 
