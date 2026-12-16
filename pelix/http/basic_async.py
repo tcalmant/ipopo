@@ -1059,14 +1059,11 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                 infos = await asyncio.get_running_loop().getaddrinfo(host, 0, type=socket.SOCK_STREAM)
                 host = str(infos[0][4][0])
 
-            # Create the site
-            site = aiohttp.web.TCPSite(runner, host, self._port, ssl_context=ssl_context)
-
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
                 self._executor = executor
 
                 # Start the site
-                await site.start()
+                site = await self._start_site(runner, host, ssl_context)
 
                 # Get bound address and port
                 sock = cast(asyncio.Server, site._server).sockets[0]
@@ -1089,6 +1086,36 @@ class AsyncHttpServiceImpl(AbstractHttpService):
             # Anything went wrong, log the error
             self._logger.error("Error running the HTTP server: %s", ex)
             self._start_done_event.raise_exception(ex)
+
+    async def _start_site(
+        self, runner: aiohttp.web.AppRunner, host: str | None, ssl_context: ssl.SSLContext | None
+    ) -> aiohttp.web.TCPSite:
+        """
+        Starts the server site, with the retries of utilities.retry_bind()
+
+        :param runner: The application runner
+        :param host: The address to bind
+        :param ssl_context: The SSL context, if any
+        :return: The started site
+        :raise OSError: The last bind error
+        """
+        for _ in range(utilities.BIND_ATTEMPTS - 1):
+            site = aiohttp.web.TCPSite(runner, host, self._port, ssl_context=ssl_context)
+            try:
+                await site.start()
+                return site
+            except OSError as ex:
+                if not utilities.is_bind_retryable(ex):
+                    raise
+
+                # A failed start leaves the site registered in the runner
+                await site.stop()
+
+            await asyncio.sleep(utilities.BIND_RETRY_DELAY)
+
+        site = aiohttp.web.TCPSite(runner, host, self._port, ssl_context=ssl_context)
+        await site.start()
+        return site
 
     async def _close_websockets(self) -> None:
         """

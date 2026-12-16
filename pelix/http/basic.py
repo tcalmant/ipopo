@@ -664,24 +664,39 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         self.request_queue_size = request_queue_size
 
         # Set up the server, socket, ... but do not bind immediately
+        self._logger = logger
         HTTPServer.__init__(self, server_address, request_handler_class, False)
         self.server_name = server_address[0]
         self.server_port = server_address[1]
+        self._setup_socket()
 
+        # Bind & accept
+        self.server_bind()
+        self.server_activate()
+
+    def _setup_socket(self) -> None:
+        """
+        Sets the options of the server socket which must be set before its bind
+        """
+        utilities.set_reuse_address(self.socket)
         if self.address_family == socket.AF_INET6:
             # Explicitly ask to be accessible both by IPv4 and IPv6
             try:
                 pelix.ipv6utils.set_double_stack(self.socket)
             except AttributeError:
-                if logger is not None:
-                    logger.exception("System misses IPv6 constant")
+                if self._logger is not None:
+                    self._logger.exception("System misses IPv6 constant")
             except OSError:
-                if logger is not None:
-                    logger.exception("Error setting up IPv6 double stack")
+                if self._logger is not None:
+                    self._logger.exception("Error setting up IPv6 double stack")
 
-        # Bind & accept
-        self.server_bind()
-        self.server_activate()
+    def _renew_socket(self) -> None:
+        """
+        Replaces the server socket which failed to bind by a new one
+        """
+        self.socket.close()
+        self.socket = socket.socket(self.address_family, self.socket_type)
+        self._setup_socket()
 
     def server_bind(self) -> None:
         """
@@ -689,8 +704,7 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
 
         See https://ironpython.codeplex.com/workitem/29477
         """
-        utilities.set_reuse_address(self.socket)
-        TCPServer.server_bind(self)
+        utilities.retry_bind(lambda: TCPServer.server_bind(self), self._renew_socket)
         host, port = self.socket.getsockname()[:2]
         self.server_port = port
         try:

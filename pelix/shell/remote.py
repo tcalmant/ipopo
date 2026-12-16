@@ -879,6 +879,13 @@ class ThreadingTCPServerFamily(_ClientLimitMixin, socketserver.ThreadingTCPServe
 
         # Call the super constructor
         socketserver.ThreadingTCPServer.__init__(self, server_address, request_handler_class, False)
+        self._setup_socket()
+
+    def _setup_socket(self) -> None:
+        """
+        Sets the options of the server socket which must be set before its bind
+        """
+        utilities.set_reuse_address(self.socket)
         if self.address_family == socket.AF_INET6:
             # Explicitly ask to be accessible both by IPv4 and IPv6
             try:
@@ -887,6 +894,20 @@ class ThreadingTCPServerFamily(_ClientLimitMixin, socketserver.ThreadingTCPServe
                 _logger.exception("System lacks IPv6 constant")
             except OSError:
                 _logger.exception("Error setting up IPv6 double stack")
+
+    def _renew_socket(self) -> None:
+        """
+        Replaces the server socket which failed to bind by a new one
+        """
+        self.socket.close()
+        self.socket = socket.socket(self.address_family, self.socket_type)
+        self._setup_socket()
+
+    def server_bind(self) -> None:
+        """
+        Binds the server socket, on a new socket for each try (see utilities.retry_bind())
+        """
+        utilities.retry_bind(super().server_bind, self._renew_socket)
 
     def __make_ssl_context(self) -> "ssl.SSLContext | None":
         """
@@ -1223,8 +1244,6 @@ def _create_server(
             max_clients,
             client_auth,
         )
-        # Reuse or reserve the address, see set_reuse_address()
-        utilities.set_reuse_address(server.socket)
         name = f"RemoteShell-{port}"
 
     server.daemon_threads = True

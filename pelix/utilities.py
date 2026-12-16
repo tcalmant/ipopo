@@ -34,6 +34,7 @@ import logging
 import socket
 import sys
 import threading
+import time
 import traceback
 from collections.abc import Callable, Generator, Iterable, Iterator
 from types import TracebackType
@@ -81,6 +82,7 @@ __all__ = [
     "get_log_level",
     "get_method_arguments",
     "get_remote_method",
+    "is_bind_retryable",
     "is_bytes",
     "is_lock",
     "is_string",
@@ -88,6 +90,7 @@ __all__ = [
     "remove_all_occurrences",
     "remove_duplicates",
     "remove_listener",
+    "retry_bind",
     "set_reuse_address",
     "str2bool",
     "to_bytes",
@@ -912,7 +915,8 @@ def set_reuse_address(sock: socket.socket) -> None:
     ``SO_EXCLUSIVEADDRUSE`` instead. There, a new server can't bind the port while a
     connection accepted by the previous one is still active (being closed, with data
     not yet acknowledged by its peer): binding it again right after a stop can then
-    fail with ``WSAEADDRINUSE``. See "SO_EXCLUSIVEADDRUSE socket option",
+    fail with ``WSAEADDRINUSE``, which retry_bind() tries again for a short while. See
+    "SO_EXCLUSIVEADDRUSE socket option",
     https://learn.microsoft.com/windows/win32/winsock/so-exclusiveaddruse
 
     :param sock: A socket, not yet bound
@@ -921,3 +925,58 @@ def set_reuse_address(sock: socket.socket) -> None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     else:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+
+BIND_ATTEMPTS = 5
+""" Number of tries of a server bind refused with ``WSAEADDRINUSE``, see retry_bind() """
+
+BIND_RETRY_DELAY = 0.5
+""" Seconds between two tries of a server bind """
+
+# CPython keeps the Winsock error codes as errno values (PC/errmap.h) and no POSIX
+# errno has this value: other platforms never retry
+_WSAEADDRINUSE = 10048
+
+
+def is_bind_retryable(error: OSError) -> bool:
+    """
+    Tells if a server bind can be tried again after the given error: only
+    ``WSAEADDRINUSE`` on Windows, which refuses the port of a server just stopped
+    while its connections are still active (see set_reuse_address())
+
+    :param error: The error raised by the bind
+    :return: True if the bind can be tried again
+    """
+    return error.errno == _WSAEADDRINUSE
+
+
+def retry_bind(bind: Callable[[], Any], renew: Callable[[], Any]) -> None:
+    """
+    Calls the given bind method, up to ``BIND_ATTEMPTS`` times while it fails with
+    ``WSAEADDRINUSE``, waiting ``BIND_RETRY_DELAY`` seconds between two tries. Each
+    new try binds a new socket, given by the renew method: no documentation says
+    that a socket can be bound again after a failed bind.
+
+    This lets a server restart on the port it just released on Windows, once the
+    connections it accepted end their close. It doesn't cover the longer blocks: a
+    peer which never acknowledges the close, or a connection left in TIME_WAIT
+    (``TcpTimedWaitDelay``, 120 seconds by default). On other platforms, the error
+    never happens and the bind is done once.
+
+    :param bind: The method binding the server socket
+    :param renew: The method closing the server socket and replacing it by a new
+        one, with the same options
+    :raise OSError: The last bind error
+    """
+    for _ in range(BIND_ATTEMPTS - 1):
+        try:
+            bind()
+            return
+        except OSError as ex:
+            if not is_bind_retryable(ex):
+                raise
+
+        renew()
+        time.sleep(BIND_RETRY_DELAY)
+
+    bind()
