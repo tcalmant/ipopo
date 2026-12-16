@@ -281,6 +281,7 @@ Unreleased
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform
+* Fixed several issues in the start and stop of the HTTP services
 * HTTP sessions and login, for browsers: with `pelix.http.session.enabled`, a
   servlet gets the `HttpSession` of its request with `get_session(create)`, and
   calls `login(user, password)` and `logout()`. The password goes through
@@ -360,6 +361,8 @@ Unreleased
   address of its host name, like the basic one. It listened on each address of
   the name (`::1` and `127.0.0.1` for `localhost`), on a different port each,
   and only announced one of them
+* The basic HTTP service answers 503 to the requests received while it stops,
+  waits up to 5 seconds for the running ones, and can be stopped by a servlet
 
 ### Services
 
