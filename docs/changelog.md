@@ -684,6 +684,8 @@ Unreleased
 * Fixed the mDNS discovery between frameworks of a Windows host: the browsers
   ask for multicast answers there, as Windows gives a unicast answer to a single
   one of the sockets sharing the mDNS port
+* The multicast discovery reads datagrams of any size, and keeps reading after a
+  reception error
 
 ### Misc
 
