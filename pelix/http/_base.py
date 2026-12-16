@@ -163,13 +163,19 @@ def normalize_max_body_size(value: Any) -> int | None:
     """
     Normalizes the value of a ``pelix.http.max_body_size`` configuration
 
-    :param value: The raw value of the configuration
+    :param value: The raw value of the configuration, None if already
+                  normalized as "no limit"
     :return: A size in bytes, or None if there is no limit
+    :raise ValueError: The value is not a number
     """
+    if value is None:
+        return None
+
     try:
         size = int(value)
-    except (TypeError, ValueError):
-        return None
+    except (TypeError, ValueError, OverflowError) as ex:
+        # Fail closed: a typo must not remove the limit
+        raise ValueError(f"Invalid body size: {value!r}") from ex
 
     # A non-positive value removes the limit
     return size if size > 0 else None
@@ -780,7 +786,12 @@ class AbstractHttpService(http.HTTPService):
         and authentication. They can change while the server runs.
         """
         # Normalize the resource limits: a non-positive value removes the limit
-        self._max_body_size = normalize_max_body_size(self._max_body_size)
+        try:
+            self._max_body_size = normalize_max_body_size(self._max_body_size)
+        except ValueError:
+            # Fail closed, as for the timeout
+            self.log(logging.WARNING, "Invalid maximum body size %r: using 1 MiB", self._max_body_size)
+            self._max_body_size = 1024 * 1024
 
         # None: already normalized as "no timeout" by a previous validation
         if self._socket_timeout is not None:
@@ -869,9 +880,20 @@ class AbstractHttpService(http.HTTPService):
         :return: A size in bytes or None
         """
         try:
-            return normalize_max_body_size(parameters[http.HTTP_MAX_BODY_SIZE])
+            value = parameters[http.HTTP_MAX_BODY_SIZE]
         except KeyError:
             # The servlet doesn't override the configuration of the service
+            return self._live.max_body_size
+
+        try:
+            return normalize_max_body_size(value)
+        except ValueError:
+            # Fail closed: the limit of the service applies
+            self._warn_once(
+                f"{http.HTTP_MAX_BODY_SIZE}={value!r}",
+                "Invalid maximum body size %r of a servlet: using the one of the service",
+                value,
+            )
             return self._live.max_body_size
 
     def resolve_cors(

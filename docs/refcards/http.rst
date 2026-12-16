@@ -40,7 +40,7 @@ pelix.http.max_body_size        1048576   Maximum size, in bytes, of the body of
                                           request. A request with a bigger body is
                                           answered with a 413 error code. A value
                                           lesser than or equal to 0 removes the
-                                          limit
+                                          limit, an invalid one gives the default
 pelix.http.socket_timeout       60        Timeout, in seconds, of the sockets
                                           handling the requests. A client which
                                           takes longer to send its request gets a
@@ -635,7 +635,8 @@ the requests it will be given, with the following entries:
   request handled by this servlet. It overrides the property of the same name
   of the HTTP service, in both directions: a servlet can accept bodies bigger
   than the other ones, which is useful to carry RPC payloads, or restrict
-  itself to smaller ones. A value lesser than or equal to 0 removes the limit.
+  itself to smaller ones. A value lesser than or equal to 0 removes the limit,
+  an invalid one gives the limit of the HTTP service.
 * ``pelix.http.cors.origins`` and the other ``pelix.http.cors.*`` entries: the
   CORS policy of the servlet, which replaces the one of the CORS handler
   service (see :ref:`http_cors`).

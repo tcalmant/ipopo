@@ -335,6 +335,39 @@ class HostTest(unittest.TestCase):
                     service._normalize_configuration()
                 self.assertEqual(service.get_socket_timeout(), expected)
 
+    def test_max_body_size(self) -> None:
+        default = 1024 * 1024
+        for value, expected in (
+            (None, None),
+            ("1Mo", default),
+            ("1e6", default),
+            ([1], default),
+            (float("inf"), default),
+            ("2048", 2048),
+            (0, None),
+            (-1, None),
+        ):
+            with self.subTest(value=value):
+                service = HttpServiceImpl()
+                service._max_body_size = value  # type: ignore[assignment]
+                if expected == default:
+                    # An invalid value must not remove the limit
+                    with self.assertLogs("pelix.http._base", "WARNING"):
+                        service._normalize_configuration()
+                else:
+                    service._normalize_configuration()
+                self.assertEqual(service.get_max_body_size(), expected)
+
+                # Nor the one of a servlet: the limit of the service applies
+                service._max_body_size = 100
+                service._normalize_live_configuration()
+                parameters = {http.HTTP_MAX_BODY_SIZE: value}
+                if expected == default:
+                    with self.assertLogs("pelix.http._base", "WARNING"):
+                        self.assertEqual(service.resolve_max_body_size(parameters), 100)
+                else:
+                    self.assertEqual(service.resolve_max_body_size(parameters), expected)
+
 
 class ProxyTest(unittest.TestCase):
     """

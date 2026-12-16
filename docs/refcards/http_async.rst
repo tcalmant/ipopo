@@ -35,7 +35,7 @@ pelix.http.max_body_size        1048576   Maximum size, in bytes, of the body of
                                           request. A request with a bigger body is
                                           answered with a 413 error code. A value
                                           lesser than or equal to 0 removes the
-                                          limit
+                                          limit, an invalid one gives the default
 pelix.http.socket_timeout       60        Seconds a client can stop reading the
                                           answer of a servlet before its
                                           connection is cut, freeing the thread of

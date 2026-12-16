@@ -385,6 +385,7 @@ Unreleased
   its headers, and log a client leaving as a debug line
 * `set_header()` and `add_header()` raise a `ValueError` for an invalid header
   name
+* An invalid `pelix.http.max_body_size` gives the default limit, with a warning
 
 ### Services
 

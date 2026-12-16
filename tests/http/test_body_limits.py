@@ -543,8 +543,8 @@ class PerServletLimitsTest(unittest.TestCase):
 
     def test_invalid_servlet_limit(self) -> None:
         """
-        An unusable value given by a servlet removes the limit, like it does
-        for the HTTP service
+        An unusable value given by a servlet gives the limit of the HTTP service:
+        a typo must not remove it
         """
         servlet = EchoServlet()
         self.context.register_service(
@@ -554,8 +554,8 @@ class PerServletLimitsTest(unittest.TestCase):
         )
 
         status, _ = self.post("/invalid", 1000)
-        self.assertIn(b"200", status)
-        self.assertEqual([len(body) for body in servlet.bodies], [1000])
+        self.assertIn(b"413", status)
+        self.assertEqual(servlet.bodies, [])
 
 
 @unittest.skipIf(importlib.util.find_spec("aiohttp") is None, "aiohttp library not available")
