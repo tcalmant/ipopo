@@ -389,6 +389,8 @@ Unreleased
   value gives the default or keeps the previous one, with a warning
 * The basic HTTP service only dispatches the upper-case request methods, and
   answers 501 to the others
+* Async HTTP service: at most `pelix.http.executor_size` minus one synchronous
+  servlets stream at once, the next one gets a 503 error with `Retry-After`
 
 ### Services
 

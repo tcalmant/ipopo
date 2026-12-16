@@ -489,6 +489,37 @@ class StreamedSyncResponseTest(unittest.TestCase):
             time.sleep(0.5)
         self.assertLess(servlet.written, FloodServlet.SIZE)
 
+    def test_slow_clients(self) -> None:
+        """
+        Tests that streamed responses to slow clients leave a thread to the
+        other synchronous servlets: the one too many is refused, until the
+        others end
+        """
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                self.servlet.release.clear()
+                connections = []
+                for _ in range(5):
+                    conn = httplib.HTTPConnection(DEFAULT_HOST, self.port, timeout=5)
+                    self.addCleanup(conn.close)
+                    conn.request("GET", "/stream?mode=block")
+                    connections.append(conn)
+                responses = [conn.getresponse() for conn in connections]
+
+                # Answered while the streaming servlets still wait for their clients
+                conn = httplib.HTTPConnection(DEFAULT_HOST, self.port, timeout=3)
+                self.addCleanup(conn.close)
+                conn.request("GET", "/stream?mode=small")
+                self.assertEqual(conn.getresponse().read(), b"small")
+                self.assertEqual(sorted(response.status for response in responses), [200] * 4 + [503])
+                refused = next(response for response in responses if response.status == 503)
+                self.assertEqual(refused.getheader("retry-after"), "5")
+
+                self.servlet.release.set()
+                for response in responses:
+                    if response.status == 200:
+                        self.assertEqual(len(response.read()), 3 * len(BLOCK))
+
     def test_client_stalled(self) -> None:
         """
         Tests that a client which stops reading gets its connection cut after the

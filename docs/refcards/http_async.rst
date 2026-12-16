@@ -53,8 +53,11 @@ pelix.http.case_sensitive_paths True      If set, servlet paths are matched
 pelix.http.executor_size        5         Number of threads running the
                                           synchronous servlets: it bounds the
                                           synchronous servlets handling a request
-                                          at once. As many threads check the
-                                          passwords, apart from them
+                                          at once, and one less of them can
+                                          stream their response at once (one if
+                                          there is a single thread). As many
+                                          threads check the passwords, apart from
+                                          them
 pelix.http.write_queue_size     262144    Bytes a synchronous servlet streaming
                                           its response can write ahead of the
                                           event loop before waiting for it: it
@@ -152,7 +155,11 @@ to read: the memory held for a slow client stays bounded. While the queue isn't
 empty, the client must read a whole queue within ``pelix.http.socket_timeout``,
 or its connection is cut and the servlet gets a
 ``TimeoutError``: a client reading a few bytes at a time would otherwise hold a
-thread of the executor. A write failing in the
+thread of the executor. As a streamed response holds its thread until the client
+read it, at most ``pelix.http.executor_size`` minus one responses are streamed at
+once, which leaves a thread to the other requests: the write starting one more
+raises an ``OSError`` and the client gets a 503 error code with a
+``Retry-After: 5`` header, even if the servlet catches it. A write failing in the
 event loop, because the client left, is reported (as a ``ConnectionAbortedError``)
 by the next write, by
 ``flush()``, which waits for the queue to be sent, or when the servlet returns.

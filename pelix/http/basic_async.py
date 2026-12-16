@@ -123,6 +123,12 @@ _WS_CLOSE_TIMEOUT = 2.0
 _DEFAULT_EXECUTOR_SIZE = 5
 """ Threads running the synchronous servlets, by default """
 
+_STREAM_RETRY_AFTER = "5"
+"""
+Seconds the client of a refused streamed response should wait (RFC 9110, 10.2.3):
+a slot frees whenever another response ends, which can't be foreseen
+"""
+
 _SENDFILE_BLOCK_SIZE = 1024 * 1024
 """
 Bytes sent by each sendfile call of an asynchronous servlet, which must leave
@@ -271,6 +277,13 @@ class _WriteTimeoutError(TimeoutError, ConnectionError):
     """
 
 
+class _StreamLimitError(OSError):
+    """
+    Each synchronous servlet streaming its response holds a thread until its
+    client read it: the one too many is refused, so that the others get a thread
+    """
+
+
 def _cut_connection(request: aiohttp.web.Request) -> None:
     """
     Closes the connection of a request at once, in the event loop
@@ -307,6 +320,7 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         loop: asyncio.AbstractEventLoop,
         queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE,
         timeout: float | None = None,
+        streams: threading.BoundedSemaphore | None = None,
     ) -> None:
         """
         Sets up the response helper
@@ -316,8 +330,11 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         :param queue_size: Bytes the servlet can write ahead of the event loop
         :param timeout: Seconds the client can stop reading before its connection
                         is cut, None to wait forever
+        :param streams: Slots of the responses streamed at once, None for no limit
         """
         self._request = request
+        self._streams = streams
+        self.refused = False
         self._queue_size = queue_size
         self._timeout = timeout
         self._loop = loop
@@ -355,6 +372,9 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         Called in the event loop, which owns the drain task.
         """
         self._ended.set()
+        if self._stream is not None and self._streams is not None:
+            self._streams.release()
+            self._streams = None
         if self._drain_task is not None and not self._drain_task.done():
             # The servlet failed with writes still queued: nobody waits for them
             self._drain_task.cancel()
@@ -476,6 +496,10 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
             self.end_headers()
 
         if self._stream is None:
+            # Waiting for a slot would hold the very thread the limit keeps free
+            if self.refused or (self._streams is not None and not self._streams.acquire(blocking=False)):
+                self.refused = True
+                raise _StreamLimitError("Too many responses are already streamed")
             self._stream = aiohttp.web.StreamResponse(
                 status=self._code, reason=self._message, headers=self._headers
             )
@@ -1221,6 +1245,8 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         # Its own threads: servlets waiting for slow clients mustn't hold the logins back
         self._auth_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._executor_size: int = _DEFAULT_EXECUTOR_SIZE
+        # Streamed synchronous responses, see validate()
+        self._streams = threading.BoundedSemaphore(_DEFAULT_EXECUTOR_SIZE - 1)
         self._write_queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE
         # Normalized size read by the requests, see _normalize_live_configuration
         self._live_write_queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE
@@ -1263,6 +1289,9 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         if self._executor_size <= 0:
             self.log(logging.WARNING, "Invalid executor size: using %d threads", _DEFAULT_EXECUTOR_SIZE)
             self._executor_size = _DEFAULT_EXECUTOR_SIZE
+        # A streamed response holds its thread as long as its client reads:
+        # keep one for the other requests, unless there is only one
+        self._streams = threading.BoundedSemaphore(max(1, self._executor_size - 1))
 
         self.log(
             logging.INFO,
@@ -1617,7 +1646,11 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                                 request, path, prefix, content, remote, sessions
                             )
                             servlet_response = _SyncHTTPServletResponse(
-                                request, self._loop, self._live_write_queue_size, self.get_socket_timeout()
+                                request,
+                                self._loop,
+                                self._live_write_queue_size,
+                                self.get_socket_timeout(),
+                                self._streams,
                             )
 
                             # Copy the context here: unlike asyncio.to_thread, run_in_executor does not carry it
@@ -1635,11 +1668,27 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                                     ),
                                 )
                             except Exception as ex:
-                                if not servlet_response.streamed:
+                                if servlet_response.refused:
+                                    # Answered below, even if the servlet caught the refusal
+                                    pass
+                                elif not servlet_response.streamed:
                                     raise
-                                self.__response_started(request, path, ex)
+                                else:
+                                    self.__response_started(request, path, ex)
                             finally:
                                 servlet_response.end()
+                            if servlet_response.refused:
+                                self.log(
+                                    logging.WARNING,
+                                    "Refused a streamed response on %s: too many are already streamed",
+                                    path,
+                                )
+                                return aiohttp.web.Response(
+                                    status=503,
+                                    text="<html><body><h1>Service Unavailable</h1></body></html>",
+                                    content_type="text/html",
+                                    headers={aiohttp.hdrs.RETRY_AFTER: _STREAM_RETRY_AFTER},
+                                )
                             return servlet_response.to_aiohttp_response()
 
                         case http.ServletType.WEBSOCKET if isinstance(servlet, http.WebSocketHandler):
