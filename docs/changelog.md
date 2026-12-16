@@ -623,6 +623,8 @@ Unreleased
   raised a `NameError`
 * Fixed the timeouts and the stop of the remote shell over TLS
 * Fixed several issues in the registry of the shell commands
+* `ipopo.instance` shows the errors of a component only to a trusted session
+  or with the `pelix.shell.debug` permission, see the shell reference card
 
 ### Remote
 
