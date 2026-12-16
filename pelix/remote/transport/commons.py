@@ -181,27 +181,24 @@ class AbstractRpcServiceExporter(pelix.remote.RemoteServiceExportProvider):
         """
         Called by the servlet: calls the method of an exported service
         """
-        # Get the best matching name
+        # Get the best matching name, while no (un)export changes the endpoints (not during the call)
         matching = None
         len_found = 0
-        for name in self.__endpoints:
-            if len(name) > len_found and method.startswith(name + "."):
-                # Better matching end point name (longer that previous one)
-                matching = name
-                len_found = len(matching)
+        with self.__lock:
+            for name in self.__endpoints:
+                if len(name) > len_found and method.startswith(name + "."):
+                    # Better matching end point name (longer that previous one)
+                    matching = name
+                    len_found = len(matching)
 
-        if matching is None:
+            endpoint = self.__endpoints.get(matching) if matching is not None else None
+
+        if matching is None or endpoint is None:
             # No end point name match
             raise RemoteServiceError(f"No end point found for: {method}")
 
         # Extract the method name. (+1 for the trailing dot)
         method_name = method[len_found + 1 :]
-
-        # Get the service
-        try:
-            endpoint = self.__endpoints[matching]
-        except KeyError:
-            raise RemoteServiceError(f"Unknown endpoint: {matching}")
 
         assert self._context is not None
         reference = endpoint.reference

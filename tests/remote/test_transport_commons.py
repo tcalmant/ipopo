@@ -571,6 +571,53 @@ class AbstractCommonExporterTest(unittest.TestCase):
         # Unregister the second service
         svc_reg_2.unregister()
 
+    def testExportDispatchConcurrent(self) -> None:
+        """
+        Calls must not fail while other services are exported or unexported
+        """
+        exporter = self._install_exporter()
+        context = self.framework.get_bundle_context()
+        service = DummyService()
+        svc_reg = context.register_service(
+            "sample.spec", service, {pelix.remote.PROP_EXPORTED_INTERFACES: "*"}
+        )
+        endpoint = self.dispatcher.get_endpoints()[0]
+        method_name = f"{endpoint.name}.call_me"
+
+        # Mimic many (un)exports, under the lock as export_service() and unexport_service() do
+        lock = exporter._AbstractRpcServiceExporter__lock  # type: ignore
+        endpoints = exporter._AbstractRpcServiceExporter__endpoints  # type: ignore
+        stop = threading.Event()
+        errors: list[Exception] = []
+
+        def churn() -> None:
+            while not stop.is_set():
+                for i in range(20):
+                    with lock:
+                        endpoints[f"other-{i}"] = endpoint
+                for i in range(20):
+                    with lock:
+                        del endpoints[f"other-{i}"]
+
+        def call() -> None:
+            while not stop.is_set():
+                try:
+                    exporter.dispatch(method_name, [])
+                except Exception as ex:  # noqa: BLE001
+                    errors.append(ex)
+                    stop.set()
+
+        threads = [threading.Thread(target=churn)] + [threading.Thread(target=call) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        stop.wait(2)
+        stop.set()
+        for thread in threads:
+            thread.join()
+
+        self.assertListEqual(errors, [])
+        svc_reg.unregister()
+
 
 # ------------------------------------------------------------------------------
 

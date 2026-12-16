@@ -686,6 +686,8 @@ Unreleased
   one of the sockets sharing the mDNS port
 * The multicast discovery reads datagrams of any size, and keeps reading after a
   reception error
+* Fixed several issues in the locks of the exporters and of the imported
+  endpoints registry
 
 ### Misc
 
