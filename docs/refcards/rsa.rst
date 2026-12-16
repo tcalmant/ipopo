@@ -63,6 +63,22 @@ the attributes which aren't callable.
    The name given by the caller was previously passed to ``getattr()`` without
    any check, letting a caller reach any member of the service.
 
+The calls to the services exported by the XML-RPC provider are also checked as
+described in :ref:`remote_services_security`: they need the permission given by
+the ``pelix.remote.permission`` property of the service, or
+``pelix.remote.call:<endpoint.id>`` when the HTTP service can be reached from
+other hosts, and only the members of an exported ``Protocol`` specification
+can be called. The permission is read from the current properties of the
+service only, so that a change after the export applies to the next calls: a
+``pelix.remote.permission`` given in the export properties is ignored. The
+``endpoint.id`` of an export is generated when it is
+created: to write a policy, prefer setting ``pelix.remote.permission`` on the
+service, or grant ``pelix.remote.call`` without resource.
+
+.. versionchanged:: 3.3.0
+   The calls to the services exported by the XML-RPC provider are checked as
+   in Pelix Remote Services, and run as the authenticated caller.
+
 Providers included with Pelix/iPOPO
 ===================================
 

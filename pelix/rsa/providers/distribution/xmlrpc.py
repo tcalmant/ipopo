@@ -25,6 +25,7 @@ XmlRpc-on-HttpService-based Export and Import Distribution Providers
     limitations under the License.
 """
 
+import contextvars
 import logging
 import uuid
 import xmlrpc.client as xmlrpclib
@@ -53,6 +54,7 @@ from pelix.ipopo.decorators import (
     Requires,
     ValidateComponent,
 )
+from pelix.remote import security
 from pelix.remote.transport.commons import get_client_limits
 from pelix.remote.transport.xmlrpc_client import make_client_transport
 from pelix.rsa import prop_dot_suffix
@@ -67,6 +69,7 @@ from pelix.rsa.providers.distribution import (
     ImportContainer,
     ImportDistributionProvider,
 )
+from pelix.security import SecurityError
 from pelix.utilities import check_xml_no_doctype
 
 # ------------------------------------------------------------------------------
@@ -144,6 +147,9 @@ class ServerDispatcher(SimpleXMLRPCDispatcher, Servlet):
     def _dispatch(self, method: str | None, params: Any) -> Any:
         try:
             return self._dispatch_call(method, params)
+        except SecurityError as ex:
+            # An expected answer, not an internal error
+            raise xmlrpclib.Fault(1, security.refusal_message(ex)) from None
         except Exception:
             # The stdlib would send the error message: only the log gets the details
             error_id = uuid.uuid4().hex
@@ -158,7 +164,9 @@ class ServerDispatcher(SimpleXMLRPCDispatcher, Servlet):
             raise ValueError("Invalid method=" + method + ".  Must be of form <objectid>.<methodname>")
         # and call _dispatch_func/3
         if self._executor:
+            # The call must run as the caller, whose subject is in the context of this thread
             return self._executor.submit(
+                contextvars.copy_context().run,
                 self._dispatch_func,
                 obj_method_list[0],
                 obj_method_list[1],
@@ -184,6 +192,12 @@ class XmlRpcExportContainer(ExportContainer):
 
     def _get_distribution_provider(self) -> "XmlRpcExportDistributionProvider":
         return cast(XmlRpcExportDistributionProvider, super()._get_distribution_provider())
+
+    def _is_local_only(self) -> bool:
+        """
+        Tells if the HTTP service can only be reached from the local host
+        """
+        return security.is_loopback_host(self._get_distribution_provider()._httpservice.get_access()[0])
 
     @ValidateComponent(ARG_BUNDLE_CONTEXT, ARG_PROPERTIES)
     def _validate_component(self, bundle_context: BundleContext, container_props: dict[str, Any]) -> None:

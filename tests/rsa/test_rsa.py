@@ -8,18 +8,32 @@ Tests the RSA basic methods
 
 import tempfile
 import unittest
-from typing import cast
+import xmlrpc.client as xmlrpclib
+from typing import Any, cast
 
 import pelix.constants
 import pelix.framework
 import pelix.rsa.remoteserviceadmin as rsa
 from pelix.ipopo.constants import use_ipopo
+from pelix.remote import security
 from pelix.rsa.edef import EDEFReader, EDEFWriter
 
 # ------------------------------------------------------------------------------
 
 __version_info__ = (3, 3, 0)
 __version__ = ".".join(str(x) for x in __version_info__)
+
+# ------------------------------------------------------------------------------
+
+
+class HelloService:
+    """
+    Exported service
+    """
+
+    def hello(self) -> str:
+        return "hello"
+
 
 # ------------------------------------------------------------------------------
 
@@ -187,6 +201,65 @@ class RSABasicFeatures(unittest.TestCase):
                     break
         else:
             self.fail("No imported service")
+
+    def _export_hello(self, address: str, properties: dict[str, Any]) -> Any:
+        """
+        Exports a HelloService with XML-RPC, on an HTTP service bound to the given address
+
+        :return: The service registration and the export endpoint description
+        """
+        context = self.framework.get_bundle_context()
+        context.install_bundle("pelix.http.basic").start()
+        with use_ipopo(context) as ipopo:
+            ipopo.instantiate(
+                "pelix.http.service.basic.factory",
+                "http-server",
+                {"pelix.http.address": address, "pelix.http.port": 0},
+            )
+        self.framework.add_property("ecf.xmlrpc.server.hostname", "127.0.0.1")
+        context.install_bundle("pelix.rsa.providers.distribution.xmlrpc").start()
+
+        svc_reg = context.register_service("test.hello", HelloService(), properties)
+        export_reg = self.rsa.export_service(
+            svc_reg.get_reference(),
+            {rsa.SERVICE_EXPORTED_INTERFACES: "*", rsa.SERVICE_EXPORTED_CONFIGS: "ecf.xmlrpc.server"},
+        )[0]
+        self.assertIsNone(export_reg.get_exception())
+        return svc_reg, export_reg.get_description()
+
+    def _check_anonymous_calls(self, address: str, steps: tuple[tuple[str | None, bool], ...]) -> None:
+        """
+        Checks anonymous XML-RPC calls while changing the pelix.remote.permission of the
+        exported service after the export
+
+        :param address: Binding address of the HTTP service
+        :param steps: (permission to set, or None to keep, call allowed) tuples
+        """
+        svc_reg, ed = self._export_hello(address, {})
+        (_, url), rs_id = ed.get_remoteservice_id()
+        for permission, allowed in steps:
+            with self.subTest(permission=permission):
+                if permission is not None:
+                    svc_reg.set_properties({security.PROP_PERMISSION: permission})
+                method = getattr(xmlrpclib.ServerProxy(url), f"{rs_id}.hello")
+                if allowed:
+                    self.assertEqual(method(), "hello")
+                else:
+                    with self.assertRaisesRegex(xmlrpclib.Fault, "Authentication required"):
+                        method()
+
+    def test_call_authorization_loopback(self):
+        """
+        Without permission, a service exported on a loopback HTTP service can be called by anybody
+        """
+        self._check_anonymous_calls("127.0.0.1", ((None, True), ("admin.only", False), ("*", True)))
+
+    def test_call_authorization_any_address(self):
+        """
+        Without permission, a service exported on an HTTP service reachable from other hosts
+        needs an authenticated caller
+        """
+        self._check_anonymous_calls("0.0.0.0", ((None, False), ("*", True), ("admin.only", False)))
 
     def test_export_import_update(self):
         """
