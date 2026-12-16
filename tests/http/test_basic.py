@@ -1011,6 +1011,24 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
 
         self.assertEqual(b"", idle.recv(1))
 
+    def test_pipelined_request_is_served(self) -> None:
+        """
+        A request received with the previous one is served at once: waiting
+        for the connection would not see it
+        """
+        self.start()
+        request = f"GET /test?keep=1 HTTP/1.1\r\nHost: {DEFAULT_HOST}\r\n\r\n".encode()
+        sock = self.connect()
+        sock.sendall(request * 2)
+
+        data = b""
+        while data.count(b"done") < 2:
+            chunk = sock.recv(4096)
+            self.assertTrue(chunk, "The connection was closed before the second response")
+            data += chunk
+
+        self.assertEqual(2, data.count(b"HTTP/1.0 200"))
+
     def test_keep_alive_does_not_delay_the_stop(self) -> None:
         """
         A request running when the idle connections are cut, which answers in
@@ -1101,6 +1119,22 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
         self.serve(port)
         self.assertEqual(self.port, port)
         self.assertEqual(200, get_http_code(port, DEFAULT_HOST, "/other"))
+
+
+class BasicHTTPServiceWakeStopTest(BasicHTTPServiceStopTest):
+    """
+    The stop tests, with the wake-up socket the handlers also wait on under
+    Windows
+    """
+
+    def setUp(self) -> None:
+        """
+        Forces the wake-up socket
+        """
+        super().setUp()
+        patcher = mock.patch.object(self.basic, "_WAKE_IDLE", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
 
 # ------------------------------------------------------------------------------

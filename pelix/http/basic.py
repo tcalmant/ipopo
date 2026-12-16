@@ -28,9 +28,12 @@ Python library.
     limitations under the License.
 """
 
+import io
 import logging
+import select
 import socket
 import ssl
+import sys
 import threading
 import traceback
 import urllib.parse
@@ -85,6 +88,12 @@ __all__ = ["DEFAULT_BIND_ADDRESS", "HTTP_SERVICE_EXTRA", "LOCALHOST_ADDRESS", "H
 # Seconds given to the requests being handled to end when the server stops,
 # before their connections are cut
 _STOP_GRACE = 5.0
+
+# Shutting a connection down does not wake a thread waiting for it to be
+# readable on Windows: select() only reports what comes from the peer, see
+# https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-select
+# The handlers then also wait on a socket the stop of the server writes to
+_WAKE_IDLE = sys.platform == "win32"
 
 # ------------------------------------------------------------------------------
 
@@ -363,6 +372,17 @@ class _RequestHandler(BaseHTTPRequestHandler):
         Waits for a request line, then handles the request
         """
         self.idle = True
+        try:
+            ready = self._wait_request()
+        except TimeoutError as ex:
+            # As the parent class does
+            self.log_error("Request timed out: %r", ex)
+            ready = False
+
+        if not ready:
+            self.close_connection = True
+            return
+
         super().handle_one_request()
 
         # Idle again before the flag is read, so that the stop either cuts
@@ -393,6 +413,54 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         return True
 
+    def _wait_client(self) -> bool:
+        """
+        Waits for the client to send something, or for the server to stop,
+        when the stop can't wake a thread waiting on the connection itself
+
+        :return: False if the server stops
+        :raise TimeoutError: Nothing came within the socket timeout
+        """
+        wake = getattr(self.server, "wake_socket", None)
+        if wake is None:
+            return True
+
+        if getattr(self.server, "stopping", False):
+            return False
+
+        readable, _, _ = select.select([self.connection, wake], [], [], self.connection.gettimeout())
+        if not readable:
+            raise TimeoutError("timed out")
+
+        return wake not in readable
+
+    def _wait_request(self) -> bool:
+        """
+        Waits for the next request, unless it has already been received with
+        the previous one
+
+        :return: False if the server stops
+        :raise TimeoutError: Nothing came within the socket timeout
+        """
+        if getattr(self.server, "wake_socket", None) is None:
+            return True
+
+        # Look into the buffers without blocking: select() can't see them
+        timeout = self.connection.gettimeout()
+        self.connection.settimeout(0)
+        try:
+            # StreamRequestHandler buffers the reads: rbufsize is -1
+            buffered = cast(io.BufferedReader, self.rfile).peek(1)
+        except (BlockingIOError, ssl.SSLWantReadError):
+            buffered = b""
+        except OSError:
+            # Let the read of the request line handle the error
+            return True
+        finally:
+            self.connection.settimeout(timeout)
+
+        return bool(buffered) or self._wait_client()
+
     def handle(self) -> None:
         """
         Does the TLS handshake, under the socket timeout, before handling the
@@ -400,6 +468,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
         """
         if isinstance(self.connection, ssl.SSLSocket):
             try:
+                if not self._wait_client():
+                    return
+
                 self.connection.do_handshake()
             except OSError as ex:
                 self._service.log(
@@ -715,6 +786,12 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         self._handlers: dict[BaseHTTPRequestHandler, threading.Thread] = {}
         self._handlers_changed = threading.Condition()
 
+        # The stop writes to the second socket to wake the idle handlers
+        self.wake_socket: socket.socket | None = None
+        self._wake_sender: socket.socket | None = None
+        if _WAKE_IDLE:
+            self.wake_socket, self._wake_sender = socket.socketpair()
+
         # Determine the address family
         addr_info = socket.getaddrinfo(server_address[0], server_address[1], 0, 0, socket.SOL_TCP)
 
@@ -771,6 +848,9 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         which stops the server would join itself. See wait_handlers()
         """
         HTTPServer.server_close(self)
+        for sock in (self.wake_socket, self._wake_sender):
+            if sock is not None:
+                sock.close()
 
     def track(self, handler: BaseHTTPRequestHandler) -> None:
         """
@@ -817,6 +897,10 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         for handler in self._other_handlers():
             if getattr(handler, "idle", False):
                 self._cut(handler)
+
+        if self._wake_sender is not None:
+            # Never read: it stays readable for the handlers to come
+            self._wake_sender.send(b"\0")
 
     def wait_handlers(self, timeout: float) -> int:
         """

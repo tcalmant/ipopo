@@ -199,6 +199,16 @@ class BasicHTTPSTest(unittest.TestCase):
         if self.http_factory != http.FACTORY_HTTP_BASIC:
             self.skipTest("Only the basic HTTP service cuts the idle connections")
 
+        # The wake-up socket used on Windows is also tested on the other platforms
+        for wake in {self.http_module._WAKE_IDLE, True}:
+            with self.subTest(wake=wake), mock.patch.object(self.http_module, "_WAKE_IDLE", wake):
+                self.check_idle_client_stop()
+
+    def check_idle_client_stop(self) -> None:
+        """
+        Stops the server while a client which never starts the TLS handshake
+        is connected
+        """
         srv = self.instantiate_server(cert_file="server.crt", key_file="server.key")
         port = srv.get_access()[1]
         stopper = threading.Thread(target=self.kill_server)
