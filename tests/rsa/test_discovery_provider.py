@@ -7,6 +7,8 @@ subscribers and the dispatch of endpoint events
 :author: Thomas Calmant
 """
 
+import importlib.util
+import json
 import unittest
 from typing import Any, cast
 
@@ -14,7 +16,7 @@ import pelix.framework
 from pelix.internals.registry import ServiceReference
 from pelix.ipopo.constants import use_ipopo
 from pelix.ipopo.decorators import ComponentFactory
-from pelix.rsa import get_current_time_millis, get_edef_props
+from pelix.rsa import ECF_ENDPOINT_TIMESTAMP, ENDPOINT_ID, get_current_time_millis, get_edef_props
 from pelix.rsa.endpointdescription import EndpointDescription
 from pelix.rsa.providers.discovery import (
     EndpointAdvertiser,
@@ -340,6 +342,52 @@ class EndpointSubscriberTest(unittest.TestCase):
         self.assertIsNone(self.subscriber._remove_discovered_endpoint(ed_1.get_id()))
         self.assertIsNone(self.subscriber._has_discovered_endpoint(ed_1.get_id()))
         self.assertEqual([ed_2.get_id()], self.subscriber._get_endpointids_for_sessionid("session-1"))
+
+
+@unittest.skipIf(importlib.util.find_spec("grpc") is None, "grpc library not available")
+class Etcd3AnnouncementTest(unittest.TestCase):
+    """
+    Tests the events sent by the etcd3 discovery for the announcements it reads, without
+    an etcd server
+    """
+
+    def test_announcement_timestamp(self) -> None:
+        """
+        An announcement of a known endpoint is only an update when its timestamp is newer
+        """
+        from pelix.rsa.providers.discovery.etcd3 import Etcd3EndpointDiscovery
+
+        discovery = Etcd3EndpointDiscovery()
+        discovery._service_props = {}
+        # Synchronous notification, instead of the executor of the asyncio loop
+        discovery._fire_endpoint_event = lambda *args: EndpointSubscriber._fire_endpoint_event(  # type: ignore
+            discovery, *args
+        )
+        listener = RecordingListener()
+        discovery._add_endpoint_event_listener(
+            "_event_listeners",
+            cast(Any, listener),
+            cast(ServiceReference[Any], FakeReference("(objectClass=*)")),
+        )
+
+        timestamp = get_current_time_millis()
+        # timestamp offset of the announcement, expected event (None: no event)
+        for offset, expected in (
+            (0, EndpointEvent.ADDED),
+            (0, None),
+            (-10, None),
+            (10, EndpointEvent.MODIFIED),
+        ):
+            with self.subTest(offset=offset):
+                ed = make_ed(
+                    extra={ENDPOINT_ID: "etcd3-endpoint", ECF_ENDPOINT_TIMESTAMP: timestamp + offset}
+                )
+                key = discovery.EndpointKey("peer-session", ed.get_id())
+                listener.events.clear()
+                discovery._add_or_modify_endpoint(key, json.dumps(discovery._encode_description(ed)))
+                self.assertEqual(
+                    [event.get_type() for event, _ in listener.events], [] if expected is None else [expected]
+                )
 
 
 class EndpointSubscriberComponentTest(unittest.TestCase):

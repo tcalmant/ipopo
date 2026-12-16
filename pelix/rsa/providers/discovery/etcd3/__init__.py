@@ -430,16 +430,24 @@ class Etcd3EndpointDiscovery(EndpointAdvertiser, EndpointSubscriber):
                 # update)
                 old_ts = old_ed.get_timestamp()
                 new_ts = new_ed.get_timestamp()
-                if new_ts > old_ts:
-                    self._remove_discovered_endpoint(old_ed.get_id())
-                    self._add_discovered_endpoint(endpoint_key.sessionid, new_ed)
-                    event_type = EndpointEvent.MODIFIED
+                if new_ts <= old_ts:
+                    # Same or older announcement: the listeners already know this one
                     _logger.debug(
-                        "session_id=%s modified endpoint key=%s value=%s",
+                        "session_id=%s ignored announcement of endpoint key=%s: not newer",
                         self._session_id,
                         endpoint_key,
-                        value,
                     )
+                    return
+
+                self._remove_discovered_endpoint(old_ed.get_id())
+                self._add_discovered_endpoint(endpoint_key.sessionid, new_ed)
+                event_type = EndpointEvent.MODIFIED
+                _logger.debug(
+                    "session_id=%s modified endpoint key=%s value=%s",
+                    self._session_id,
+                    endpoint_key,
+                    value,
+                )
         # fire event outside lock
         self._fire_endpoint_event(
             event_type, new_ed, old_ed if event_type == EndpointEvent.MODIFIED else None
