@@ -1014,16 +1014,23 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
     def test_late_tracked_connection_is_closed(self) -> None:
         """
         A connection accepted just before the stop, whose thread is tracked
-        after the idle connections were cut, is closed at once: it neither
-        holds the stop for the grace period nor waits for the socket timeout
+        after the idle connections were cut or once the stop waited for the
+        handlers, is closed at once: it neither holds the stop for the grace
+        period nor waits for the socket timeout
         """
         cut_original = self.basic._HttpServerFamily.cut_idle_connections
         track_original = self.basic._HttpServerFamily.track
-        for name in ("after_cut", "after_stop"):
+        for name in ("after_cut", "during_wait", "after_stop"):
             with self.subTest(name):
-                self.serve()
+                svc = cast(Any, self.serve())
                 tracking = threading.Event()
                 release = threading.Event()
+                tracked = threading.Event()
+                # Keeps the connection tracked until the stop ended
+                hold = threading.Event()
+                if name != "during_wait":
+                    hold.set()
+                self.addCleanup(hold.set)
                 self.addCleanup(release.set)
 
                 def track(
@@ -1031,10 +1038,14 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
                     handler: Any,
                     tracking: threading.Event = tracking,
                     release: threading.Event = release,
+                    tracked: threading.Event = tracked,
+                    hold: threading.Event = hold,
                 ) -> None:
                     tracking.set()
                     release.wait(10)
                     track_original(server, handler)
+                    tracked.set()
+                    hold.wait(10)
 
                 def cut_idle_connections(
                     server: Any, name: str = name, release: threading.Event = release
@@ -1042,6 +1053,38 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
                     cut_original(server)
                     if name == "after_cut":
                         release.set()
+
+                if name == "during_wait":
+
+                    class TrackOnWaitEnd(threading.Condition):
+                        """
+                        Lets the connection be tracked once the stop released the
+                        lock it held to wait for the handlers
+                        """
+
+                        waited = False
+                        depth = threading.local()
+                        # Bound now: the events of this subtest
+                        released = release
+                        tracking_done = tracked
+
+                        def __enter__(self) -> bool:
+                            self.depth.count = getattr(self.depth, "count", 0) + 1
+                            return super().__enter__()
+
+                        def __exit__(self, *args: object) -> None:
+                            super().__exit__(*args)
+                            self.depth.count -= 1
+                            if self.waited and not self.depth.count:
+                                self.waited = False
+                                self.released.set()
+                                self.tracking_done.wait(5)
+
+                        def wait_for(self, predicate: Any, timeout: float | None = None) -> Any:
+                            self.waited = True
+                            return super().wait_for(predicate, timeout)
+
+                    svc._server._handlers_changed = TrackOnWaitEnd()
 
                 with (
                     mock.patch.object(self.basic._HttpServerFamily, "track", track),
@@ -1056,6 +1099,7 @@ class BasicHTTPServiceStopTest(unittest.TestCase):
                         self.check_stopped(self.stop_in_thread())
 
                     release.set()
+                    hold.set()
                     # Far below the socket timeout of the server
                     late.settimeout(5)
                     self.assertEqual(b"", late.recv(1))

@@ -914,8 +914,10 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         """
         with self._handlers_changed:
             self._handlers_changed.wait_for(lambda: not self._other_handlers(), timeout)
+            # Under the same lock: a connection tracked once the wait ended is
+            # not running a request, it ends by itself as the server stops
+            remaining = self._other_handlers()
 
-        remaining = self._other_handlers()
         for handler in remaining:
             self._cut(handler)
 
