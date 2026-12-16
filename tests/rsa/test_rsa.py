@@ -368,6 +368,41 @@ class RSABasicFeatures(unittest.TestCase):
                     # Must not fail on a closed registration
                     get_references()
 
+    def test_errored_registrations(self):
+        """
+        A closed import or export registration in error leaves the RSA
+        """
+        _, ed = self._export_hello("127.0.0.1", {})
+        context = self.framework.get_bundle_context()
+        configs = {rsa.SERVICE_EXPORTED_INTERFACES: "*", rsa.SERVICE_EXPORTED_CONFIGS: "ecf.xmlrpc.server"}
+        events: list[int] = []
+        listener = mock.Mock(remote_admin_event=lambda event: events.append(event.get_type()))
+        context.register_service(rsa.RemoteServiceAdminListener, listener, {})
+        for side in ("export", "import"):
+            with self.subTest(side=side):
+                if side == "export":
+                    # Reuses the endpoint.id of the first export
+                    svc_ref = context.register_service("test.hello", HelloService(), {}).get_reference()
+                    reg = self.rsa.export_service(svc_ref, {**configs, ENDPOINT_ID: ed.get_id()})[0]
+                    get_regs, get_references = self.rsa._get_export_regs, self.rsa.get_exported_services
+                else:
+                    # No importer for this configuration
+                    properties = {**ed.get_properties(), rsa.REMOTE_CONFIGS_SUPPORTED: ["unknown.config"]}
+                    reg = self.rsa.import_service(EndpointDescription(properties=properties))
+                    get_regs, get_references = self.rsa._get_import_regs, self.rsa.get_imported_endpoints
+
+                self.assertIsNotNone(reg.get_exception())
+                count = len(get_regs())
+                # The listener got the error event of the registration
+                self.assertTrue(events)
+                events.clear()
+                reg.close()
+                self.assertEqual(len(get_regs()), count - 1)
+                # Must not fail on a closed registration
+                get_references()
+                # As before, closing a registration in error sends no event
+                self.assertEqual(events, [])
+
     def test_import_credentials(self):
         """
         The XML-RPC importer sends the credentials given by the credentials providers
