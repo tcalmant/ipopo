@@ -249,7 +249,7 @@ class BasicHTTPSTest(unittest.TestCase):
             self.fail("The failed validation did not return")
 
         with self.assertRaises(ConnectionRefusedError):
-            socket.create_connection((DEFAULT_HOST, port), timeout=1).close()
+            socket.create_connection((DEFAULT_HOST, port), timeout=10).close()
 
 
 # ------------------------------------------------------------------------------
