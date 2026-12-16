@@ -684,6 +684,20 @@ Unreleased
 * Fixed the mDNS discovery between frameworks of a Windows host: the browsers
   ask for multicast answers there, as Windows gives a unicast answer to a single
   one of the sockets sharing the mDNS port
+* The multicast discovery reads datagrams of any size, and keeps reading after a
+  reception error
+* Fixed several issues in the locks of the exporters and of the imported
+  endpoints registry
+* The dispatcher servlet answers a 400 error to an invalid POST of endpoints,
+  and imports none of them
+* The JSON-RPC, XML-RPC, Jabsorb-RPC and MQTT-RPC exporters release the services
+  they still export when they are invalidated
+* The services exported by the XML-RPC provider of Remote Service Admin are
+  called as the subject of the HTTP request
+* The XML-RPC provider of Remote Service Admin shuts down its pool of threads
+  when its container is invalidated
+* A `pelix.remote.import.max_ranking` framework property of `0` caps the ranking
+  of the imported services to `0`
 
 ### Misc
 
@@ -721,6 +735,8 @@ Unreleased
 * The quickstart starts the remote shell on its default address, shows its
   login prompt, and gives a Unix socket alternative: it listened on `0.0.0.0`
   without TLS, which the remote shell now refuses
+* The Remote Services reference card tells which methods can be called remotely,
+  and fixed the `pelix.remote.security` docstrings
 
 ## iPOPO 3.2.4
 

@@ -68,6 +68,9 @@ __all__ = ["MulticastDiscovery", "close_multicast_socket", "create_multicast_soc
 
 _logger = logging.getLogger(__name__)
 
+MAX_DATAGRAM_SIZE = 65535
+""" Size of the reception buffer: the largest UDP datagram (16-bit length field, RFC 768) """
+
 # ------------------------------------------------------------------------------
 
 if os.name == "nt":
@@ -499,14 +502,22 @@ class MulticastDiscovery:
 
             # Watch for content
             ready = select.select([self._socket], [], [], 1)
-            if ready[0]:
-                # Socket is ready
-                data, sender = self._socket.recvfrom(1024)
-                try:
-                    str_data = to_str(data)
-                    self._handle_packet(sender, str_data)
-                except Exception:
-                    _logger.exception("Error handling the packet")
+            if not ready[0]:
+                continue
+
+            try:
+                # A smaller buffer truncates (Linux) or refuses (Winsock WSAEMSGSIZE) larger datagrams
+                data, sender = self._socket.recvfrom(MAX_DATAGRAM_SIZE)
+            except OSError as ex:
+                # Only lose this datagram, not the reading thread
+                _logger.error("Error reading the multicast socket: %s", ex)
+                continue
+
+            try:
+                str_data = to_str(data)
+                self._handle_packet(sender, str_data)
+            except Exception:
+                _logger.exception("Error handling the packet")
 
     @Validate
     def validate(self, context: BundleContext) -> None:

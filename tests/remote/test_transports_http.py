@@ -31,6 +31,7 @@ import time
 import unittest
 import xmlrpc.client
 from collections.abc import Iterable
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pelix.http
@@ -39,7 +40,7 @@ from pelix.framework import Framework, FrameworkFactory, create_framework
 from pelix.internals.registry import ServiceReference
 from pelix.ipopo.constants import use_ipopo
 from pelix.remote import security
-from pelix.security import AccessDenied, AuthenticationRequired
+from pelix.security import AccessDenied, AuthenticationRequired, Subject, get_current_subject, run_as
 from tests.utilities import WrappedProcess
 
 try:
@@ -542,6 +543,38 @@ class RpcServletsTest(unittest.TestCase):
                     self.assertEqual(response.code, 200)
                     self.assertIn(message, str(response.content))
                     self.assertNotIn("secret.permission", str(response.content))
+
+    def test_rsa_caller_subject(self) -> None:
+        """
+        The RSA XML-RPC servlet calls the service as the caller, also from its pool of threads
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        from pelix.rsa.providers.distribution.xmlrpc import ServerDispatcher
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            servlet = ServerDispatcher(lambda *_: get_current_subject(), None, executor)
+            for name in ("alice", "bob"):
+                with self.subTest(name=name), run_as(Subject(name, authenticated=True)):
+                    self.assertEqual(servlet._dispatch_call("svc.method", ()).name, name)
+
+    def test_rsa_executor_shutdown(self) -> None:
+        """
+        The RSA XML-RPC container shuts its pool of threads down when it is invalidated
+        """
+        from pelix.rsa.providers.distribution import DISTRIBUTION_PROVIDER_CONTAINER_PROP
+        from pelix.rsa.providers.distribution.xmlrpc import XmlRpcExportContainer
+
+        servlets: dict[str, Any] = {}
+        http = SimpleNamespace(register_servlet=servlets.__setitem__, unregister=servlets.pop)
+        provider = SimpleNamespace(_uri_path="/xml-rpc", _httpservice=http)
+        context = cast(Any, object())
+
+        container = XmlRpcExportContainer()
+        container._validate_component(context, {DISTRIBUTION_PROVIDER_CONTAINER_PROP: provider})
+        executor = servlets["/xml-rpc"]._executor
+        container._invalidate_component(context)
+        self.assertRaises(RuntimeError, executor.submit, print)
 
 
 # ------------------------------------------------------------------------------
