@@ -288,6 +288,22 @@ class LDAPUtilitiesTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(str(get_ldap_filter(text)), expected)
 
+    def testParseLDAPDepth(self) -> None:
+        """
+        Tests the nesting limit of the parser
+        """
+        nested = pelix.ldapfilter._MAX_DEPTH
+        for depth, valid in ((nested, True), (nested + 1, False), (5000, False)):
+            with self.subTest(depth=depth):
+                text = "(!" * depth + "(a=1)" + ")" * depth
+                if valid:
+                    ldap_filter = get_ldap_filter(text, untrusted=True)
+                    assert ldap_filter is not None
+                    self.assertEqual(str(ldap_filter), text)
+                    self.assertEqual(ldap_filter.matches({"a": "1"}), depth % 2 == 0)
+                else:
+                    self.assertRaises(ValueError, get_ldap_filter, text)
+
     def testParseLDAPDuplicates(self) -> None:
         """
         Tests that the duplicates are removed without comparing the sub-filters one by one

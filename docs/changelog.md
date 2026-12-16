@@ -76,6 +76,8 @@ Unreleased
 * Parsing LDAP filters is faster (#15): the removal of the duplicated criteria
   and sub-filters is no longer quadratic. A filter with 200 criteria is parsed
   about 5 times faster
+* The LDAP filter parser refuses a filter nesting more than 100 operators,
+  with a `ValueError`
 * `BundleContext.install_bundle()` raises a `BundleException` instead of a
   `ValueError` for an invalid module name
 * Fixed a deadlock between a thread logging while the `pelix.misc.log` bundle

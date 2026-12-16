@@ -83,6 +83,12 @@ OR = 1
 NOT = 2
 """ 'Not' LDAP operation """
 
+_MAX_DEPTH = 100
+"""
+Maximum nesting of the operators of a parsed filter: the filter objects are handled recursively,
+deeper filters are refused before they could reach the recursion limit of Python
+"""
+
 # ------------------------------------------------------------------------------
 
 
@@ -997,7 +1003,7 @@ def _parse_ldap(ldap_filter: str) -> LDAPCriteria | LDAPFilter | None:
     :return: An LDAPFilter object, None if the filter was empty
     :raise ValueError: The LDAP filter string is invalid (RFC 1960: a single filter, no text outside
                        the parentheses or between the sub-filters, no operator without sub-filter, no unescaped
-                       parenthesis in a criterion)
+                       parenthesis in a criterion), or nests more than 100 operators
     """
     if ldap_filter is None:
         # Nothing to do
@@ -1036,6 +1042,9 @@ def _parse_ldap(ldap_filter: str) -> LDAPCriteria | LDAPFilter | None:
 
                 operator = _compute_operation(ldap_filter, idx)
                 if operator is not None:
+                    if len(stack) >= _MAX_DEPTH:
+                        raise ValueError(f"Filter nested deeper than {_MAX_DEPTH} operators:{idx}")
+
                     # New sub-filter
                     stack.append(LDAPFilter(operator))
                     operator_idx = idx
