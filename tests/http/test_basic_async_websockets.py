@@ -105,6 +105,23 @@ class WebSocketTestCase(unittest.TestCase):
         cls.framework.stop()
         FrameworkFactory.delete_framework(cls.framework)
 
+    def setUp(self):
+        # The shared server once refused every connection on Windows, without a log: tell
+        # whether its loop ended or its proactor stopped accepting, and how
+        server = cast(Any, self.http_server)
+        self.assertTrue(server._thread is not None and server._thread.is_alive(), "Server thread ended")
+        loop = server._loop
+        self.assertTrue(loop is not None and loop.is_running(), f"Server loop stopped: {loop!r}")
+        accepts = getattr(loop, "_accept_futures", None)
+        if accepts is not None:
+            # The accept of the previous connection may still be re-armed
+            deadline = time.monotonic() + 1
+            while any(f.done() for f in list(accepts.values())) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(
+                [f for f in list(accepts.values()) if f.done()], f"Server stopped accepting: {accepts!r}"
+            )
+
     def tearDown(self):
         # Ensure the WebSocket handler is unregistered after each test
         if self.handler is not None:
