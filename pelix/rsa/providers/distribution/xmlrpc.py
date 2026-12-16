@@ -185,6 +185,9 @@ class XmlRpcExportContainer(ExportContainer):
     XmlRpcExportDistributionProvider below
     """
 
+    # Pool of the threads running the calls, from validation to invalidation
+    _executor: ThreadPoolExecutor | None = None
+
     def _get_distribution_provider(self) -> "XmlRpcExportDistributionProvider":
         return cast(XmlRpcExportDistributionProvider, super()._get_distribution_provider())
 
@@ -193,11 +196,11 @@ class XmlRpcExportContainer(ExportContainer):
         ExportContainer._validate_component(self, bundle_context, container_props)
         timeout = container_props.get(ECF_XMLRPC_TIMEOUT_PROP, None)
         dp = self._get_distribution_provider()
-        executor = ThreadPoolExecutor(max_workers=5)
+        self._executor = ThreadPoolExecutor(max_workers=5)
         # register the ServerDispatcher instance our uri_path
         dp._httpservice.register_servlet(
             dp._uri_path,
-            ServerDispatcher(self._dispatch_exported, timeout, executor),
+            ServerDispatcher(self._dispatch_exported, timeout, self._executor),
         )
 
     @Invalidate
@@ -212,6 +215,11 @@ class XmlRpcExportContainer(ExportContainer):
             ExportContainer._invalidate_component(self, context)
         except:  # noqa: E722
             _logger.exception("Error while invalidating XmlRpcExportContainer")
+        finally:
+            if self._executor is not None:
+                # Don't wait for the calls in progress: they end on their own
+                self._executor.shutdown(wait=False, cancel_futures=True)
+                self._executor = None
 
 
 # ------------------------------------------------------------------------------

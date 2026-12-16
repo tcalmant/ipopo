@@ -694,6 +694,8 @@ Unreleased
   they still export when they are invalidated
 * The services exported by the XML-RPC provider of Remote Service Admin are
   called as the subject of the HTTP request
+* The XML-RPC provider of Remote Service Admin shuts down its pool of threads
+  when its container is invalidated
 
 ### Misc
 

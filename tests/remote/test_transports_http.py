@@ -31,6 +31,7 @@ import time
 import unittest
 import xmlrpc.client
 from collections.abc import Iterable
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pelix.http
@@ -556,6 +557,24 @@ class RpcServletsTest(unittest.TestCase):
             for name in ("alice", "bob"):
                 with self.subTest(name=name), run_as(Subject(name, authenticated=True)):
                     self.assertEqual(servlet._dispatch_call("svc.method", ()).name, name)
+
+    def test_rsa_executor_shutdown(self) -> None:
+        """
+        The RSA XML-RPC container shuts its pool of threads down when it is invalidated
+        """
+        from pelix.rsa.providers.distribution import DISTRIBUTION_PROVIDER_CONTAINER_PROP
+        from pelix.rsa.providers.distribution.xmlrpc import XmlRpcExportContainer
+
+        servlets: dict[str, Any] = {}
+        http = SimpleNamespace(register_servlet=servlets.__setitem__, unregister=servlets.pop)
+        provider = SimpleNamespace(_uri_path="/xml-rpc", _httpservice=http)
+        context = cast(Any, object())
+
+        container = XmlRpcExportContainer()
+        container._validate_component(context, {DISTRIBUTION_PROVIDER_CONTAINER_PROP: provider})
+        executor = servlets["/xml-rpc"]._executor
+        container._invalidate_component(context)
+        self.assertRaises(RuntimeError, executor.submit, print)
 
 
 # ------------------------------------------------------------------------------
