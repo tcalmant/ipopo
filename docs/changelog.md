@@ -688,6 +688,8 @@ Unreleased
   reception error
 * Fixed several issues in the locks of the exporters and of the imported
   endpoints registry
+* The dispatcher servlet answers a 400 error to an invalid POST of endpoints,
+  and imports none of them
 
 ### Misc
 
