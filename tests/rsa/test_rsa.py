@@ -278,6 +278,32 @@ class RSABasicFeatures(unittest.TestCase):
         """
         self._check_anonymous_calls("0.0.0.0", ((None, False), ("*", True), ("admin.only", False)))
 
+    def test_export_permission_not_announced(self):
+        """
+        A permission given in the export properties is not announced to the peers, as it is
+        not checked: only the one of the service is
+        """
+        export_properties = {
+            rsa.SERVICE_EXPORTED_INTERFACES: "*",
+            rsa.SERVICE_EXPORTED_CONFIGS: "ecf.xmlrpc.server",
+            security.PROP_PERMISSION: "export",
+        }
+        # Starts the HTTP service and the XML-RPC provider
+        self._export_hello("127.0.0.1", {})
+        context = self.framework.get_bundle_context()
+        for service_permission in (None, "admin.only"):
+            with self.subTest(service_permission=service_permission):
+                properties = (
+                    {} if service_permission is None else {security.PROP_PERMISSION: service_permission}
+                )
+                svc_ref = context.register_service("test.hello", HelloService(), properties).get_reference()
+                export_reg = self.rsa.export_service(svc_ref, export_properties)[0]
+                self.assertIsNone(export_reg.get_exception())
+                ed = export_reg.get_description()
+                self.assertEqual(ed.get_properties().get(security.PROP_PERMISSION), service_permission)
+                updated = export_reg.update({security.PROP_PERMISSION: "update"})
+                self.assertEqual(updated.get_properties().get(security.PROP_PERMISSION), service_permission)
+
     def test_import_credentials(self):
         """
         The XML-RPC importer sends the credentials given by the credentials providers

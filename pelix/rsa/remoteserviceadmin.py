@@ -54,6 +54,7 @@ from pelix.ipopo.decorators import (
     RequiresBest,
     Validate,
 )
+from pelix.remote.security import PROP_PERMISSION
 from pelix.rsa import (
     ECF_ENDPOINT_TIMESTAMP,
     ENDPOINT_FRAMEWORK_UUID,
@@ -363,7 +364,10 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
         # (if overriding_props set)
         export_props = service_ref.get_properties().copy()
         if overriding_props:
-            export_props.update(overriding_props)
+            # Calls are checked against the permission of the service only: don't announce another one
+            export_props.update(
+                {key: value for key, value in overriding_props.items() if key != PROP_PERMISSION}
+            )
 
         # Force the framework UID, as the one from error_props
         # was generated
@@ -675,6 +679,8 @@ class _ExportEndpoint:
                 updatedprops = props.copy()
                 updatedprops.update(rsprops)
 
+            # Only the permission of the service is checked: don't announce another one
+            updatedprops.pop(PROP_PERMISSION, None)
             updatedprops.update(self.__svc_ref.get_properties())
             updatedprops[ECF_ENDPOINT_TIMESTAMP] = get_current_time_millis()
             self.__ed = EndpointDescription(self.__svc_ref, updatedprops)
