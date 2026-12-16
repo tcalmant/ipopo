@@ -954,18 +954,14 @@ class AsyncHttpServiceImpl(AbstractHttpService):
             self._port,
         )
 
-        # Set the stop event, unless the server thread already ended: it closed its loop
-        if self._loop is not None and not self._stop_done_event.is_set():
-            # Call for a stop
-            async def async_stop_caller():
-                self._stop_event.set()
-
+        if self._loop is not None:
             try:
-                # The loop may have died with the server: don't wait for it forever
-                asyncio.run_coroutine_threadsafe(async_stop_caller(), self._loop).result(5)
-            except (TimeoutError, RuntimeError):
-                # RuntimeError: the loop has been closed since the test above
-                self.log(logging.WARNING, "The event loop didn't handle the stop request")
+                # Not waited for: a server thread which is ending closes its loop
+                # without running it, the stop done event tells the end anyway
+                self._loop.call_soon_threadsafe(self._stop_event.set)
+            except RuntimeError:
+                # The server thread ended and closed its loop
+                pass
 
         # Wait for the stop done event to be set
         self._logger.debug("Waiting for the stop done event to be set...")

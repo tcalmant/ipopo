@@ -11,10 +11,12 @@ import http.client as httplib
 import importlib.util
 import io
 import logging
+import sys
 import threading
 import time
 import unittest
 from typing import Any, cast
+from unittest import mock
 
 import tests.http.test_basic as basic_tests
 from pelix import http
@@ -390,6 +392,55 @@ class DefaultExecutorStopTest(unittest.TestCase):
             self.assertFalse(thread.is_alive())
 
         self.assertTrue(loop.is_closed())
+
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "SO_REUSEADDR lets a second socket bind a port in use on Windows: fixed by the switch to "
+        "SO_EXCLUSIVEADDRUSE (tcalmant/ipopo#347)",
+    )
+    def test_failed_start(self) -> None:
+        """
+        The stop which follows a failed start doesn't wait for a loop which its
+        thread closes without running it again
+        """
+        framework = FrameworkFactory.get_framework()
+        framework.start()
+        self.addCleanup(FrameworkFactory.delete_framework)
+        ipopo = install_ipopo(framework)
+        framework.install_bundle("pelix.http.basic_async").start()
+        svc = instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-first", "127.0.0.1", 0)
+        port = svc.get_access()[1]
+
+        new_event_loop = asyncio.new_event_loop
+        requested = threading.Event()
+
+        def late_close_loop() -> asyncio.AbstractEventLoop:
+            # Closes the loop only once the stop sent its request
+            loop = new_event_loop()
+            call_soon_threadsafe = loop.call_soon_threadsafe
+            close = loop.close
+
+            def request(*args: Any, **kwargs: Any) -> Any:
+                handle = call_soon_threadsafe(*args, **kwargs)
+                requested.set()
+                return handle
+
+            def late_close() -> None:
+                requested.wait(2)
+                close()
+
+            patched = cast(Any, loop)
+            patched.call_soon_threadsafe = request
+            patched.close = late_close
+            return loop
+
+        with mock.patch.object(asyncio, "new_event_loop", late_close_loop):
+            start = time.monotonic()
+            instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-in-use", "127.0.0.1", port)
+            self.assertLess(time.monotonic() - start, 4)
+
+        self.assertTrue(requested.is_set())
+        self.assertIsInstance(ipopo.get_instance_error("test-async-in-use"), OSError)
 
 
 # ------------------------------------------------------------------------------
