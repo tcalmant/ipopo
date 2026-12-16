@@ -609,6 +609,9 @@ Hello, Thomas !
 ```
 
 `session.prompt()` returns the line without its end of line, whatever the front end.
+It raises an `EOFError` when there is nothing to read (end of the console input, closed
+stream of a remote or XMPP client), as `input()` does: an empty string is an empty line.
+A command that doesn't catch it ends there, without an error being logged.
 
 A command reading a password calls `session.prompt_secret("Password: ")` instead of
 `session.prompt()`: it returns the line, without its end of line, as a

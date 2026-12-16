@@ -315,8 +315,14 @@ class IOHandler:
 
         :param prompt: An optional prompt message
         :return: The read line, without its end of line, as input() gives it on the console
+        :raise EOFError: No input stream, or end of the stream, as input() does
         """
-        return self._read_line(prompt).rstrip("\r\n")
+        line = self._read_line(prompt)
+        if not line:
+            # Not even an end of line: tells a closed client from an empty answer
+            raise EOFError("No input to read a line from")
+
+        return line.rstrip("\r\n")
 
     def _read_line(self, prompt: bytes | str | None = None) -> str:
         """

@@ -532,6 +532,10 @@ class Shell:
             self._logger.warning("%s.%s refused to %s: %s", namespace, command, subject.name, ex)
             session.write_line(f"{type(ex).__name__}: {ex}")
             return False
+        except EOFError:
+            # Nothing left to read from session.prompt(): the client left or didn't answer in time
+            self._logger.debug("End of input in %s.%s", namespace, command)
+            return False
         except Exception as ex:
             # The message of an error may describe the server and the data it handles
             error_id = uuid.uuid4().hex

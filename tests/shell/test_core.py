@@ -330,6 +330,14 @@ class ShellCoreTest(unittest.TestCase):
         self.assertTrue(self.shell.execute("command", local_session()), "Error in executing 'command'")
         self.assertTrue(self._flag, "Command not called")
 
+        # The end of the input during a prompt ends the command, without an error
+        self.shell.register_command("test", "ask", lambda session: session.prompt("Value: "))
+        output = StringIO()
+        session = beans.ShellSession(beans.IOHandler(StringIO(""), output), trusted=True)
+        with self.assertNoLogs("pelix.shell.core", level="INFO"):
+            self.assertFalse(self.shell.execute("test.ask", session))
+        self.assertEqual(output.getvalue(), "Value: ")
+
     def testExecuteInvalid(self) -> None:
         """
         Tests execution of empty or unknown commands
@@ -1082,13 +1090,17 @@ class PromptSecretTest(unittest.TestCase):
             (" spaced \r\n", " spaced "),
             ("no end of line", "no end of line"),
             ("\n", ""),
-            ("", ""),
         ):
             with self.subTest(line=line):
                 output = StringIO()
                 session = beans.ShellSession(beans.IOHandler(StringIO(line), output))
                 self.assertEqual(session.prompt("Question? "), expected)
                 self.assertEqual(output.getvalue(), "Question? ")
+
+        # Nothing to read: no input stream, or its end
+        for in_stream in (None, StringIO("")):
+            with self.subTest(in_stream=in_stream), self.assertRaises(EOFError):
+                beans.ShellSession(beans.IOHandler(in_stream, StringIO())).prompt()
 
     def test_console(self) -> None:
         """
