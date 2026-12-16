@@ -598,6 +598,24 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
             self.ipopo.reconfigure(self.instance_name, {"pelix.http.request_queue_size": "invalid"})
         self.assertEqual(srv._request_queue_size, 5)  # type: ignore[attr-defined]
 
+    def test_restart_warning(self) -> None:
+        """
+        ConfigAdmin gives the whole configuration on each update: a value only
+        applied at the next start is reported once, until it changes
+        """
+        logger = logging.getLogger(self.instance_name)
+        bound_port = self.http_svc.get_access()[1]
+        for port, debug, warned in ((1234, True, True), (1234, False, False), (1235, True, True)):
+            with self.subTest(port=port, debug=debug):
+                with self.assertLogs(logger, "WARNING") as logs:
+                    self.ipopo.reconfigure(
+                        self.instance_name, {http.HTTP_SERVICE_PORT: port, http.HTTP_DEBUG_ERRORS: debug}
+                    )
+                    # assertLogs() needs a line
+                    logger.warning("End of the update")
+                self.assertEqual(any("only applied" in line for line in logs.output), warned)
+                self.assertEqual(self.http_svc.get_access()[1], bound_port)
+
     def testGetServlet(self) -> None:
         """
         Tests the get_servlet() method

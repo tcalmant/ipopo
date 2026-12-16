@@ -147,7 +147,9 @@ list or body size in such an update keeps the previous one, with a warning: the
 other properties of the update still apply. The address, the port,
 the TLS and the session properties are only read when the server starts: the
 running server keeps its previous values, with a warning, unless the
-configuration uses the ``restart`` update policy.
+configuration uses the ``restart`` update policy. The warning is given once per
+new value, and the properties of the component show the values in use, not the
+configured ones.
 
 Here is an HTTP service managed by ConfigurationAdmin (with the
 ``pelix.services.configadmin`` and ``pelix.ipopo.configadmin`` bundles), whose

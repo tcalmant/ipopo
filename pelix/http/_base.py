@@ -676,6 +676,8 @@ class AbstractHttpService(http.HTTPService):
 
         # Configuration issues already reported, to avoid flooding the logs
         self._auth_warnings: set[str] = set()
+        # Property -> value only applied when the service starts again, already reported
+        self._restart_pending: dict[str, Any] = {}
 
         # Servlet -> ServiceReference
         self._servlets_refs: dict[AnyServlet, ServiceReference[Any]] = {}
@@ -742,6 +744,9 @@ class AbstractHttpService(http.HTTPService):
         self._loopback_bind = self._address.lower() == "localhost" or (
             address is not None and address.is_loopback
         )
+
+        # The pending values of the previous run are now applied
+        self._restart_pending.clear()
 
         # Normalize the extra properties
         if not isinstance(self._extra, dict):
@@ -875,7 +880,13 @@ class AbstractHttpService(http.HTTPService):
             # A configuration from the shell gives "8080" for 8080, the text of a secret is a mask
             new, old = properties[name], old_properties.get(name)
             if new != old and (isinstance(new, Secret) or str(new) != str(old)):
-                restart.append(name)
+                # The value written back makes each update of the whole configuration
+                # (ConfigAdmin) give it again: warn once per pending value
+                if name not in self._restart_pending or self._restart_pending[name] != new:
+                    restart.append(name)
+                self._restart_pending[name] = new
+            else:
+                self._restart_pending.pop(name, None)
         if restart:
             self.log(
                 logging.WARNING,
