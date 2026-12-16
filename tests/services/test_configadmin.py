@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
@@ -1412,6 +1413,74 @@ class FileInstallTest(unittest.TestCase):
             self.assertIn(pid, svc.configurations, "Managed service factory not notified")
             self.assertEqual(svc.configurations[pid]["config.value"], 42)
 
+    def test_late_file_deletion(self) -> None:
+        """
+        The removal of the file of a deleted configuration, seen late by
+        FileInstall, must not delete the new configuration which took its PID
+        """
+        context = self.framework.get_bundle_context()
+        persistence_ref = context.get_service_reference(services.IConfigurationAdminPersistence)
+        assert persistence_ref is not None
+        persistence = cast(JsonPersistence, context.get_service(persistence_ref))
+        self.addCleanup(context.unget_service, persistence_ref)
+
+        pid = "late-file-deletion"
+        filename = pid + ".config.js"
+        real_store = persistence.store
+
+        def remove_during_store(store_pid: str, properties: dict[str, Any]) -> None:
+            # FileInstall reports the removal while the first update is stored
+            persistence.folder_change(conf_folder, [], [], [filename])
+            real_store(store_pid, properties)
+
+        for case in "not stored", "stored", "removed during store":
+            with self.subTest(case=case):
+                old = self.config.get_configuration(pid)
+                old.update({"a": 1})
+                old.delete()
+
+                new = self.config.get_configuration(pid)
+                self.addCleanup(new.delete)
+                if case == "stored":
+                    new.update({"a": 2})
+                elif case == "removed during store":
+                    with mock.patch.object(persistence, "store", remove_during_store):
+                        self.assertTrue(new.update_if_different({"a": 2}))
+
+                # What FileInstall gives for the removal of the old file
+                persistence.folder_change(conf_folder, [], [], [filename])
+                self.assertFalse(new.is_deleted())
+                self.assertTrue(new.update_if_different({"a": 3}))
+                new.delete()
+
+    def test_empty_file_deletion(self) -> None:
+        """
+        The removal of a configuration file without properties deletes its
+        configuration
+        """
+        context = self.framework.get_bundle_context()
+        persistence_ref = context.get_service_reference(services.IConfigurationAdminPersistence)
+        assert persistence_ref is not None
+        persistence = cast(JsonPersistence, context.get_service(persistence_ref))
+        self.addCleanup(context.unget_service, persistence_ref)
+
+        pid = "empty-file-deletion"
+        filename = pid + ".config.js"
+        filepath = os.path.join(conf_folder, filename)
+        for loader in "FileInstall", "get_configuration":
+            with self.subTest(loader=loader):
+                with open(filepath, "w") as filep:
+                    filep.write("{}")
+
+                if loader == "FileInstall":
+                    persistence.folder_change(conf_folder, [filename], [], [])
+                config = self.config.get_configuration(pid)
+                self.addCleanup(config.delete)
+
+                os.remove(filepath)
+                persistence.folder_change(conf_folder, [], [], [filename])
+                self.assertTrue(config.is_deleted())
+
 
 # ------------------------------------------------------------------------------
 
@@ -2433,10 +2502,10 @@ class _EventRecorder(services.IConfigurationListener):
     """
 
     def __init__(self) -> None:
-        self.events: list[tuple[int, str, str | None]] = []
+        self.events: list[tuple[int, str, str | None, str]] = []
 
     def configuration_event(self, event: services.ConfigurationEvent) -> None:
-        self.events.append((event.type, event.pid, event.factory_pid))
+        self.events.append((event.type, event.pid, event.factory_pid, event.configuration_id))
 
 
 class _FailingListener(services.IConfigurationListener):
@@ -2617,16 +2686,94 @@ class FactoryConfigurationTest(unittest.TestCase):
         factory.delete()
         managed.delete()
 
+        managed_id = managed.get_id()
+        factory_id = factory.get_id()
         self.assertEqual(
             recorder.events,
             [
-                (services.CM_UPDATED, "test.ca.event", None),
-                (services.CM_UPDATED, factory_pid, self.FACTORY_PID),
-                (services.CM_LOCATION_CHANGED, "test.ca.event", None),
-                (services.CM_DELETED, factory_pid, self.FACTORY_PID),
-                (services.CM_DELETED, "test.ca.event", None),
+                (services.CM_UPDATED, "test.ca.event", None, managed_id),
+                (services.CM_UPDATED, factory_pid, self.FACTORY_PID, factory_id),
+                (services.CM_LOCATION_CHANGED, "test.ca.event", None, managed_id),
+                (services.CM_DELETED, factory_pid, self.FACTORY_PID, factory_id),
+                (services.CM_DELETED, "test.ca.event", None, managed_id),
             ],
         )
+
+    def test_get_id(self) -> None:
+        """
+        Each configuration object has its own identifier, kept until it is
+        deleted: a configuration taking the PID again has another one
+        """
+        config = self.config.get_configuration("test.ca.id")
+        config_id = config.get_id()
+        self.assertEqual(str(uuid.UUID(config_id)), config_id)
+
+        config.update({"a": 1})
+        self.assertIs(self.config.get_configuration("test.ca.id"), config)
+        self.assertEqual(config.get_id(), config_id)
+        self.assertNotEqual(self.config.get_configuration("test.ca.other").get_id(), config_id)
+
+        config.delete()
+        self.assertNotEqual(self.config.get_configuration("test.ca.id").get_id(), config_id)
+
+    def test_late_delete(self) -> None:
+        """
+        A delete() ending after another thread took the PID again keeps the
+        new configuration, and the events tell both apart
+        """
+        recorder = _EventRecorder()
+        self.context.register_service(services.IConfigurationListener, recorder, {})
+        directory_ref = self.context.get_service_reference(IConfigurationAdminDirectory)
+        assert directory_ref is not None
+        directory = self.context.get_service(directory_ref)
+
+        for factory_pid, get in (
+            (None, lambda: self.config.get_configuration("test.ca.retake")),
+            (self.FACTORY_PID, lambda: self.config.get_factory_configuration(self.FACTORY_PID, "retake")),
+        ):
+            with self.subTest(factory_pid=factory_pid):
+                old, new = self.delete_late(get)
+                pid = new.get_pid()
+                self.assertTrue(new.is_valid(), "The new configuration was deleted")
+                self.assertIs(get(), new)
+                self.assertIs(directory.get_configuration(pid), new)
+                if factory_pid:
+                    self.assertEqual(directory.get_factory_configurations(factory_pid), {new})
+
+                self.assertEqual(
+                    recorder.events[-2:],
+                    [
+                        (services.CM_UPDATED, pid, factory_pid, new.get_id()),
+                        (services.CM_DELETED, pid, factory_pid, old.get_id()),
+                    ],
+                )
+                new.delete()
+
+    def delete_late(
+        self, get: Callable[[], services.Configuration]
+    ) -> tuple[services.Configuration, services.Configuration]:
+        """
+        Deletes the configuration given by ``get``, which takes its PID again
+        once the configuration is flagged as deleted
+
+        :return: The deleted configuration and the one which took its PID
+        """
+        admin = cast(ConfigurationAdmin, self.config)
+        real_delete = admin._delete
+        old = get()
+        old.update({"a": 1})
+        taken: list[services.Configuration] = []
+
+        def take_pid_again(configuration: Any, *args: Any) -> None:
+            if configuration is old:
+                taken.append(get())
+                taken[0].update({"a": 2})
+            real_delete(configuration, *args)
+
+        with mock.patch.object(admin, "_delete", side_effect=take_pid_again):
+            old.delete()
+
+        return old, taken[0]
 
     def test_location_persisted(self) -> None:
         """

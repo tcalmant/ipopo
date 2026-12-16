@@ -395,6 +395,12 @@ Unreleased
   entry of the properties
 * ConfigAdmin: managed service factories (and managed services) sharing a PID
   are notified by decreasing service ranking
+* ConfigAdmin: added `Configuration.get_id()` and the `configuration_id` field
+  of `ConfigurationEvent`, see the ConfigAdmin reference card
+* Fixed `Configuration.delete()` removing a new configuration of the same PID,
+  with the new `IConfigurationAdminDirectory.delete_configuration()` method
+* Fixed the JSON persistence deleting the new configuration of a PID when the
+  file of the old one is removed late
 * **Breaking:** ConfigAdmin keeps the `str` and `bytes` values of the keys
   matching the new `pelix.security.secret_keys` framework property as
   `pelix.security.Secret` objects owned by the configuration PID: they are what
@@ -577,6 +583,8 @@ Unreleased
   thread checked it while the configuration was being applied (e.g. the
   arrival of a required service): the handler now becomes valid only once the
   configured properties are set
+* Fixed a deadlock between the kill of a `@RequiresConfiguration` component and
+  `Configuration.delete()` (see the ConfigAdmin reference card on event order)
 * Fixed deadlocks on the fields injected by `@Property`, `@HiddenProperty` and
   the controller of `@Provides`: each field had a lock shared by all the
   components of its factory, taken before the lock of the component when setting
