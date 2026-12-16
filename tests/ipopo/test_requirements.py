@@ -6,12 +6,23 @@ Tests the component requirements behavior
 :author: Thomas Calmant
 """
 
+import threading
 import unittest
+from unittest import mock
 
 from pelix.framework import Bundle, FrameworkFactory
+from pelix.internals.events import ServiceEvent
+from pelix.internals.registry import ServiceRegistration
 from pelix.ipopo import constants
 from pelix.ipopo.constants import IPopoEvent
-from pelix.ipopo.decorators import ComponentFactory, Requires, RequiresCondition
+from pelix.ipopo.decorators import (
+    ComponentFactory,
+    Requires,
+    RequiresBest,
+    RequiresBroadcast,
+    RequiresCondition,
+    RequiresMap,
+)
 from pelix.ipopo.instance import StoredInstance
 from pelix.services.condition import CONDITION_ID, INSTANCE, SERVICE_CONDITION
 from tests import log_off, log_on
@@ -748,6 +759,77 @@ class RequirementTest(unittest.TestCase):
         ):
             with self.subTest(args=args), self.assertRaises(error):
                 RequiresCondition(*args)  # type: ignore
+
+    def testLateServiceEvent(self):
+        """
+        Tests the service events handled after the component has been killed:
+        they are ignored without error logs
+        """
+        context = self.framework.get_bundle_context()
+        spec = "test.late"
+        original = StoredInstance.check_event
+        original_init = ServiceRegistration.__init__
+        registrations: list[ServiceRegistration] = []
+
+        def init(registration, *args, **kwargs):
+            # The registration is needed before register_service() returns
+            registrations.append(registration)
+            original_init(registration, *args, **kwargs)
+
+        for idx, requirement in enumerate(
+            (
+                Requires("_svc", spec, optional=True),
+                Requires("_svc", spec, aggregate=True, optional=True),
+                RequiresBest("_svc", spec, optional=True),
+                RequiresMap("_svc", spec, "key", optional=True),
+                RequiresMap("_svc", spec, "key", aggregate=True, optional=True),
+                RequiresBroadcast("_svc", spec),
+            )
+        ):
+
+            @ComponentFactory(f"late-event-{idx}")
+            @requirement
+            class Consumer:
+                pass
+
+            self.ipopo.register_factory(context, Consumer)
+            for change in ("kill",):
+                with self.subTest(requirement=type(requirement).__name__, idx=idx, change=change):
+                    name = f"late-{idx}-{change}"
+                    self.ipopo.instantiate(f"late-event-{idx}", name)
+                    armed = [True]
+                    killer = threading.Thread(target=self.ipopo.kill, args=(name,))
+                    registrations.clear()
+
+                    def check_event(instance, event, armed=armed, change=change, killer=killer):
+                        # Changes the component or the service once the event is accepted
+                        result = original(instance, event)
+                        if armed and result and event.get_kind() == ServiceEvent.REGISTERED:
+                            armed.clear()
+                            if change == "kill":
+                                # Waits for the kill, unless the component lock is held
+                                killer.start()
+                                killer.join(0.2)
+                            else:
+                                registrations[0].unregister()
+                        return result
+
+                    with (
+                        mock.patch.object(StoredInstance, "check_event", check_event),
+                        mock.patch.object(ServiceRegistration, "__init__", init),
+                        self.assertNoLogs(level="ERROR"),
+                    ):
+                        reg = context.register_service(spec, object(), {"key": 1})
+
+                    if change == "kill":
+                        killer.join(5)
+                        self.assertFalse(self.ipopo.is_registered_instance(name))
+                        reg.unregister()
+                    else:
+                        self.assertEqual(
+                            self.ipopo.get_instance_details(name)["dependencies"]["_svc"]["bindings"], []
+                        )
+                        self.ipopo.kill(name)
 
 
 # ------------------------------------------------------------------------------

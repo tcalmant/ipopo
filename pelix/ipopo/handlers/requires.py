@@ -262,30 +262,32 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener, abc.ABC):
         ...
 
     def service_changed(self, event: ServiceEvent[Any]) -> None:
-        if self._ipopo_instance is None or not self._ipopo_instance.check_event(event):
-            # stop() and clean() may have been called after we have been put
-            # inside a listener list copy...
-            # or we've been told to ignore this event
-            return
+        # kill() clears the handler under the component lock: test and handle the event under it too
+        with self._lock:
+            if self._ipopo_instance is None or not self._ipopo_instance.check_event(event):
+                # stop() and clean() may have been called after we have been put
+                # inside a listener list copy...
+                # or we've been told to ignore this event
+                return
 
-        # Call sub-methods
-        kind = event.get_kind()
-        svc_ref = event.get_service_reference()
+            # Call sub-methods
+            kind = event.get_kind()
+            svc_ref = event.get_service_reference()
 
-        if kind == ServiceEvent.REGISTERED:
-            # Service coming
-            self.on_service_arrival(svc_ref)
+            if kind == ServiceEvent.REGISTERED:
+                # Service coming
+                self.on_service_arrival(svc_ref)
 
-        elif kind in (
-            ServiceEvent.UNREGISTERING,
-            ServiceEvent.MODIFIED_ENDMATCH,
-        ):
-            # Service gone or not matching anymore
-            self.on_service_departure(svc_ref)
+            elif kind in (
+                ServiceEvent.UNREGISTERING,
+                ServiceEvent.MODIFIED_ENDMATCH,
+            ):
+                # Service gone or not matching anymore
+                self.on_service_departure(svc_ref)
 
-        elif kind == ServiceEvent.MODIFIED:
-            # Modified properties (can be a new injection)
-            self.on_service_modify(svc_ref, event.get_previous_properties() or {})
+            elif kind == ServiceEvent.MODIFIED:
+                # Modified properties (can be a new injection)
+                self.on_service_modify(svc_ref, event.get_previous_properties() or {})
 
     def start(self) -> None:
         if self._context is None:

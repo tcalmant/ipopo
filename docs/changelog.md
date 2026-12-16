@@ -597,6 +597,8 @@ Unreleased
   waiting. A component now leaves the waiting list when it starts, not once all of them are
   started
 * `reconfigure()` adds a new property even when its value is `None`
+* Fixed several issues in the handling of service events by the dependency
+  handlers
 
 ### Shell
 
