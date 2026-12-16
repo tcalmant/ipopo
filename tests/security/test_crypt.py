@@ -18,6 +18,7 @@ import time
 import tracemalloc
 import unittest
 from typing import ClassVar
+from unittest import mock
 
 from pelix.security import _crypt
 
@@ -395,6 +396,19 @@ class DummyHashTest(unittest.TestCase):
                 stored = _crypt.dummy_like(hashes)
                 self.assertTrue(stored.startswith(expected), stored)
                 self.assertTrue(_crypt.verify(_crypt.DUMMY_PASSWORD, stored))
+
+    @unittest.skipIf(importlib.util.find_spec("bcrypt") is None, "bcrypt is not installed")
+    def test_the_cost_of_a_bcrypt_dummy_is_capped(self) -> None:
+        """
+        A cost 31 entry would make each reload compute a bcrypt hash for hours. The cap
+        is lowered for the test, to keep its real hash cheap
+        """
+        well_formed = "$2b$31$" + "a" * 53
+        with mock.patch.object(_crypt, "_MAX_DUMMY_BCRYPT_COST", 5):
+            stored = _crypt.dummy_like([well_formed])
+
+        self.assertTrue(stored.startswith("$2b$05$"), stored)
+        self.assertTrue(_crypt.verify(_crypt.DUMMY_PASSWORD, stored))
 
 
 # ------------------------------------------------------------------------------

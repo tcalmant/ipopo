@@ -138,6 +138,10 @@ _DEFAULT_ROUNDS = 5000
 # Salt of the dummy hashes
 _DUMMY_SALT = "pelix.dummy.slt"
 
+# Highest cost of a bcrypt dummy: each unit doubles the time of the hash computed at
+# reload, and cost 31 takes hours
+_MAX_DUMMY_BCRYPT_COST = 14
+
 # Schemes by increasing usual cost, to pick the dummy hash of a file
 _COST_ORDER = (Scheme.PLAINTEXT, Scheme.SHA1, Scheme.APR1, Scheme.SHA256, Scheme.SHA512, Scheme.BCRYPT)
 
@@ -313,6 +317,7 @@ def dummy_like(hashes: Iterable[str]) -> str:
     hashes costs: same scheme, same rounds or cost factor.
 
     The schemes are ranked by their usual cost, bcrypt first, then by their work factor.
+    The cost of a bcrypt dummy is capped at 14, as it is computed at each reload.
 
     :param hashes: The stored hashes of a file
     :return: A stored hash, the SHA-512 dummy if none of the hashes can be verified
@@ -340,7 +345,8 @@ def dummy_like(hashes: Iterable[str]) -> str:
     factor = best[1]
     match best_scheme:
         case Scheme.BCRYPT if bcrypt is not None:
-            return bcrypt.hashpw(DUMMY_PASSWORD.encode("utf-8"), bcrypt.gensalt(factor)).decode("ascii")
+            salt = bcrypt.gensalt(min(factor, _MAX_DUMMY_BCRYPT_COST))
+            return bcrypt.hashpw(DUMMY_PASSWORD.encode("utf-8"), salt).decode("ascii")
 
         case Scheme.SHA256 | Scheme.SHA512 if factor != _DEFAULT_ROUNDS:
             prefix = "$5$" if best_scheme == Scheme.SHA256 else "$6$"

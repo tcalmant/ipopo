@@ -403,10 +403,11 @@ An unknown user is checked against a dummy hash before the store abstains, so th
 does not answer visibly faster than a known one. The dummy hash has the scheme and the
 rounds or cost factor of the most expensive entry of the file, the schemes ranked from
 bcrypt down to SHA-512, SHA-256, ``$apr1$``, ``{SHA}`` and plaintext: in a file mixing
-schemes or costs, a user with a cheaper entry still answers faster. Another residual
-leak cannot be closed there and is worth knowing: with several stores registered, an
-unknown user is consulted against every one of them while a known user stops at the
-first.
+schemes or costs, a user with a cheaper entry still answers faster. The cost of a
+bcrypt dummy is capped at 14, as it is computed at each reload: a known user with a
+costlier entry answers slower than an unknown one. Another residual difference cannot be
+closed there and is worth knowing: with several stores registered, an unknown user is
+consulted against every one of them while a known user stops at the first.
 
 The policy file
 ===============
