@@ -44,7 +44,7 @@ from pelix.ipopo.decorators import (
 )
 from pelix.misc.mqtt_client import PROP_MQTT_PASSWORD, MqttClient, MqttConnectionConfig, MqttMessage
 from pelix.security import Secret
-from pelix.utilities import to_iterable, to_str
+from pelix.utilities import to_iterable
 
 if TYPE_CHECKING:
     from pelix.framework import BundleContext
@@ -175,7 +175,9 @@ class MqttEventAdminBridge(services.ServiceEventHandler):
         if topic.lstrip("/").startswith(_PRIVATE_TOPIC_PREFIX):
             return False
 
-        return any(fnmatch.fnmatch(topic, shared) for shared in to_iterable(self._event_topics, False) or ())
+        return any(
+            fnmatch.fnmatchcase(topic, shared) for shared in to_iterable(self._event_topics, False) or ()
+        )
 
     def __on_connect(self, client: MqttClient, result_code: int) -> None:
         """
@@ -224,14 +226,17 @@ class MqttEventAdminBridge(services.ServiceEventHandler):
             # Not a topic to share
             return
 
+        # Work on a dict: the properties can be a read-only EventProperties (copy=False)
+        props = dict(properties)
+
         # Remove starting '/' in the event, and set up the flag
         if topic[0] == "/":
             topic = topic[1:]
-            properties[EVENT_PROP_STARTING_SLASH] = True
+            props[EVENT_PROP_STARTING_SLASH] = True
 
         # Prepare MQTT data
         mqtt_topic = self._make_topic(topic)
-        payload = json.dumps(properties).encode("utf-8")
+        payload = json.dumps(props).encode("utf-8")
 
         # Publish the event to everybody, with QOS 2
         if self._mqtt is not None:
@@ -256,23 +261,25 @@ class MqttEventAdminBridge(services.ServiceEventHandler):
         try:
             # Parse the event payload
             properties = json.loads(payload)
-        except ValueError as ex:
-            # Oops...
+        except (ValueError, RecursionError) as ex:
+            # Invalid or too deeply nested JSON
             _logger.error("Error parsing the payload of %s: %s", evt_topic, ex)
             return
 
-        # Check framework UID of the sender
-        try:
-            sender_uid = to_str(properties[services.EVENT_PROP_FRAMEWORK_UID])
-            if sender_uid == self._framework_uid:
-                # Loop back
-                return
+        if not isinstance(properties, dict):
+            _logger.debug("Ignored MQTT payload which is not a JSON object on %s", evt_topic)
+            return
 
-            # Set up source UID as an extra property
-            properties[EVENT_PROP_SOURCE_UID] = sender_uid
-        except KeyError:
-            # Not sent by us... continue
-            pass
+        # Check framework UID of the sender
+        sender_uid = properties.get(services.EVENT_PROP_FRAMEWORK_UID)
+        if not isinstance(sender_uid, str):
+            sender_uid = None
+        elif sender_uid == self._framework_uid:
+            # Loop back
+            return
+
+        # Always set up the source UID, even unknown, so that no bridge sends the event back
+        properties[EVENT_PROP_SOURCE_UID] = sender_uid
 
         # Update the topic if necessary
         if properties.pop(EVENT_PROP_STARTING_SLASH, False):

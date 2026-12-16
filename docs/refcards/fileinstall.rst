@@ -11,6 +11,9 @@ notify the associated listeners of any file change (addition, update and
 deletion).
 It was decided early on to use a second-based polling approach as it works on
 all systems.
+A new file which can't be read yet, or which is removed while the folder is
+scanned, is reported at a later poll, once readable. A folder which can't be
+listed is checked again at the next poll.
 
 Listeners registration
 ======================

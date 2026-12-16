@@ -366,9 +366,15 @@ class FileInstall(services.FileInstall):
                 continue
 
             # Look for files
-            filenames = {
-                filename for filename in os.listdir(folder) if os.path.isfile(os.path.join(folder, filename))
-            }
+            try:
+                filenames = {
+                    filename
+                    for filename in os.listdir(folder)
+                    if os.path.isfile(os.path.join(folder, filename))
+                }
+            except OSError:
+                # Folder removed since the check: try again later
+                continue
 
             # Prepare the sets
             added: set[str] = set()
@@ -381,9 +387,14 @@ class FileInstall(services.FileInstall):
                     # Get previous information
                     file_info = previous_info[filename]
                 except KeyError:
+                    try:
+                        previous_info[filename] = self.__get_file_info(folder, filename)
+                    except OSError:
+                        # Unreadable or already removed: try again at the next poll
+                        continue
+
                     # Unknown file: added one
                     added.add(filename)
-                    previous_info[filename] = self.__get_file_info(folder, filename)
                 else:
                     try:
                         # Known file name

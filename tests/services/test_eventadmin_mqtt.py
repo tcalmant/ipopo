@@ -7,9 +7,11 @@ Tests the EventAdmin MQTT bridge service
 """
 
 import json
+import ntpath
 import threading
 import unittest
 from typing import Any, ClassVar, cast
+from unittest import mock
 from unittest.mock import MagicMock
 
 import pelix.constants
@@ -17,10 +19,15 @@ import pelix.framework
 import pelix.services
 from pelix.internals.registry import ServiceRegistration
 from pelix.ipopo.constants import use_ipopo
+from pelix.services.eventdelivery import EventProperties
 
 try:
     from pelix.misc.mqtt_client import MqttClient, MqttMessage
-    from pelix.services.eventadmin_mqtt import EVENT_PROP_STARTING_SLASH, MqttEventAdminBridge
+    from pelix.services.eventadmin_mqtt import (
+        EVENT_PROP_SOURCE_UID,
+        EVENT_PROP_STARTING_SLASH,
+        MqttEventAdminBridge,
+    )
     from tests.mqtt_utilities import (
         MQTT_CERTS,
         MQTT_PASSWORD,
@@ -38,8 +45,6 @@ __version_info__ = (3, 3, 0)
 __version__ = ".".join(str(x) for x in __version_info__)
 
 MQTT_SERVER = find_mqtt_server()
-if not MQTT_SERVER:
-    raise unittest.SkipTest("No valid MQTT server found")
 
 # ------------------------------------------------------------------------------
 
@@ -172,6 +177,11 @@ class EventAdminMqttBridgeTest(unittest.TestCase):
     BRIDGE_MQTT: ClassVar[dict[str, Any]] = {"mqtt.host": MQTT_SERVER, "mqtt.port": PORT}
 
     framework: pelix.framework.Framework
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not MQTT_SERVER:
+            raise unittest.SkipTest("No valid MQTT server found")
 
     def assertDictContains(self, subset: dict[Any, Any], container: dict[Any, Any]) -> None:
         """
@@ -447,45 +457,6 @@ class EventAdminMqttBridgeTest(unittest.TestCase):
         finally:
             client.stop()
 
-    def test_shared_topics(self) -> None:
-        """
-        Tests the topics the bridge accepts to send to and receive from MQTT
-        """
-        prefix = "pelix/test/shared"
-        for event_topics, topic, shared in (
-            # Nothing is shared by default
-            (None, "some/topic", False),
-            ([], "some/topic", False),
-            ("some/*", "some/topic", True),
-            ("some/*", "/some/topic", False),
-            (["other", "/some/*"], "/some/topic", True),
-            ("*", "unrelated", True),
-            # Security events are never shared
-            ("*", "pelix/security/AUTH_SUCCESS", False),
-            ("pelix/security/*", "pelix/security/AUTH_FAILURE", False),
-            ("*", "/pelix/security/ACCESS_DENIED", False),
-        ):
-            with self.subTest(event_topics=event_topics, topic=topic):
-                bridge = MqttEventAdminBridge()
-                bridge._event_topics = event_topics
-                bridge._mqtt_topic = prefix
-                bridge._framework_uid = "local"
-                mqtt = bridge._mqtt = MagicMock()
-                event = bridge._event = MagicMock()
-
-                # Local event to MQTT
-                bridge.handle_event(topic, {pelix.services.EVENT_PROP_PROPAGATE: True})
-                self.assertEqual(mqtt.publish.called, shared)
-
-                # MQTT message to a local event
-                props: dict[str, Any] = {pelix.services.EVENT_PROP_FRAMEWORK_UID: "remote"}
-                if topic.startswith("/"):
-                    props[EVENT_PROP_STARTING_SLASH] = True
-                bridge.handle_mqtt_message(f"{prefix}/{topic.lstrip('/')}", json.dumps(props).encode())
-                self.assertEqual(event.post.called, shared)
-                if shared:
-                    self.assertEqual(event.post.call_args[0][0], topic)
-
 
 class EventAdminMqttBridgeTlsTest(EventAdminMqttBridgeTest):
     """
@@ -505,5 +476,133 @@ class EventAdminMqttBridgeTlsTest(EventAdminMqttBridgeTest):
 
     @classmethod
     def setUpClass(cls) -> None:
+        super().setUpClass()
         if not has_mqtt_secure_listeners():
             raise unittest.SkipTest("The MQTT broker has no TLS nor password listener")
+
+
+class EventAdminMqttBridgeUnitTest(unittest.TestCase):
+    """
+    Tests the EventAdmin MQTT bridge without broker
+    """
+
+    PREFIX = "pelix/test/shared"
+
+    def _make_bridge(self, event_topics: None | str | list[str]) -> MqttEventAdminBridge:
+        """
+        Prepares a bridge with mocked MQTT client and EventAdmin
+        """
+        bridge = MqttEventAdminBridge()
+        bridge._event_topics = event_topics
+        bridge._mqtt_topic = self.PREFIX
+        bridge._framework_uid = "local"
+        bridge._mqtt = MagicMock()
+        bridge._event = MagicMock()
+        return bridge
+
+    def test_shared_topics(self) -> None:
+        """
+        Tests the topics the bridge accepts to send to and receive from MQTT
+        """
+        prefix = self.PREFIX
+        for event_topics, topic, shared in (
+            # Nothing is shared by default
+            (None, "some/topic", False),
+            ([], "some/topic", False),
+            ("some/*", "some/topic", True),
+            ("some/*", "/some/topic", False),
+            (["other", "/some/*"], "/some/topic", True),
+            ("*", "unrelated", True),
+            # Security events are never shared
+            ("*", "pelix/security/AUTH_SUCCESS", False),
+            ("pelix/security/*", "pelix/security/AUTH_FAILURE", False),
+            ("*", "/pelix/security/ACCESS_DENIED", False),
+            # Topics aren't file names: case and backslashes count, even on Windows
+            ("pelix/*", "PELIX/Security/AUTH_SUCCESS", False),
+            ("pelix/*", "pelix\\security\\AUTH_SUCCESS", False),
+        ):
+            with (
+                self.subTest(event_topics=event_topics, topic=topic),
+                mock.patch("os.path.normcase", ntpath.normcase),
+            ):
+                bridge = self._make_bridge(event_topics)
+                mqtt = cast(MagicMock, bridge._mqtt)
+                event = cast(MagicMock, bridge._event)
+
+                # Local event to MQTT
+                bridge.handle_event(topic, {pelix.services.EVENT_PROP_PROPAGATE: True})
+                self.assertEqual(mqtt.publish.called, shared)
+
+                # MQTT message to a local event
+                props: dict[str, Any] = {pelix.services.EVENT_PROP_FRAMEWORK_UID: "remote"}
+                if topic.startswith("/"):
+                    props[EVENT_PROP_STARTING_SLASH] = True
+                bridge.handle_mqtt_message(f"{prefix}/{topic.lstrip('/')}", json.dumps(props).encode())
+                self.assertEqual(event.post.called, shared)
+                if shared:
+                    self.assertEqual(event.post.call_args[0][0], topic)
+
+    def test_event_properties(self) -> None:
+        """
+        Tests the bridge with the read-only properties given by EventAdmin with copy=False
+        """
+        for props_type in (dict, EventProperties):
+            for topic in ("/with/slash", "no/slash"):
+                with self.subTest(props_type=props_type.__name__, topic=topic):
+                    bridge = self._make_bridge("*")
+                    props = props_type({pelix.services.EVENT_PROP_PROPAGATE: True, "a": 1})
+
+                    bridge.handle_event(topic, cast(dict[str, Any], props))
+
+                    mqtt = cast(MagicMock, bridge._mqtt)
+                    mqtt_topic, payload = mqtt.publish.call_args[0]
+                    self.assertEqual(mqtt_topic, f"{self.PREFIX}/{topic.lstrip('/')}")
+                    self.assertEqual(
+                        json.loads(payload),
+                        {
+                            pelix.services.EVENT_PROP_PROPAGATE: True,
+                            "a": 1,
+                            **({EVENT_PROP_STARTING_SLASH: True} if topic.startswith("/") else {}),
+                        },
+                    )
+                    # The properties given to the other handlers are untouched
+                    self.assertNotIn(EVENT_PROP_STARTING_SLASH, props)
+
+    def test_mqtt_payloads(self) -> None:
+        """
+        Tests the payloads received from MQTT
+        """
+        uid_key = pelix.services.EVENT_PROP_FRAMEWORK_UID
+        propagate = {pelix.services.EVENT_PROP_PROPAGATE: True}
+        for payload, source in (
+            # Not a JSON object: ignored
+            (b"[1]", ...),
+            (b"null", ...),
+            (b"3", ...),
+            (b'"text"', ...),
+            (b"{", ...),
+            (b"[" * 200000, ...),
+            # Loop back
+            (json.dumps({uid_key: "local", **propagate}).encode(), ...),
+            # Posted with the source UID, even unknown, to never be sent back
+            (json.dumps({uid_key: "remote", **propagate}).encode(), "remote"),
+            (json.dumps(propagate).encode(), None),
+            (json.dumps({uid_key: 42, **propagate}).encode(), None),
+        ):
+            with self.subTest(payload=payload):
+                bridge = self._make_bridge("*")
+                event = cast(MagicMock, bridge._event)
+
+                bridge.handle_mqtt_message(f"{self.PREFIX}/some/topic", payload)
+
+                if source is ...:
+                    event.post.assert_not_called()
+                    continue
+
+                topic, props = event.post.call_args[0]
+                self.assertEqual(topic, "some/topic")
+                self.assertEqual(props[EVENT_PROP_SOURCE_UID], source)
+
+                # The posted event comes back to the bridge, which must not publish it
+                bridge.handle_event(topic, props)
+                cast(MagicMock, bridge._mqtt).publish.assert_not_called()
