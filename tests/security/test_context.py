@@ -91,7 +91,9 @@ class PropagationTest(unittest.TestCase):
             thread.start()
             thread.join()
 
-        self.assertIs(seen[0], ALICE if sys.flags.thread_inherit_context else ANONYMOUS)
+        # The flag only exists from Python 3.14
+        inherit = getattr(sys.flags, "thread_inherit_context", False)
+        self.assertIs(seen[0], ALICE if inherit else ANONYMOUS)
 
     def test_a_thread_running_a_copied_context_carries_it(self) -> None:
         """
