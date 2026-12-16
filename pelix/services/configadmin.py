@@ -433,6 +433,7 @@ class Configuration(services.Configuration):
 
         :param properties: the new set of properties for this configuration
         :raise IOError: Error storing the configuration
+        :raise ValueError: The persistence refused to store the configuration
         """
         self.update_if_different(properties or {})
 
@@ -443,6 +444,7 @@ class Configuration(services.Configuration):
         :param properties: the new set of properties for this configuration
         :return: True if the configuration has been updated
         :raise IOError: Error storing the configuration
+        :raise ValueError: The persistence refused to store the configuration
         """
         with self.__lock:
             if self.__deleted:
@@ -1637,12 +1639,19 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
 
         :param pid: A configuration PID
         :return: The name of the configuration file
-        :raise ValueError: The PID can't be used as a file name
+        :raise ValueError: The PID can't be used as a file name, or the
+                           persistence has no configuration folder
         """
+        # Read once: invalidate() can empty it while this method runs
+        conf_folder = self._conf_folder
+        if not conf_folder:
+            # Invalidated: an empty folder would be the working directory
+            raise ValueError("JSON persistence without configuration folder")
+
         if not pid or any(char in pid for char in PID_FORBIDDEN_CHARACTERS):
             raise ValueError(f"Invalid configuration PID: {pid!r}")
 
-        folder = os.path.abspath(self._conf_folder)
+        folder = os.path.abspath(conf_folder)
         path = os.path.abspath(os.path.join(folder, f"{pid}.config.js"))
         if os.path.dirname(path) != folder:
             # Double check: the file must be directly in the configuration folder
@@ -1750,7 +1759,7 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
             return os.path.isfile(self._get_file(pid))
         except ValueError as ex:
             # A PID we can't store can't exist
-            _logger.warning("Refused configuration PID: %s", ex)
+            _logger.warning("Configuration %r considered missing: %s", pid, ex)
             return False
 
     def load(self, pid: str) -> dict[str, Any]:
@@ -1760,7 +1769,8 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
         :param pid: A configuration PID
         :return: The properties in the configuration file
         :raise IOError: File not found/readable
-        :raise ValueError: Invalid PID or invalid file content
+        :raise ValueError: Invalid PID or invalid file content, or the
+                           persistence is invalidated
         """
         path = self._get_file(pid)
         with open(path) as filep:
@@ -1798,7 +1808,7 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
         :param pid: A configuration PID
         :param properties: Configuration values
         :raise IOError: File not writable
-        :raise ValueError: Invalid PID
+        :raise ValueError: Invalid PID, or the persistence is invalidated
         """
         path = self._get_file(pid)
 
@@ -1848,7 +1858,7 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
             return True
         except ValueError as ex:
             # A PID we can't store has nothing to delete
-            _logger.warning("Refused configuration PID: %s", ex)
+            _logger.warning("Configuration file of %r left in place: %s", pid, ex)
             return False
         except OSError:
             return False

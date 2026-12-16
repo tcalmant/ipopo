@@ -296,6 +296,9 @@ which is too deeply nested is refused with a ``ValueError``: the error is
 logged and the other configurations are still given to their managed
 services, at start-up and by File Install.
 
+Once invalidated, the JSON persistence refuses to read, write or delete a
+file: ``Configuration.update()`` then raises a ``ValueError``.
+
 Without this property, configurations are kept in memory by ``MemoryPersistence``
 and are lost when the framework stops. Set
 ``pelix.configadmin.persistence.default.disable`` to provide your own

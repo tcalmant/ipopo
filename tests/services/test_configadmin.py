@@ -1742,6 +1742,51 @@ class PersistenceDefaultsTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(service.received, [1, 2])
 
+    def test_invalidated_json_persistence(self) -> None:
+        """
+        Once invalidated, the JSON persistence doesn't fall back on the working
+        directory
+        """
+        old_cwd = os.getcwd()
+        work_dir = os.path.join(self.temp_dir, "cwd")
+        os.makedirs(work_dir)
+        os.chdir(work_dir)
+        self.addCleanup(os.chdir, old_cwd)
+        with open(os.path.join(work_dir, f"{self.PID}.config.js"), "w") as filep:
+            json.dump({"answer": 1}, filep)
+
+        persistence = JsonPersistence()
+        persistence._conf_folder = os.path.join(self.temp_dir, "conf")
+        persistence.validate(mock.Mock())
+        persistence.invalidate(mock.Mock())
+
+        self.assertRaises(ValueError, persistence.store, self.PID, {"answer": 42})
+        self.assertRaises(ValueError, persistence.load, self.PID)
+        self.assertFalse(persistence.exists(self.PID))
+        self.assertFalse(persistence.delete(self.PID))
+        self.assertEqual(os.listdir(work_dir), [f"{self.PID}.config.js"])
+        with open(os.path.join(work_dir, f"{self.PID}.config.js")) as filep:
+            self.assertEqual(json.load(filep), {"answer": 1})
+
+        # Invalidated while computing the file name: the folder is read once
+        class VanishingFolder(JsonPersistence):
+            reads: list[str]
+
+            @property
+            def _conf_folder(self) -> str:  # type: ignore[override]
+                return self.reads.pop(0) if self.reads else ""
+
+            @_conf_folder.setter
+            def _conf_folder(self, value: str) -> None:
+                pass
+
+        conf_folder = os.path.join(self.temp_dir, "conf")
+        vanishing = VanishingFolder()
+        vanishing.reads = [conf_folder]
+        vanishing.store(self.PID, {"answer": 42})
+        self.assertEqual(os.listdir(work_dir), [f"{self.PID}.config.js"])
+        self.assertEqual(os.listdir(conf_folder), [f"{self.PID}.config.js"])
+
     def test_memory_persistence(self) -> None:
         """
         The memory persistence keeps copies and reports unknown PIDs
@@ -1913,8 +1958,10 @@ class SecretKeysTest(unittest.TestCase):
         self.assertEqual(properties["number"], {"$secret": 42})
 
         # Only secrets get a JSON form
+        persistence = JsonPersistence()
+        persistence._conf_folder = self.temp_dir
         with self.assertRaises(TypeError):
-            JsonPersistence().store(self.PID, {"object": object()})
+            persistence.store(self.PID, {"object": object()})
 
 
 class _MutatingService(services.IManagedService):

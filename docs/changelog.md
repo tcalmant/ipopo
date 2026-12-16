@@ -395,7 +395,7 @@ Unreleased
   entry of the properties
 * ConfigAdmin: managed service factories (and managed services) sharing a PID
   are notified by decreasing service ranking
-* ConfigAdmin: the JSON persistence skips the malformed files, see the
+* ConfigAdmin: fixed several issues in the JSON persistence, see the
   ConfigAdmin reference card
 * **Breaking:** ConfigAdmin keeps the `str` and `bytes` values of the keys
   matching the new `pelix.security.secret_keys` framework property as
