@@ -690,6 +690,8 @@ Unreleased
   endpoints registry
 * The dispatcher servlet answers a 400 error to an invalid POST of endpoints,
   and imports none of them
+* The JSON-RPC, XML-RPC, Jabsorb-RPC and MQTT-RPC exporters release the services
+  they still export when they are invalidated
 
 ### Misc
 

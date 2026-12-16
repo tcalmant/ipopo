@@ -377,8 +377,11 @@ class AbstractRpcServiceExporter(pelix.remote.RemoteServiceExportProvider):
         """
         Component invalidated
         """
-        # Clean up the storage
-        self.__endpoints.clear()
+        with self.__lock:
+            # Release the services the dispatcher didn't unexport, then clean up the storage
+            for endpoint in self.__endpoints.values():
+                context.unget_service(endpoint.reference)
+            self.__endpoints.clear()
 
         # Clean up members
         self._context = None

@@ -571,6 +571,24 @@ class AbstractCommonExporterTest(unittest.TestCase):
         # Unregister the second service
         svc_reg_2.unregister()
 
+    def testExportInvalidate(self) -> None:
+        """
+        The services still exported when the exporter is invalidated are released
+        """
+        exporter = self._install_exporter()
+        context = self.framework.get_bundle_context()
+        svc_ref = context.register_service(
+            "sample.spec", DummyService(), {pelix.remote.PROP_EXPORTED_INTERFACES: "*"}
+        ).get_reference()
+
+        # Exported without the dispatcher, which won't unexport it
+        self.assertIsNotNone(exporter.export_service(svc_ref, "endpoint", self.framework_uid))
+        self.assertIn(svc_ref, self.framework.get_services_in_use())
+
+        with use_ipopo(context) as ipopo:
+            ipopo.kill("exporter")
+        self.assertNotIn(svc_ref, self.framework.get_services_in_use())
+
     def testExportDispatchConcurrent(self) -> None:
         """
         Calls must not fail while other services are exported or unexported
