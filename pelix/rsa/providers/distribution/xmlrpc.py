@@ -25,6 +25,7 @@ XmlRpc-on-HttpService-based Export and Import Distribution Providers
     limitations under the License.
 """
 
+import contextvars
 import logging
 import uuid
 import xmlrpc.client as xmlrpclib
@@ -158,7 +159,9 @@ class ServerDispatcher(SimpleXMLRPCDispatcher, Servlet):
             raise ValueError("Invalid method=" + method + ".  Must be of form <objectid>.<methodname>")
         # and call _dispatch_func/3
         if self._executor:
+            # The worker threads don't run in the context of the request: give them its subject
             return self._executor.submit(
+                contextvars.copy_context().run,
                 self._dispatch_func,
                 obj_method_list[0],
                 obj_method_list[1],

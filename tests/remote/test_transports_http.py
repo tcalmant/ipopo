@@ -39,7 +39,7 @@ from pelix.framework import Framework, FrameworkFactory, create_framework
 from pelix.internals.registry import ServiceReference
 from pelix.ipopo.constants import use_ipopo
 from pelix.remote import security
-from pelix.security import AccessDenied, AuthenticationRequired
+from pelix.security import AccessDenied, AuthenticationRequired, Subject, get_current_subject, run_as
 from tests.utilities import WrappedProcess
 
 try:
@@ -542,6 +542,20 @@ class RpcServletsTest(unittest.TestCase):
                     self.assertEqual(response.code, 200)
                     self.assertIn(message, str(response.content))
                     self.assertNotIn("secret.permission", str(response.content))
+
+    def test_rsa_caller_subject(self) -> None:
+        """
+        The RSA XML-RPC servlet calls the service as the caller, also from its pool of threads
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        from pelix.rsa.providers.distribution.xmlrpc import ServerDispatcher
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            servlet = ServerDispatcher(lambda *_: get_current_subject(), None, executor)
+            for name in ("alice", "bob"):
+                with self.subTest(name=name), run_as(Subject(name, authenticated=True)):
+                    self.assertEqual(servlet._dispatch_call("svc.method", ()).name, name)
 
 
 # ------------------------------------------------------------------------------

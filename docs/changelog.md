@@ -692,6 +692,8 @@ Unreleased
   and imports none of them
 * The JSON-RPC, XML-RPC, Jabsorb-RPC and MQTT-RPC exporters release the services
   they still export when they are invalidated
+* The services exported by the XML-RPC provider of Remote Service Admin are
+  called as the subject of the HTTP request
 
 ### Misc
 
