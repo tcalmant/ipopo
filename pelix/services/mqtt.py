@@ -128,6 +128,10 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
         self.__lock = threading.RLock()
         self.__stop_event = threading.Event()
 
+        # Guards the dictionaries only: Paho callbacks take it while holding Paho locks,
+        # so it must never be held while calling Paho
+        self.__state_lock = threading.Lock()
+
         # Notification pool
         self._pool: pelix.threadpool.ThreadPool | None = None
 
@@ -155,22 +159,26 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
         """
         Component invalidated
         """
-        # Stop the loop thread
+        # Stop the loop thread before the pool it feeds
         self.__stop_event.set()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
 
         # Stop the pool
         if self._pool is not None:
             self._pool.stop()
             self._pool = None
 
-        # Wait for the thread to stop
-        if self._thread is not None:
-            self._thread.join()
-            self._thread = None
-
         with self.__lock:
+            with self.__state_lock:
+                services_regs = list(self._services.values())
+                clients = list(self._clients.values())
+                self._clients.clear()
+                self._services.clear()
+
             # Unregister all services
-            for reg in self._services.values():
+            for reg in services_regs:
                 try:
                     reg.unregister()
                 except:  # noqa: E722, S110
@@ -178,12 +186,10 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
                     pass
 
             # Disconnect from all servers
-            for client in self._clients.values():
+            for client in clients:
                 client.disconnect()
 
             # Clean up
-            self._clients.clear()
-            self._services.clear()
             self._pool = None
             self._context = None
 
@@ -193,31 +199,36 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
         """
         Adds a topic listener
         """
-        try:
-            # Get current listeners
-            listeners = self._topics[topic]
-        except KeyError:
-            # New topic: subscribe to it
-            listeners = self._topics[topic] = set()
-            self.__subscribe(topic)
+        # The main lock keeps the (un)subscriptions in order
+        with self.__lock:
+            with self.__state_lock:
+                listeners = self._topics.setdefault(topic, set())
+                new_topic = not listeners
+                listeners.add(listener)
 
-        # Store the listener
-        listeners.add(listener)
+            if new_topic:
+                # New topic: subscribe to it
+                self.__subscribe(topic)
 
     def __remove_listener(self, topic: str, listener: services.MqttListener) -> None:
         """
         Removes a topic listener
         """
-        try:
-            listeners = self._topics[topic]
-            listeners.remove(listener)
-            if not listeners:
+        with self.__lock:
+            with self.__state_lock:
+                listeners = self._topics.get(topic)
+                if listeners is None or listener not in listeners:
+                    # Unused topic or listener not registered for it
+                    return
+
+                listeners.remove(listener)
+                unused_topic = not listeners
+                if unused_topic:
+                    del self._topics[topic]
+
+            if unused_topic:
                 # No more reference to the topic, unsubscribe
-                del self._topics[topic]
                 self.__unsubscribe(topic)
-        except KeyError:
-            # Unused topic or listener not registered for it
-            pass
 
     @BindField("_listeners")
     def _bind_listener(
@@ -269,12 +280,18 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
         """
         while not self.__stop_event.wait(0.1) and not self.__stop_event.is_set():
             # Copy clients using the lock
-            with self.__lock:
+            with self.__state_lock:
                 clients = list(self._clients.items())
 
             # Loop upon them
             for pid, client in clients:
-                rc = client.loop(0)
+                try:
+                    rc = client.loop(0)
+                except Exception:
+                    # Paho raises the errors of the callbacks: keep the other connections alive
+                    _logger.exception("Error in the loop of MQTT client %s", pid)
+                    continue
+
                 if rc != 0:
                     # Reconnect on error
                     # FIXME: do a better job
@@ -299,22 +316,27 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
 
             # Get all listeners matching this topic
             all_listeners: set[services.MqttListener] = set()
-            for subscription, listeners in self._topics.items():
-                if paho.topic_matches_sub(subscription, topic):
-                    all_listeners.update(listeners)
+            with self.__state_lock:
+                for subscription, listeners in self._topics.items():
+                    if paho.topic_matches_sub(subscription, topic):
+                        all_listeners.update(listeners)
 
             # Notify them using the pool
-            assert self._pool is not None
-            self._pool.enqueue(
+            pool = self._pool
+            if pool is None:
+                # Component invalidated
+                return
+
+            pool.enqueue(
                 self.__notify_listeners,
                 all_listeners,
                 topic,
                 msg.payload,
                 msg.qos,
             )
-        except KeyError:
-            # No listener for this topic
-            pass
+        except Exception:
+            # Paho would raise it from the loop of the client
+            _logger.exception("Error handling an MQTT message")
 
     @staticmethod
     def __notify_listeners(
@@ -333,14 +355,20 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
         """
         Subscribes to a topic in all servers
         """
-        for client in self._clients.values():
+        with self.__state_lock:
+            clients = list(self._clients.values())
+
+        for client in clients:
             client.subscribe(topic, 0)
 
     def __unsubscribe(self, topic: str) -> None:
         """
         Unsubscribes from the topic from all servers
         """
-        for client in self._clients.values():
+        with self.__state_lock:
+            clients = list(self._clients.values())
+
+        for client in clients:
             client.unsubscribe(topic)
 
     def updated(self, pid: str, properties: dict[str, Any]) -> None:
@@ -394,11 +422,13 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
                     return
 
                 # Store PID -> Client
-                self._clients[pid] = client
+                with self.__state_lock:
+                    self._clients[pid] = client
+                    topics = list(self._topics)
 
                 # Subscribe to topics
                 # TODO: handle the QOS
-                for topic in self._topics:
+                for topic in topics:
                     client.subscribe(topic, 0)
 
                 # Stop the Paho thread
@@ -410,7 +440,8 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
                 holder.registration = self._context.register_service(_MqttConnection, svc, props)
 
                 # Store PID -> ServiceRegistration
-                self._services[pid] = holder.registration
+                with self.__state_lock:
+                    self._services[pid] = holder.registration
 
             def on_disconnect(
                 client: paho.Client,
@@ -424,8 +455,9 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
                 """
                 _logger.warning("Disconnected from %s", host)
 
-                # Clear from the list of clients
-                del self._clients[pid]
+                # Clear from the list of clients, unless deleted() did it
+                with self.__state_lock:
+                    self._clients.pop(pid, None)
 
                 # Unregister service and clear reference
                 if holder.registration is not None:
@@ -459,18 +491,21 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
         with self.__lock:
             try:
                 # Pop from storage
-                client = self._clients.pop(pid)
-                reg = self._services.pop(pid)
+                with self.__state_lock:
+                    client = self._clients.pop(pid)
+                    reg = self._services.pop(pid)
             except KeyError:
                 # Not found...
                 _logger.error("Unknown connection ID: %s", pid)
-            else:
-                # Unregister mqtt.connection service
-                reg.unregister()
+                return
 
-                # Disconnect from server
-                client.disconnect()
-                _logger.debug("Disconnected from %s", client)
+        # Unregister without the lock: iPOPO may be binding a listener, which takes it,
+        # while holding the lock of a component which consumes the connection
+        reg.unregister()
+
+        # Disconnect from server
+        client.disconnect()
+        _logger.debug("Disconnected from %s", client)
 
     def publish(
         self, topic: str, payload: bytes, qos: int = 0, retain: bool = False, pid: str | None = None
@@ -485,14 +520,12 @@ class MqttConnectionFactory(services.MqttConnectorFactory):
         :param pid: Optional connection PID
         :raise KeyError: Invalid PID
         """
-        if pid:
-            # Targeted server
-            # TODO: check for success
-            self._clients[pid].publish(topic, payload, qos, retain)
-        else:
-            for client in self._clients.values():
-                # TODO: check for success of at least one publication
-                client.publish(topic, payload, qos, retain)
+        with self.__state_lock:
+            clients = [self._clients[pid]] if pid else list(self._clients.values())
+
+        for client in clients:
+            # TODO: check for success of at least one publication
+            client.publish(topic, payload, qos, retain)
 
 
 # ------------------------------------------------------------------------------

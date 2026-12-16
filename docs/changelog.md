@@ -384,6 +384,7 @@ Unreleased
   see the EventAdmin reference card
 * Fixed several issues in the EventAdmin MQTT bridge, see the EventAdmin
   reference card
+* Fixed several issues in the MQTT connection factory
 * Added the Typed Event bus (`pelix.services.typedevent`, component factory
   `pelix-services-typedevent-factory`), inspired by the OSGi Typed Event
   specification: events are dataclass instances, delivered to handlers by topic

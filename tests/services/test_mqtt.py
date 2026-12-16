@@ -10,9 +10,11 @@ import random
 import shutil
 import string
 import tempfile
+import threading
 import time
 import unittest
 from typing import Any
+from unittest import mock
 
 import pelix.framework
 from pelix import services
@@ -20,6 +22,7 @@ from pelix.internals.registry import ServiceReference
 
 try:
     from pelix.misc.mqtt_client import MqttClient
+    from pelix.services.mqtt import MqttConnectionFactory
     from tests.mqtt_utilities import find_mqtt_server
 except ImportError:
     raise unittest.SkipTest("MQTT client library not available")
@@ -30,8 +33,6 @@ __version_info__ = (3, 3, 0)
 __version__ = ".".join(str(x) for x in __version_info__)
 
 MQTT_SERVER = find_mqtt_server()
-if not MQTT_SERVER:
-    raise unittest.SkipTest("No valid MQTT server found")
 
 # ------------------------------------------------------------------------------
 
@@ -65,6 +66,11 @@ class MqttServiceTest(unittest.TestCase):
     framework: pelix.framework.Framework
     config_ref: ServiceReference[services.IConfigurationAdmin] | None
     config: services.IConfigurationAdmin
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not MQTT_SERVER:
+            raise unittest.SkipTest("No valid MQTT server found")
 
     def setUp(self) -> None:
         """
@@ -281,3 +287,117 @@ class MqttServiceTest(unittest.TestCase):
         # Clean up
         config.delete()
         config_2.delete()
+
+
+class MqttConnectionFactoryTest(unittest.TestCase):
+    """
+    Tests the MQTT connection factory without broker
+    """
+
+    def test_message_while_binding(self) -> None:
+        """
+        Tests messages received while listeners are bound and unbound, or once invalidated
+        """
+        factory = MqttConnectionFactory()
+        factory._pool = mock.MagicMock()
+        on_message = factory._MqttConnectionFactory__on_message  # type: ignore
+        msg = mock.MagicMock(topic="a/b", payload=b"", qos=0)
+
+        stop = threading.Event()
+
+        def churn() -> None:
+            i = 0
+            while not stop.is_set():
+                ref = mock.MagicMock()
+                ref.get_property.return_value = [f"t/{i % 50}/{j}" for j in range(20)]
+                listener = mock.MagicMock()
+                factory._bind_listener("_listeners", listener, ref)
+                factory._unbind_listener("_listeners", listener, ref)
+                i += 1
+
+        thread = threading.Thread(target=churn, daemon=True)
+        thread.start()
+        try:
+            with self.assertNoLogs("pelix.services.mqtt", "ERROR"):
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    on_message(None, None, msg)
+
+                # Component invalidated
+                factory._pool = None
+                on_message(None, None, msg)
+        finally:
+            stop.set()
+            thread.join()
+
+    def test_loop_errors(self) -> None:
+        """
+        Tests that an error in a client loop keeps the other connections serviced
+        """
+        factory = MqttConnectionFactory()
+        failing = mock.MagicMock()
+        failing.loop.side_effect = RuntimeError("Error in a callback")
+        working = mock.MagicMock()
+        working.loop.return_value = 0
+        factory._clients = {"failing": failing, "working": working}
+
+        thread = threading.Thread(target=factory._MqttConnectionFactory__clients_loop, daemon=True)  # type: ignore
+        with self.assertLogs("pelix.services.mqtt", "ERROR"):
+            thread.start()
+            try:
+                deadline = time.monotonic() + 5
+                while failing.loop.call_count < 3 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertGreaterEqual(failing.loop.call_count, 3)
+                self.assertTrue(thread.is_alive())
+                self.assertGreaterEqual(working.loop.call_count, 3)
+            finally:
+                factory._MqttConnectionFactory__stop_event.set()  # type: ignore
+                thread.join()
+
+    def test_disconnect_after_delete(self) -> None:
+        """
+        Tests a disconnection notified after the deletion of the configuration
+        """
+        factory = MqttConnectionFactory()
+        factory._context = mock.MagicMock()
+        with mock.patch("pelix.services.mqtt.paho.Client") as client_class:
+            client = client_class.return_value
+            client.connect.return_value = 0
+            factory.updated("pid", {"host": "localhost"})
+
+        client.on_connect(client, None, None, mock.MagicMock(is_failure=False), None)
+        self.assertIs(factory._clients["pid"], client)
+
+        factory.deleted("pid")
+        client.disconnect.assert_called_once()
+        self.assertNotIn("pid", factory._clients)
+
+        # Paho notifies the disconnection afterwards
+        client.on_disconnect(client, None, None, mock.MagicMock(), None)
+
+    def test_bind_while_deleting(self) -> None:
+        """
+        Tests a listener bound while the connection service is unregistered
+        """
+        factory = MqttConnectionFactory()
+        reg = mock.MagicMock()
+        factory._clients = {"pid": mock.MagicMock()}
+        factory._services = {"pid": reg}
+
+        ref = mock.MagicMock()
+        ref.get_property.return_value = "a/b"
+        bound = []
+
+        def unregister() -> None:
+            # iPOPO can bind a listener from another thread while the service is being unregistered
+            thread = threading.Thread(
+                target=lambda: bound.append(factory._bind_listener("_listeners", mock.MagicMock(), ref)),
+                daemon=True,
+            )
+            thread.start()
+            thread.join(5)
+
+        reg.unregister.side_effect = unregister
+        factory.deleted("pid")
+        self.assertEqual(len(bound), 1)
