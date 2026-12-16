@@ -11,6 +11,7 @@ import sys
 import unittest
 from collections.abc import Callable, Iterable
 from typing import Any, cast
+from unittest import mock
 
 import pelix.ldapfilter
 from pelix.ldapfilter import LDAPCriteria, get_ldap_filter
@@ -286,6 +287,25 @@ class LDAPUtilitiesTest(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(str(get_ldap_filter(text)), expected)
+
+    def testParseLDAPDuplicates(self) -> None:
+        """
+        Tests that the duplicates are removed without comparing the sub-filters one by one
+        """
+        many = "".join(f"(!(a={i}))" for i in range(50))
+        for text, size in (
+            (f"(&{many})", 50),
+            (f"(&{many}{many})", 50),
+            (f"(&(|{many}(b=1))(|(b=1){many}))", 51),
+        ):
+            with (
+                self.subTest(text=text),
+                mock.patch.object(pelix.ldapfilter.LDAPFilter, "__eq__", side_effect=AssertionError),
+                mock.patch.object(pelix.ldapfilter.LDAPCriteria, "__eq__", side_effect=AssertionError),
+            ):
+                ldap_filter = get_ldap_filter(text)
+                assert isinstance(ldap_filter, pelix.ldapfilter.LDAPFilter)
+                self.assertEqual(len(ldap_filter.subfilters), size)
 
     def testCombine(self) -> None:
         """
@@ -1039,6 +1059,16 @@ class LDAPFilterTest(unittest.TestCase):
         ldap_filter.append(criteria)
         self.assertIs(ldap_filter.normalize(), ldap_filter, "'Not' filter with 1 child must return itself")
 
+        # 'Not' filter of an empty filter: kept, and matches nothing
+        empty_not = pelix.ldapfilter.LDAPFilter(pelix.ldapfilter.NOT)
+        empty_not.append(pelix.ldapfilter.LDAPFilter(pelix.ldapfilter.AND))
+        parent = pelix.ldapfilter.LDAPFilter(pelix.ldapfilter.AND)
+        parent.append(criteria)
+        parent.append(empty_not)
+        self.assertIs(parent.normalize(), parent)
+        self.assertEqual(parent.subfilters, [criteria, empty_not])
+        self.assertFalse(parent.matches({"test": True}))
+
         # 'And', 'Or' filter
         for operator in (pelix.ldapfilter.AND, pelix.ldapfilter.OR):
             ldap_filter = pelix.ldapfilter.LDAPFilter(operator)
@@ -1046,6 +1076,21 @@ class LDAPFilterTest(unittest.TestCase):
             self.assertEqual(
                 ldap_filter.normalize(), criteria, "'And' or 'Or' with 1 child must return the child"
             )
+
+        # Sub-class keeping the normalize() of LDAPFilter, alone or nested
+        class SubFilter(pelix.ldapfilter.LDAPFilter):
+            pass
+
+        sub_filter = SubFilter(pelix.ldapfilter.OR)
+        sub_filter.append(criteria)
+        sub_filter.append(get_ldap_filter("(test2=False)"))
+        parent = pelix.ldapfilter.LDAPFilter(pelix.ldapfilter.AND)
+        parent.append(sub_filter)
+        parent.append(criteria)
+        for ldap_filter in (sub_filter, parent):
+            with self.subTest(ldap_filter=ldap_filter):
+                self.assertIs(ldap_filter.normalize(), ldap_filter)
+                self.assertEqual(len(ldap_filter.subfilters), 2)
 
     def testNormalizeDuplicates(self) -> None:
         """
@@ -1060,6 +1105,11 @@ class LDAPFilterTest(unittest.TestCase):
             sub = pelix.ldapfilter.LDAPFilter(pelix.ldapfilter.OR)
             for name in names:
                 sub.append(crit(name, "x", eq))
+            return sub
+
+        def negate(child: Any) -> pelix.ldapfilter.LDAPFilter:
+            sub = pelix.ldapfilter.LDAPFilter(pelix.ldapfilter.NOT)
+            sub.append(child)
             return sub
 
         cases: dict[str, Callable[[], list[Any]]] = {
@@ -1100,6 +1150,13 @@ class LDAPFilterTest(unittest.TestCase):
                 nested("b", "c"),
                 crit("a", "x", eq),
                 crit("b", "2", eq),
+            ],
+            "nested NOT duplicated": lambda: [
+                negate(crit("a", "1", eq)),
+                negate(nested("b", "c")),
+                negate(crit("a", "1", eq)),
+                negate(nested("c", "b")),
+                negate(crit("a", 1, eq)),
             ],
             "no duplicate": lambda: [crit(name, "1", eq) for name in "abcde"],
             "all duplicates": lambda: [crit("a", "1", eq) for _ in range(6)],
