@@ -281,11 +281,7 @@ Unreleased
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform
-* Fixed the basic HTTP service when its validation fails after the socket is
-  bound (e.g. a missing TLS certificate file): its invalidation blocked forever
-  in `shutdown()` and the port stayed bound. The socket is now closed
-* Fixed the basic HTTP service leaking its socket, until garbage collection,
-  when it can't bind it (e.g. a port already in use)
+* Fixed several issues in the start and stop of the HTTP services
 * HTTP sessions and login, for browsers: with `pelix.http.session.enabled`, a
   servlet gets the `HttpSession` of its request with `get_session(create)`, and
   calls `login(user, password)` and `logout()`. The password goes through
@@ -343,10 +339,6 @@ Unreleased
   a `HEAD` route is handled by the `GET` route
 * The basic HTTP service doesn't send the body of the answer to a `HEAD`
   request, as the asynchronous one already did
-* Async HTTP service: fixed the "Error closing the event loop" logged at stop
-  once the default executor of the loop had been used, by a servlet calling
-  `loop.run_in_executor(None, ...)` or `asyncio.to_thread()`, or by the
-  resolution of a host name. The executor is now shut down properly
 * The `path` type of the routes accepts any character, as the default type
   does, plus slashes: dots and dashes were refused, so a route like
   `/upload/<filename:path>` didn't match `file.txt`. It can contain `..`
@@ -369,11 +361,8 @@ Unreleased
   address of its host name, like the basic one. It listened on each address of
   the name (`::1` and `127.0.0.1` for `localhost`), on a different port each,
   and only announced one of them
-* Basic HTTP service: while it stops, a request which finds no servlet gets a
-  503 error and not a 404. The stop no longer accepts connections, cuts the
-  ones which sent nothing, tells the servlets that they are unbound, then
-  waits up to 5 seconds for the running requests. A servlet can stop the
-  service which runs it
+* The basic HTTP service answers 503 to the requests received while it stops,
+  waits up to 5 seconds for the running ones, and can be stopped by a servlet
 
 ### Services
 
