@@ -364,13 +364,21 @@ class _LineReader:
             if not self._wait_readable(deadline):
                 continue
 
+            tls = HAS_SSL and isinstance(self._connection, ssl.SSLSocket)
+            if tls:
+                # A blocking TLS socket waits for a full record: a client sending only part
+                # of one would keep this thread past the timeouts and the stop flag
+                self._connection.settimeout(POLL_INTERVAL)
             try:
                 chunk = self._connection.recv(4096)
-            except BlockingIOError:
+            except (BlockingIOError, TimeoutError):
                 # Readable socket, but not a full TLS record yet
                 continue
             except OSError:
                 chunk = b""
+            finally:
+                if tls:
+                    self._connection.settimeout(None)
 
             if chunk:
                 self._buffer.extend(chunk)

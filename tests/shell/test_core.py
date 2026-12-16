@@ -9,6 +9,7 @@ Tests the shell core module
 import os
 import random
 import sys
+import threading
 import unittest
 from io import StringIO
 from typing import Any, cast
@@ -405,6 +406,42 @@ class ShellCoreTest(unittest.TestCase):
         self.assertFalse(self.shell.execute("command", local_session()), "Error in executing 'command'")
         self.assertFalse(self._flag, "Command called")
 
+    def testConcurrentRegistration(self) -> None:
+        """
+        Commands run while others are registered and unregistered
+        """
+        errors: list[BaseException] = []
+        stop = threading.Event()
+
+        def churn() -> None:
+            while not stop.is_set():
+                for i in range(5):
+                    for j in range(5):
+                        self.shell.register_command(f"ns{i}", f"cmd{j}", self._command1)
+                for i in range(5):
+                    self.shell.unregister(f"ns{i}")
+
+        def run() -> None:
+            while not stop.is_set():
+                try:
+                    session = beans.ShellSession(beans.IOHandler(None, StringIO()), trusted=True)
+                    for line in ("help", "help ns1", "cmd1", "ns2.cmd2"):
+                        self.shell.execute(line, session)
+                    self.shell.get_namespaces()
+                except Exception as ex:  # noqa: BLE001
+                    errors.append(ex)
+                    stop.set()
+
+        threads = [threading.Thread(target=churn)] + [threading.Thread(target=run) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        stop.wait(2)
+        stop.set()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+
 
 # ------------------------------------------------------------------------------
 
@@ -584,6 +621,35 @@ class ShellCommandTest(unittest.TestCase):
             self.shell.execute("test.command", local_session()), "'test.command' can still be called"
         )
         self.assertFalse(service.flag, "Bad flag value")
+
+    def testWhiteboardConflict(self) -> None:
+        """
+        A provider declaring a command already registered doesn't remove it when it goes
+        """
+        calls: list[str] = []
+
+        class CommandService(ShellCommandsProvider):
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def get_namespace(self) -> str:
+                return "test"
+
+            def get_methods(self) -> list[tuple[str, ShellCommandMethod]]:
+                return [("command", self._command)]
+
+            def _command(self, io_handler: beans.ShellSession) -> None:
+                calls.append(self.name)
+
+        first = self.context.register_service(ShellCommandsProvider, CommandService("first"), {})
+        with self.assertLogs("pelix.shell.core", "ERROR"):
+            self.context.register_service(ShellCommandsProvider, CommandService("second"), {}).unregister()
+
+        self.assertTrue(self.shell.execute("test.command", local_session()), "'test.command' was removed")
+        self.assertEqual(calls, ["first"])
+
+        first.unregister()
+        self.assertFalse(self.shell.execute("test.command", local_session()), "'test.command' still there")
 
 
 # ------------------------------------------------------------------------------

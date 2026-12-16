@@ -8,13 +8,14 @@ Tests the iPOPO shell commands
 
 import unittest
 from io import StringIO
-from typing import Any
+from typing import Any, cast
 
 import pelix.framework
 import pelix.shell
 from pelix.ipopo.constants import use_ipopo
-from pelix.ipopo.decorators import ComponentFactory, Requires
-from pelix.shell import beans
+from pelix.ipopo.decorators import ComponentFactory, Requires, Validate
+from pelix.security import Authorization, Permission, Subject
+from pelix.shell import PERMISSION_DEBUG, PERMISSION_READ, beans
 
 # ------------------------------------------------------------------------------
 
@@ -221,3 +222,47 @@ class IPopoShellTest(unittest.TestCase):
             self.assertIn("spec.a & spec.b", output)
             self.assertIn("spec.a | spec.b", output)
             self.assertNotIn("spec.a & spec.a", output)
+
+    def testErrorDetails(self) -> None:
+        """
+        The error of a component is only shown to a trusted session or with the debug
+        permission
+        """
+
+        @ComponentFactory("shell-erroneous-factory")
+        class Erroneous:
+            @Validate
+            def validate(self, context: Any) -> None:
+                raise ValueError("secret detail")
+
+        granted: set[Permission] = set()
+
+        class FakeAuthorization:
+            def is_permitted(self, permission: Permission, subject: Subject | None = None) -> bool:
+                return permission in granted
+
+        context = self.framework.get_bundle_context()
+        context.register_service(Authorization, cast(Authorization, FakeAuthorization()), {})
+        with use_ipopo(context) as ipopo:
+            ipopo.register_factory(context, Erroneous)
+            with self.assertLogs("InstanceManager-shell-erroneous", "ERROR"):
+                ipopo.instantiate("shell-erroneous-factory", "shell-erroneous")
+
+        for trusted, permissions, shown in (
+            (True, set(), True),
+            (False, {PERMISSION_READ}, False),
+            (False, {PERMISSION_READ, PERMISSION_DEBUG}, True),
+        ):
+            with self.subTest(trusted=trusted, permissions=permissions):
+                granted.clear()
+                granted.update(permissions)
+                output = StringIO()
+                session = beans.ShellSession(
+                    beans.IOHandler(None, output),
+                    subject=Subject("reader", authenticated=True),
+                    trusted=trusted,
+                )
+                self.assertTrue(self.shell.execute("instance shell-erroneous", session))
+                self.assertIn("ERRONEOUS", output.getvalue())
+                self.assertEqual("secret detail" in output.getvalue(), shown)
+                self.assertEqual("Error trace" in output.getvalue(), shown)

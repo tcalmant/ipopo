@@ -34,7 +34,8 @@ import pelix.ipopo.constants
 import pelix.shell
 from pelix.ipopo.constants import IPopoService
 from pelix.ipopo.decorators import ComponentFactory, Instantiate, Provides, Requires
-from pelix.shell import PERMISSION_READ, CommandPermission
+from pelix.security import Authorization
+from pelix.shell import PERMISSION_DEBUG, PERMISSION_READ, CommandPermission
 from pelix.shell.completion import COMPONENT, DUMMY, FACTORY, FACTORY_PROPERTY
 from pelix.shell.completion.decorators import Completion
 
@@ -100,6 +101,7 @@ def requirement_specifications_to_str(details: dict[str, Any]) -> str:
 @ComponentFactory("ipopo-shell-commands-factory")
 @Requires("_ipopo", IPopoService)
 @Requires("_utils", pelix.shell.ShellUtils)
+@Requires("_authorization", Authorization, optional=True)
 @Provides(pelix.shell.ShellCommandsProvider)
 @Instantiate("ipopo-shell-commands")
 class IPopoCommands(pelix.shell.ShellCommandsProvider):
@@ -109,6 +111,7 @@ class IPopoCommands(pelix.shell.ShellCommandsProvider):
 
     _ipopo: IPopoService
     _utils: pelix.shell.ShellUtils
+    _authorization: Authorization | None
 
     def get_namespace(self) -> str:
         """
@@ -256,6 +259,21 @@ class IPopoCommands(pelix.shell.ShellCommandsProvider):
         session.write("\n".join(lines))
         return None
 
+    def _is_debug_allowed(self) -> bool:
+        """
+        Tells whether the current subject is granted the debug permission. Without an
+        authorization service, or if it fails, it is not.
+        """
+        authorization = self._authorization
+        if authorization is None:
+            return False
+
+        try:
+            return authorization.is_permitted(PERMISSION_DEBUG)
+        except Exception:
+            _logger.exception("Error checking the %s permission", PERMISSION_DEBUG)
+            return False
+
     @Completion(COMPONENT)
     @CommandPermission(PERMISSION_READ)
     def instance_details(self, session: "ShellSession", name: str) -> Any:
@@ -314,9 +332,13 @@ class IPopoCommands(pelix.shell.ShellCommandsProvider):
         # Error trace, for erroneous components
         error_trace = details["error_trace"]
         if error_trace:
-            lines.append(f"Error: {details['error']['type']}: {details['error']['message']}")
-            lines.append("Error trace:")
-            lines.append(error_trace)
+            # Like the errors of the commands: the trace describes the server and its data
+            if session.trusted or self._is_debug_allowed():
+                lines.append(f"Error: {details['error']['type']}: {details['error']['message']}")
+                lines.append("Error trace:")
+                lines.append(error_trace)
+            else:
+                lines.append(f"Error: the details need the {PERMISSION_DEBUG} permission")
 
         lines.append("")
         session.write("\n".join(lines))

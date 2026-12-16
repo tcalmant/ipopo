@@ -231,6 +231,23 @@ class RemoteShellLimitsTest(unittest.TestCase):
 
         wait_closed(stalled)
 
+    def test_partial_tls_record(self) -> None:
+        """
+        A client sending only part of a TLS record is disconnected after the login timeout
+        """
+        access = self.start_shell({PROP_LOGIN_TIMEOUT: 2}, tls=True)
+        client = Client(access, self.certs)
+        self.addCleanup(client.close)
+        client.read_until("Login: ")
+
+        # Header of a 16 KiB application data record, written under the TLS layer
+        sock = client._socket
+        socket.socket.sendall(sock, b"\x17\x03\x03\x40\x00")
+
+        start = time.monotonic()
+        self.assertIn(b"Timeout", wait_closed(sock))
+        self.assertLess(time.monotonic() - start, 5)
+
     def test_max_clients(self) -> None:
         """
         Clients past the limit are refused, and the slots are released
