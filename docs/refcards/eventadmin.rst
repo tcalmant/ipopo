@@ -417,6 +417,10 @@ When an MQTT message starting with the configured prefix is received, it is
 converted back to an event, given to EventAdmin, if its topic matches the
 ``event.topics`` filter.
 Loopback messages are detected and ignored to avoid loops.
+A payload which is not a JSON object is ignored.
+The received event gets a ``pelix.eventadmin.mqtt.source`` property, holding
+the framework UID of its sender, or ``None`` if the message doesn't give it:
+the bridges never send such an event back to the MQTT server.
 
 Nothing is shared until ``event.topics`` is set: list only the topics other
 entities of the MQTT server may see and send, as any client of the server can

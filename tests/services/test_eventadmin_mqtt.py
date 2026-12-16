@@ -23,7 +23,11 @@ from pelix.services.eventdelivery import EventProperties
 
 try:
     from pelix.misc.mqtt_client import MqttClient, MqttMessage
-    from pelix.services.eventadmin_mqtt import EVENT_PROP_STARTING_SLASH, MqttEventAdminBridge
+    from pelix.services.eventadmin_mqtt import (
+        EVENT_PROP_SOURCE_UID,
+        EVENT_PROP_STARTING_SLASH,
+        MqttEventAdminBridge,
+    )
     from tests.mqtt_utilities import (
         MQTT_CERTS,
         MQTT_PASSWORD,
@@ -563,3 +567,41 @@ class EventAdminMqttBridgeUnitTest(unittest.TestCase):
                     )
                     # The properties given to the other handlers are untouched
                     self.assertNotIn(EVENT_PROP_STARTING_SLASH, props)
+
+    def test_mqtt_payloads(self) -> None:
+        """
+        Tests the payloads received from MQTT
+        """
+        uid_key = pelix.services.EVENT_PROP_FRAMEWORK_UID
+        propagate = {pelix.services.EVENT_PROP_PROPAGATE: True}
+        for payload, source in (
+            # Not a JSON object: ignored
+            (b"[1]", ...),
+            (b"null", ...),
+            (b"3", ...),
+            (b'"text"', ...),
+            (b"{", ...),
+            # Loop back
+            (json.dumps({uid_key: "local", **propagate}).encode(), ...),
+            # Posted with the source UID, even unknown, to never be sent back
+            (json.dumps({uid_key: "remote", **propagate}).encode(), "remote"),
+            (json.dumps(propagate).encode(), None),
+            (json.dumps({uid_key: 42, **propagate}).encode(), None),
+        ):
+            with self.subTest(payload=payload):
+                bridge = self._make_bridge("*")
+                event = cast(MagicMock, bridge._event)
+
+                bridge.handle_mqtt_message(f"{self.PREFIX}/some/topic", payload)
+
+                if source is ...:
+                    event.post.assert_not_called()
+                    continue
+
+                topic, props = event.post.call_args[0]
+                self.assertEqual(topic, "some/topic")
+                self.assertEqual(props[EVENT_PROP_SOURCE_UID], source)
+
+                # The posted event comes back to the bridge, which must not publish it
+                bridge.handle_event(topic, props)
+                cast(MagicMock, bridge._mqtt).publish.assert_not_called()
