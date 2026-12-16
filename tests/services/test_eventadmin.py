@@ -6,11 +6,13 @@ Tests the EventAdmin service
 :author: Thomas Calmant
 """
 
+import ntpath
 import random
 import threading
 import time
 import unittest
 from typing import Any, cast
+from unittest import mock
 
 import pelix.constants
 import pelix.framework
@@ -155,10 +157,12 @@ class EventAdminTest(unittest.TestCase):
             self.eventadmin.send(topic)
             self.assertEqual(handler.pop_event(), topic)
 
-        # Send events, with a non-matching topic
-        for topic in ("/toto/titi/42", "/titi", "/toto/42"):
-            self.eventadmin.send(topic)
-            self.assertEqual(handler.pop_event(), None)
+        # Send events, with a non-matching topic. Topics aren't file names: case and backslashes
+        # count, even with the os.path.normcase() of Windows
+        with mock.patch("os.path.normcase", ntpath.normcase):
+            for topic in ("/toto/titi/42", "/titi", "/toto/42", "/TITI/toto", "\\titi\\toto"):
+                self.eventadmin.send(topic)
+                self.assertEqual(handler.pop_event(), None)
 
     def testFilters(self) -> None:
         """

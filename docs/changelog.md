@@ -379,6 +379,9 @@ Unreleased
   handlers one shared immutable `EventProperties` instead of a deep copy each,
   so that values which can't be copied (locks, connections) can travel with
   the event
+* **WARNING:** EventAdmin and its MQTT bridge match topics case-sensitively,
+  with `/` as the only separator, on every platform (it differed on Windows):
+  see the EventAdmin reference card
 * Added the Typed Event bus (`pelix.services.typedevent`, component factory
   `pelix-services-typedevent-factory`), inspired by the OSGi Typed Event
   specification: events are dataclass instances, delivered to handlers by topic

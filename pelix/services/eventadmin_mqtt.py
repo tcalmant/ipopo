@@ -175,7 +175,9 @@ class MqttEventAdminBridge(services.ServiceEventHandler):
         if topic.lstrip("/").startswith(_PRIVATE_TOPIC_PREFIX):
             return False
 
-        return any(fnmatch.fnmatch(topic, shared) for shared in to_iterable(self._event_topics, False) or ())
+        return any(
+            fnmatch.fnmatchcase(topic, shared) for shared in to_iterable(self._event_topics, False) or ()
+        )
 
     def __on_connect(self, client: MqttClient, result_code: int) -> None:
         """

@@ -171,7 +171,8 @@ Differences with the OSGi Event Admin
 
 * Topics are matched like file names (``fnmatch``), a superset of the OSGi scopes
   (``a/b``, ``a/b/*``, ``*``): ``?``, ``[...]`` and a ``*`` inside a topic are
-  accepted. Topics are not validated.
+  accepted. Topics are not validated. The match is case-sensitive on every
+  platform, and a backslash is not a separator.
 * A handler without ``event.topics`` receives every event whose properties match its filter,
   where OSGi delivers nothing.
 * Handlers are never black-listed, and the time they take is not limited.
