@@ -821,7 +821,11 @@ class ClientLimitsTest(unittest.TestCase):
         """
         Tests that the proxies of the imported services apply the limits and send the headers
         """
-        context = mock.Mock(get_property={pelix.remote.PROP_CLIENT_TIMEOUT: 0.5}.get)
+        # No credentials provider: the RSA importer asks them since it sends credentials
+        context = mock.Mock(
+            get_property={pelix.remote.PROP_CLIENT_TIMEOUT: 0.5}.get,
+            get_all_service_references=lambda *_: None,
+        )
         limits = commons.get_client_limits(context)
         headers = {"Authorization": "Basic dXNlcjpwYXNz"}
         container = XmlRpcImportContainer()
@@ -847,6 +851,30 @@ class ClientLimitsTest(unittest.TestCase):
                         self.assertLess(time.monotonic() - start, 5)
                         if sends_headers:
                             self.assertIn(b"authorization: basic dxnlcjpwyxnz", server.requests[-1].lower())
+
+    def test_access_url(self) -> None:
+        """
+        Tests that the importers only replace the server in the access URL given by the peer
+        """
+        context = mock.Mock(get_property={}.get, get_all_service_references=lambda *_: None)
+        for importer, url_property in (
+            (json_rpc.JsonRpcServiceImporter(), json_rpc.PROP_JSONRPC_URL),
+            (xml_rpc.XmlRpcServiceImporter(), xml_rpc.PROP_XMLRPC_URL),
+            (jabsorb_rpc.JabsorbRpcServiceImporter(), jabsorb_rpc.PROP_HTTP_ACCESSES),
+        ):
+            importer._context = context
+            for url, server, expected in (
+                ("http://{server}:8080/rpc", "10.0.0.1", "http://10.0.0.1:8080/rpc"),
+                ("http://{server}:8080/rpc", None, "http://localhost:8080/rpc"),
+                ("http://{server:>1000000}/x", "10.0.0.1", "http://{server:>1000000}/x"),
+                ("http://{server.__class__}/{0}/{nope}", "10.0.0.1", "http://{server.__class__}/{0}/{nope}"),
+            ):
+                with self.subTest(importer=type(importer).__name__, url=url, server=server):
+                    properties = {url_property: url, jabsorb_rpc.PROP_JABSORB_ENDPOINT_NAME: "name"}
+                    endpoint = ImportEndpoint("uid", "peer", [], "name", ["spec"], properties)
+                    endpoint.server = server
+                    proxy = importer.make_service_proxy(endpoint)
+                    self.assertEqual(proxy._ServiceCallProxy__url, expected)
 
 
 # ------------------------------------------------------------------------------

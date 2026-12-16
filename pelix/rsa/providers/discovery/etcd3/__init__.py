@@ -430,18 +430,28 @@ class Etcd3EndpointDiscovery(EndpointAdvertiser, EndpointSubscriber):
                 # update)
                 old_ts = old_ed.get_timestamp()
                 new_ts = new_ed.get_timestamp()
-                if new_ts > old_ts:
-                    self._remove_discovered_endpoint(old_ed.get_id())
-                    self._add_discovered_endpoint(endpoint_key.sessionid, new_ed)
-                    event_type = EndpointEvent.MODIFIED
+                if new_ts <= old_ts:
+                    # Same or older announcement: the listeners already know this one
                     _logger.debug(
-                        "session_id=%s modified endpoint key=%s value=%s",
+                        "session_id=%s ignored announcement of endpoint key=%s: not newer",
                         self._session_id,
                         endpoint_key,
-                        value,
                     )
+                    return
+
+                self._remove_discovered_endpoint(old_ed.get_id())
+                self._add_discovered_endpoint(endpoint_key.sessionid, new_ed)
+                event_type = EndpointEvent.MODIFIED
+                _logger.debug(
+                    "session_id=%s modified endpoint key=%s value=%s",
+                    self._session_id,
+                    endpoint_key,
+                    value,
+                )
         # fire event outside lock
-        self._fire_endpoint_event(event_type, new_ed)
+        self._fire_endpoint_event(
+            event_type, new_ed, old_ed if event_type == EndpointEvent.MODIFIED else None
+        )
 
     def _process_kv(self, key: str, value: str, add_remove: bool):
         endpoint_key = self._create_endpoint_key(key)
@@ -452,11 +462,13 @@ class Etcd3EndpointDiscovery(EndpointAdvertiser, EndpointSubscriber):
             else:
                 self._remove_endpoint(endpoint_key)
 
-    def _fire_endpoint_event(self, event_type: int, ed: EndpointDescription) -> None:
+    def _fire_endpoint_event(
+        self, event_type: int, ed: EndpointDescription, old_ed: EndpointDescription | None = None
+    ) -> None:
         # send notifications via thread so doesn't block asyncio loop thread
         assert self._loop is not None
         self._loop.run_in_executor(
-            self._call_executor, EndpointSubscriber._fire_endpoint_event, self, event_type, ed
+            self._call_executor, EndpointSubscriber._fire_endpoint_event, self, event_type, ed, old_ed
         )
 
     async def _putKV(self, key, value) -> rpc_pb2.PutResponse:

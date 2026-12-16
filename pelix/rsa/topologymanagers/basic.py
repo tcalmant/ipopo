@@ -90,6 +90,18 @@ class BasicTopologyManager(TopologyManager):
         ed = endpoint_event.get_endpoint_description()
         ed_id = ed.get_id()
 
+        if event_type in (EndpointEvent.ADDED, EndpointEvent.MODIFIED) and not self._accept_import(ed):
+            # Refused by the import filter: an import made before the update is closed
+            self._unimport_removed_endpoint(ed)
+            _logger.debug(
+                "BasicTopologyManager: endpoint refused by the import filter. endpoint.id=%s", ed_id
+            )
+            return
+
+        if event_type == EndpointEvent.MODIFIED and not self._update_imported_endpoint(ed):
+            # Refused before the update: import it now
+            event_type = EndpointEvent.ADDED
+
         if event_type == EndpointEvent.ADDED:
             # if it's an add event, we call handle_endpoint_added
             imported_reg = self._import_added_endpoint(ed)
@@ -104,11 +116,11 @@ class BasicTopologyManager(TopologyManager):
                     ed_id,
                     imported_reg.get_reference(),
                 )
-        elif event_type == EndpointEvent.REMOVED:
+        elif event_type in (EndpointEvent.REMOVED, EndpointEvent.MODIFIED_ENDMATCH):
+            # MODIFIED_ENDMATCH: the endpoint no longer matches our scope
             self._unimport_removed_endpoint(ed)
             _logger.debug("BasicTopologyManager: endpoint removed. endpoint.id=%s", ed_id)
         elif event_type == EndpointEvent.MODIFIED:
-            self._update_imported_endpoint(ed)
             _logger.debug("BasicTopologyManager: endpoint updated. endpoint.id=%s", ed_id)
 
 

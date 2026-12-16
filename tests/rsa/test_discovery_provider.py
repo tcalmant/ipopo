@@ -7,6 +7,8 @@ subscribers and the dispatch of endpoint events
 :author: Thomas Calmant
 """
 
+import importlib.util
+import json
 import unittest
 from typing import Any, cast
 
@@ -14,7 +16,7 @@ import pelix.framework
 from pelix.internals.registry import ServiceReference
 from pelix.ipopo.constants import use_ipopo
 from pelix.ipopo.decorators import ComponentFactory
-from pelix.rsa import get_current_time_millis, get_edef_props
+from pelix.rsa import ECF_ENDPOINT_TIMESTAMP, ENDPOINT_ID, get_current_time_millis, get_edef_props
 from pelix.rsa.endpointdescription import EndpointDescription
 from pelix.rsa.providers.discovery import (
     EndpointAdvertiser,
@@ -262,6 +264,35 @@ class EndpointSubscriberTest(unittest.TestCase):
         self.assertIs(ed, event.get_endpoint_description())
         self.assertEqual("(endpoint.id=*)", matched_filter)
 
+    def test_fire_modified_event(self) -> None:
+        """
+        A modification is given as MODIFIED, MODIFIED_ENDMATCH or ADDED depending on whether
+        the scope of the listener matched the previous and the new endpoint (OSGi 122.6.4)
+        """
+        # previous color, new color, expected event type (None: not notified)
+        for old_color, new_color, expected in (
+            ("blue", "blue", EndpointEvent.MODIFIED),
+            ("blue", "red", EndpointEvent.MODIFIED_ENDMATCH),
+            ("red", "blue", EndpointEvent.ADDED),
+            ("red", "red", None),
+        ):
+            with self.subTest(old_color=old_color, new_color=new_color):
+                self.setUp()
+                listener = self.add_listener("(color=blue)")
+                # Keeps a listener matching both, so that the event is never dropped as a whole
+                self.add_listener("(objectClass=*)")
+                old_ed = make_ed(extra={"color": old_color})
+                new_ed = make_ed(extra={"color": new_color})
+                self.subscriber._fire_endpoint_event(EndpointEvent.MODIFIED, new_ed, old_ed)
+                if expected is None:
+                    self.assertEqual([], listener.events)
+                else:
+                    self.assertEqual(1, len(listener.events))
+                    event, matched_filter = listener.events[0]
+                    self.assertEqual(expected, event.get_type())
+                    self.assertIs(new_ed, event.get_endpoint_description())
+                    self.assertEqual("(color=blue)", matched_filter)
+
     def test_fire_event_no_listener(self) -> None:
         """
         No matching listener: the event is dropped
@@ -311,6 +342,52 @@ class EndpointSubscriberTest(unittest.TestCase):
         self.assertIsNone(self.subscriber._remove_discovered_endpoint(ed_1.get_id()))
         self.assertIsNone(self.subscriber._has_discovered_endpoint(ed_1.get_id()))
         self.assertEqual([ed_2.get_id()], self.subscriber._get_endpointids_for_sessionid("session-1"))
+
+
+@unittest.skipIf(importlib.util.find_spec("grpc") is None, "grpc library not available")
+class Etcd3AnnouncementTest(unittest.TestCase):
+    """
+    Tests the events sent by the etcd3 discovery for the announcements it reads, without
+    an etcd server
+    """
+
+    def test_announcement_timestamp(self) -> None:
+        """
+        An announcement of a known endpoint is only an update when its timestamp is newer
+        """
+        from pelix.rsa.providers.discovery.etcd3 import Etcd3EndpointDiscovery
+
+        discovery = Etcd3EndpointDiscovery()
+        discovery._service_props = {}
+        # Synchronous notification, instead of the executor of the asyncio loop
+        discovery._fire_endpoint_event = lambda *args: EndpointSubscriber._fire_endpoint_event(  # type: ignore
+            discovery, *args
+        )
+        listener = RecordingListener()
+        discovery._add_endpoint_event_listener(
+            "_event_listeners",
+            cast(Any, listener),
+            cast(ServiceReference[Any], FakeReference("(objectClass=*)")),
+        )
+
+        timestamp = get_current_time_millis()
+        # timestamp offset of the announcement, expected event (None: no event)
+        for offset, expected in (
+            (0, EndpointEvent.ADDED),
+            (0, None),
+            (-10, None),
+            (10, EndpointEvent.MODIFIED),
+        ):
+            with self.subTest(offset=offset):
+                ed = make_ed(
+                    extra={ENDPOINT_ID: "etcd3-endpoint", ECF_ENDPOINT_TIMESTAMP: timestamp + offset}
+                )
+                key = discovery.EndpointKey("peer-session", ed.get_id())
+                listener.events.clear()
+                discovery._add_or_modify_endpoint(key, json.dumps(discovery._encode_description(ed)))
+                self.assertEqual(
+                    [event.get_type() for event, _ in listener.events], [] if expected is None else [expected]
+                )
 
 
 class EndpointSubscriberComponentTest(unittest.TestCase):

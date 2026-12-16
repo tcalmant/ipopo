@@ -360,13 +360,14 @@ class JabsorbRpcServiceImporter(commons.AbstractRpcServiceImporter):
         # Get the first URL in the list
         access_url = access_url.split(",")[0]
 
+        # Not format(): the URL comes from the peer
         if endpoint.server is not None:
             # Server information given
-            access_url = access_url.format(server=endpoint.server)
+            access_url = access_url.replace("{server}", endpoint.server)
         else:
             # Use the local IP as the source server, just in case
             local_server = "localhost"
-            access_url = access_url.format(server=local_server)
+            access_url = access_url.replace("{server}", local_server)
 
         # Compute the name
         name = endpoint.properties.get(PROP_JABSORB_ENDPOINT_NAME)

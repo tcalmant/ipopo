@@ -222,6 +222,8 @@ class EndpointEvent:
     ADDED = 1
     REMOVED = 2
     MODIFIED = 4
+    MODIFIED_ENDMATCH = 8
+    """ The endpoint was modified and no longer matches the scope of the listener """
 
     def __init__(self, event_type: int, endpoint_description: EndpointDescription) -> None:
         self._type = event_type
@@ -385,9 +387,38 @@ class EndpointSubscriber(abc.ABC):
 
             return None
 
-    def _fire_endpoint_event(self, event_type: int, ed: EndpointDescription) -> None:
-        listeners = self._get_matching_endpoint_event_listeners(ed)
-        if not listeners:
+    def _fire_endpoint_event(
+        self, event_type: int, ed: EndpointDescription, old_ed: EndpointDescription | None = None
+    ) -> None:
+        """
+        Notifies the listeners whose scope matches the endpoint
+
+        :param event_type: Kind of event
+        :param ed: The endpoint description
+        :param old_ed: Previous description of a MODIFIED endpoint, to tell the listeners
+            whose scope only matched it (MODIFIED_ENDMATCH) or only matches the new one (ADDED)
+        """
+        events: list[tuple[EndpointEventListener, str, int]] = [
+            (listener, matched_filter, event_type)
+            for listener, matched_filter in self._get_matching_endpoint_event_listeners(ed)
+        ]
+        if event_type == EndpointEvent.MODIFIED and old_ed is not None:
+            # OSGi RSA 122.6.4: a listener whose scope no longer matches gets MODIFIED_ENDMATCH.
+            # One whose scope didn't match before never saw the endpoint: it gets ADDED
+            old_listeners = self._get_matching_endpoint_event_listeners(old_ed)
+            old_ids = {id(listener) for listener, _ in old_listeners}
+            new_ids = {id(listener) for listener, _, _ in events}
+            events = [
+                (listener, matched_filter, kind if id(listener) in old_ids else EndpointEvent.ADDED)
+                for listener, matched_filter, kind in events
+            ]
+            events.extend(
+                (listener, matched_filter, EndpointEvent.MODIFIED_ENDMATCH)
+                for listener, matched_filter in old_listeners
+                if id(listener) not in new_ids
+            )
+
+        if not events:
             _logger.error(
                 "EndpointSubscriber._fire_endpoint_event found no matching "
                 "listeners for event_type=%s and endpoint=%s",
@@ -396,10 +427,10 @@ class EndpointSubscriber(abc.ABC):
             )
             return
 
-        event = EndpointEvent(event_type, ed)
-        for listener in listeners:
+        for listener, matched_filter, listener_event_type in events:
+            event = EndpointEvent(listener_event_type, ed)
             try:
-                listener[0].endpoint_changed(event, listener[1])
+                listener.endpoint_changed(event, matched_filter)
             except Exception:
                 _logger.exception(
                     "Exception calling endpoint event listener.endpoint_changed for listener=%s and event=%s",

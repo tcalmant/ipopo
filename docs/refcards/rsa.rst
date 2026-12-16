@@ -52,6 +52,15 @@ Module / Package           Description
 ``topologymanagers.basic`` Basic implementation of a Topology Manager
 ========================== ====================================================
 
+When a discovery provider modifies an endpoint, the endpoint event listeners
+whose scope matched its previous description but doesn't match the new one get
+a ``MODIFIED_ENDMATCH`` event (OSGi RSA 122.6.4): the basic topology manager
+then closes the import of the endpoint. A listener whose scope only matches the
+new description gets an ``ADDED`` event, so that the endpoint is imported.
+
+.. versionadded:: 3.3.0
+   The ``MODIFIED_ENDMATCH`` endpoint event.
+
 Like in :ref:`Pelix Remote Services <refcard_remote_services>`, a remote caller
 can only reach the public API of an exported service: the transport providers
 resolve the name given by the caller with
@@ -62,6 +71,68 @@ the attributes which aren't callable.
 .. versionchanged:: 3.2.2
    The name given by the caller was previously passed to ``getattr()`` without
    any check, letting a caller reach any member of the service.
+
+The calls to the services exported by the XML-RPC provider are also checked as
+described in :ref:`remote_services_security`: they need the permission given by
+the ``pelix.remote.permission`` property of the service, or
+``pelix.remote.call:<endpoint.id>`` when the HTTP service can be reached from
+other hosts, and only the members of an exported ``Protocol`` specification
+can be called. The permission is read from the current properties of the
+service only, so that a change after the export applies to the next calls: a
+``pelix.remote.permission`` given in the export properties is ignored, and
+left out of the endpoint description announced to the peers. The
+``endpoint.id`` of an export is a UUID generated when it is created, unless
+the exporter gives it in the properties passed to ``export_service`` or in the
+properties of the service (the export ones win, as for every property). A fixed
+``endpoint.id`` gives a stable ``pelix.remote.call:<endpoint.id>`` permission
+to write a policy with, for example:
+
+.. code-block:: python
+
+   rsa.export_service(svc_ref, {
+       "service.exported.interfaces": "*",
+       "endpoint.id": "sample-hello",
+   })
+
+The ``endpoint.id`` must be unique (OSGi RSA 122.4.3): an export using the
+``endpoint.id`` of another export of the framework fails, and its export
+registration holds the error. A service exported with several configurations
+needs a distinct ``endpoint.id`` for each one. The other ways to write a
+policy are setting ``pelix.remote.permission`` on the service, or granting
+``pelix.remote.call`` without resource. The
+``pelix.remote.allowed_clients`` and ``pelix.remote.auth.required`` properties
+of Pelix Remote Services don't apply to this provider.
+
+The XML-RPC importer sends the credentials given by the
+``pelix.remote.credentials.provider`` services, as the Pelix Remote Services
+importers do, with the transport name of their XML-RPC importer,
+``remote.xmlrpc``: one entry of a credentials provider covers both. Peers which
+send no credentials can only call the services exported on a loopback HTTP
+service or with a ``pelix.remote.permission`` of ``"*"``.
+
+The services imported by RSA have a ``service.ranking`` of -1, whatever the
+ranking announced by the peer: a local service of the default ranking always
+wins over an imported one, even when it is registered after the import. An
+update of the endpoint applies the same rules as the import: the reserved
+properties of the endpoint (RSA and ECF ones, ``service.ranking``...) stay out
+of the imported service.
+
+The ``pelix.rsa.topologymanager.import.filter`` framework property gives an
+LDAP filter the properties of an endpoint (``objectClass`` included) must match
+to be imported by the basic topology manager, on top of its scope, for example
+``(&(objectClass=sample.*)(endpoint.framework.uuid=...))``. It is distinct from
+the ``pelix.remote.import.filter`` property of Pelix Remote Services. The filter
+is checked when an endpoint is added and each time it is modified: an imported
+endpoint whose new properties don't match it is removed, and an endpoint which
+matches it after an update is imported. An invalid filter refuses every
+endpoint. The property is read at each event: changing it doesn't affect the
+endpoints already imported until their next update.
+
+.. versionchanged:: 3.3.0
+   The calls to the services exported by the XML-RPC provider are checked as
+   in Pelix Remote Services, and run as the authenticated caller. The XML-RPC
+   importer sends credentials. Imported services have a ranking of -1 instead
+   of the default ranking. Added the import filter of the topology manager.
 
 Providers included with Pelix/iPOPO
 ===================================
