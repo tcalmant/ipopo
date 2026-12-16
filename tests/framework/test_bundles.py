@@ -297,6 +297,15 @@ class BundlesTest(unittest.TestCase):
         found_bundle = self.framework.get_bundle_by_name(self.test_bundle_name)
         self.assertIsNone(found_bundle, "Bundle is still accessible by name through the framework")
 
+        # An uninstalled bundle can't come back outside the framework
+        module_: Any = bundle.get_module()
+        module_.started = False
+        for method in (bundle.start, bundle.update):
+            with self.subTest(method=method.__name__):
+                self.assertRaises(BundleException, method)
+                self.assertEqual(bundle.get_state(), Bundle.UNINSTALLED)
+                self.assertFalse(module_.started)
+
     def testConcurrentStop(self):
         """
         Tests that a stop waiting for the bundle lock doesn't stop it again

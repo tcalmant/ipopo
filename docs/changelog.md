@@ -85,6 +85,8 @@ Unreleased
   another thread is not found (`None`) until its installation ends, instead of
   being waited for
 * `Bundle.stop()` stops a bundle once, even when called concurrently
+* `Bundle.start()` and `Bundle.update()` raise a `BundleException` on an
+  uninstalled bundle, as in OSGi
 
 ### Security
 

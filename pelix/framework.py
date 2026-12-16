@@ -472,14 +472,18 @@ class Bundle:
         Starts the bundle. Does nothing if the bundle is already starting or
         active.
 
-        :raise BundleException: The framework is not yet started or the bundle
-                                activator failed.
+        :raise BundleException: The framework is not yet started, the bundle
+                                is uninstalled or its activator failed.
         """
         if self.__framework._state not in (Bundle.STARTING, Bundle.ACTIVE):
             # Framework is not running
             raise BundleException("Framework must be started before its bundles")
 
         with self._lock:
+            if self._state == Bundle.UNINSTALLED:
+                # Not in the framework anymore: nothing would stop it (OSGi Core, Bundle.start())
+                raise BundleException(f"Bundle {self.__name} is uninstalled")
+
             if self._state in (Bundle.ACTIVE, Bundle.STARTING):
                 # Already started bundle, do nothing
                 return False
@@ -616,11 +620,16 @@ class Bundle:
         Updates the bundle. If the new code can't be loaded, the previous one
         is restored and restarted if the bundle was active.
 
-        :raise BundleException: Invalid new metadata, or error loading the
-                                new code (the cause is chained). The
-                                ``UPDATE_FAILED`` event has been sent.
+        :raise BundleException: The bundle is uninstalled, or invalid new
+                                metadata or error loading the new code (the
+                                cause is chained, the ``UPDATE_FAILED`` event
+                                has been sent).
         """
         with self._lock:
+            if self._state == Bundle.UNINSTALLED:
+                # Same as start(): OSGi Core, Bundle.update()
+                raise BundleException(f"Bundle {self.__name} is uninstalled")
+
             # Was it active ?
             restart = self._state == Bundle.ACTIVE
 
