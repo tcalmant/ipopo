@@ -18,6 +18,7 @@ import socket
 import tempfile
 import threading
 import time
+import types
 import unittest
 from typing import Any, cast
 
@@ -292,6 +293,52 @@ class WriteWrapperTest(unittest.TestCase):
             self.assertIs(response._drain_task, task)
 
         asyncio.run(run())
+
+    def test_client_trickle(self) -> None:
+        """
+        Tests that a client reading a trickle gets cut like a stalled one: it must
+        read a whole write queue within the timeout, or the servlet holds its
+        thread for as long as the client wants
+        """
+        from pelix.http.basic_async import _SyncHTTPServletResponse
+
+        class Stream:
+            """
+            The connection to a client reading a block per delay
+            """
+
+            def __init__(self, delay: float) -> None:
+                self.delay = delay
+
+            async def write(self, data: bytes) -> None:
+                await asyncio.sleep(self.delay)
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever)
+        thread.start()
+        self.addCleanup(loop.close)
+        self.addCleanup(thread.join)
+        self.addCleanup(loop.call_soon_threadsafe, loop.stop)
+
+        # 1 KiB blocks, a 4 KiB queue to read every 0.5 s
+        for delay, cut in ((0.2, True), (0.01, False)):
+            with self.subTest(delay=delay):
+                request = types.SimpleNamespace(method="GET", transport=None)
+                response = _SyncHTTPServletResponse(cast(Any, request), loop, 4096, 0.5)
+                response._headers_set = True
+                response._stream = cast(Any, Stream(delay))
+                end = time.monotonic() + 3
+                try:
+                    while time.monotonic() < end:
+                        response.write(b"x" * 1024)
+                except TimeoutError:
+                    self.assertTrue(cut)
+                else:
+                    self.assertFalse(cut)
+                    response.wait_sent()
+                finally:
+                    # The loop owns the drain task
+                    loop.call_soon_threadsafe(response.end)
 
     def test_response_multiple_writes(self) -> None:
         """

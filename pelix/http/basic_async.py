@@ -337,6 +337,10 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         self._draining = False
         self._drain_task: asyncio.Task[None] | None = None
         self._failure: BaseException | None = None
+        # Bytes handed to aiohttp, and the deadline by which the client must have
+        # read a whole queue from the given count while the queue isn't empty
+        self._sent_size = 0
+        self._window: tuple[float, int] | None = None
 
     @property
     def streamed(self) -> bool:
@@ -497,9 +501,8 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         :raise TimeoutError: The client stopped reading for longer than the timeout
         """
         # aiohttp waits for the client to read without a deadline (StreamResponse.drain()):
-        # a client which never reads would keep the executor thread forever
-        deadline = self._deadline()
-        left = self._pending_size
+        # a client which never reads would keep the executor thread forever, and one
+        # reading a trickle nearly as long. It must read a whole queue per timeout.
         while True:
             if self._failure is not None:
                 if isinstance(self._failure, (ConnectionError, asyncio.CancelledError)):
@@ -511,12 +514,12 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
             if self._ended.is_set():
                 # The loop thread waits for the executor threads when the server stops
                 raise ConnectionAbortedError("The request handling has ended")
-            if self._pending_size < left:
-                # The client reads, slowly maybe: only a stalled one is cut
-                left = self._pending_size
-                deadline = self._deadline()
-            elif deadline is not None and time.monotonic() >= deadline:
-                self._time_out()
+            if self._timeout is not None:
+                now = time.monotonic()
+                if self._window is None or self._sent_size - self._window[1] >= self._queue_size:
+                    self._window = (now + self._timeout, self._sent_size)
+                elif now >= self._window[0]:
+                    self._time_out()
             self._condition.wait(self._WAIT_STEP)
 
     def _deadline(self) -> float | None:
@@ -596,6 +599,8 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
             while True:
                 with self._condition:
                     if not self._pending:
+                        # The client read everything: the next wait gets a new deadline
+                        self._window = None
                         self._draining = False
                         self._condition.notify_all()
                         return
@@ -605,6 +610,7 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
 
                 with self._condition:
                     self._pending.popleft()
+                    self._sent_size += len(data)
                     before = self._pending_size
                     self._pending_size -= len(data)
                     if before >= self._queue_size // 2 > self._pending_size:

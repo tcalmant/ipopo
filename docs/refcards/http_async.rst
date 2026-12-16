@@ -148,7 +148,11 @@ replace it if the servlet fails. From that size, or as soon as the servlet calls
 ``get_wfile().flush()``, the headers and the body written so far are sent, then
 the next writes are queued for the event loop, which sends them while the
 servlet goes on. Once 256 KiB wait in that queue, a write waits for the client
-to read: the memory held for a slow client stays bounded. A write failing in the
+to read: the memory held for a slow client stays bounded. While the queue isn't
+empty, the client must read a whole queue within ``pelix.http.socket_timeout``,
+or its connection is cut and the servlet gets a
+``TimeoutError``: a client reading a few bytes at a time would otherwise hold a
+thread of the executor. A write failing in the
 event loop, because the client left, is reported (as a ``ConnectionAbortedError``)
 by the next write, by
 ``flush()``, which waits for the queue to be sent, or when the servlet returns.
