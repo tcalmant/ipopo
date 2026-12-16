@@ -903,14 +903,17 @@ def get_log_level(level: str | int) -> int | None:
 
 def set_reuse_address(sock: socket.socket) -> None:
     """
-    Lets a server socket bind an address still held by the connections of a server
-    just stopped (TIME_WAIT), without letting another socket bind it while in use.
+    Lets a server socket bind the address of a server just stopped, without letting
+    another socket bind it while in use.
 
-    On POSIX, that is ``SO_REUSEADDR``. On Windows, ``SO_REUSEADDR`` lets any other
-    socket bind the port in use, with undefined delivery, and isn't needed to bind over
-    TIME_WAIT (see ``socket.create_server()``): the port is reserved with
-    ``SO_EXCLUSIVEADDRUSE`` instead. See "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE",
-    https://learn.microsoft.com/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse
+    On POSIX, that is ``SO_REUSEADDR``, which binds over the connections of the
+    previous server left in TIME_WAIT. On Windows, ``SO_REUSEADDR`` lets any other
+    socket bind the port in use, with undefined delivery: the port is reserved with
+    ``SO_EXCLUSIVEADDRUSE`` instead. There, a new server can't bind the port while a
+    connection accepted by the previous one is still active (being closed, with data
+    not yet acknowledged by its peer): binding it again right after a stop can then
+    fail with ``WSAEADDRINUSE``. See "SO_EXCLUSIVEADDRUSE socket option",
+    https://learn.microsoft.com/windows/win32/winsock/so-exclusiveaddruse
 
     :param sock: A socket, not yet bound
     """

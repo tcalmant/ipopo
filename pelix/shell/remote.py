@@ -1223,7 +1223,7 @@ def _create_server(
             max_clients,
             client_auth,
         )
-        # Reuse the address of a server just stopped
+        # Reuse or reserve the address, see set_reuse_address()
         utilities.set_reuse_address(server.socket)
         name = f"RemoteShell-{port}"
 
