@@ -395,16 +395,10 @@ Unreleased
   entry of the properties
 * ConfigAdmin: managed service factories (and managed services) sharing a PID
   are notified by decreasing service ranking
-* ConfigAdmin: added `Configuration.get_id()`, an identifier of the
-  configuration object which is not persisted, given to the listeners as the
-  new `configuration_id` field of `ConfigurationEvent`: a listener can tell
-  whether a `CM_DELETED` is about the configuration of its last `CM_UPDATED`,
-  or about an older one of the same PID
-* Fixed `Configuration.delete()` deleting the new configuration which took its
-  PID while the deletion was in progress. The configuration directory service
-  (`IConfigurationAdminDirectory`) has the new `delete_configuration()`
-  method, which removes a configuration object only if it is still the one of
-  its PID
+* ConfigAdmin: added `Configuration.get_id()` and the `configuration_id` field
+  of `ConfigurationEvent`, see the ConfigAdmin reference card
+* Fixed `Configuration.delete()` removing a new configuration of the same PID,
+  with the new `IConfigurationAdminDirectory.delete_configuration()` method
 * **Breaking:** ConfigAdmin keeps the `str` and `bytes` values of the keys
   matching the new `pelix.security.secret_keys` framework property as
   `pelix.security.Secret` objects owned by the configuration PID: they are what
@@ -587,16 +581,8 @@ Unreleased
   thread checked it while the configuration was being applied (e.g. the
   arrival of a required service): the handler now becomes valid only once the
   configured properties are set
-* Fixed a deadlock between the kill of a component using
-  `@RequiresConfiguration` and the deletion of its configuration
-  (`Configuration.delete()`), when another thread had taken its PID again
-  meanwhile: ConfigurationAdmin deleted the new configuration and notified the
-  component with its own lock held, while the kill takes that lock under the
-  lock of the component. The directory is now updated outside of that lock.
-  A thread recreating the PID meanwhile doesn't wait for that deletion
-  anymore: its `CM_UPDATED` event can arrive before the `CM_DELETED` events of
-  the deletion, as it already could without nested deletion (see the
-  ConfigAdmin reference card)
+* Fixed a deadlock between the kill of a `@RequiresConfiguration` component and
+  `Configuration.delete()` (see the ConfigAdmin reference card on event order)
 * Fixed deadlocks on the fields injected by `@Property`, `@HiddenProperty` and
   the controller of `@Provides`: each field had a lock shared by all the
   components of its factory, taken before the lock of the component when setting
