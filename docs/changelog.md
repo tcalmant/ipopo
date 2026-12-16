@@ -601,6 +601,8 @@ Unreleased
 * `reconfigure()` adds a new property even when its value is `None`
 * Fixed several issues in the handling of service events by the dependency
   handlers
+* The dependency handlers log once the error of a component refusing an
+  injected value, and release the service
 
 ### Shell
 

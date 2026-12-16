@@ -161,7 +161,12 @@ class BestDependency(requires.SimpleDependency):
                 self._current_ranking = new_ranking
                 self._pending_ref = None
 
-                self._ipopo_instance.bind(self, self._value, self.reference)
+                if not self._ipopo_instance.bind(self, self._value, self.reference):
+                    # Refused by the component (error logged): forget the service, never received
+                    self._value = None
+                    self.reference = None
+                    self._current_ranking = None
+                    self._context.unget_service(svc_ref)
 
     def on_service_departure(self, svc_ref: ServiceReference[Any]) -> None:
         """

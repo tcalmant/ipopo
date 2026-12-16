@@ -379,7 +379,12 @@ class SimpleDependency(_RuntimeDependency):
                 self._value = _get_service(self._context, svc_ref)
                 self.reference = svc_ref
 
-                self._ipopo_instance.bind(self, self._value, self.reference)
+                if not self._ipopo_instance.bind(self, self._value, self.reference):
+                    # Refused by the component (error logged): forget the service, never received
+                    self._value = None
+                    self.reference = None
+                    self._context.unget_service(svc_ref)
+                    return False
                 return True
 
         return None
@@ -576,7 +581,14 @@ class AggregateDependency(_RuntimeDependency):
                 self._future_value.append(service)
                 self.services[svc_ref] = service
 
-                self._ipopo_instance.bind(self, service, svc_ref)
+                if not self._ipopo_instance.bind(self, service, svc_ref):
+                    # Refused by the component (error logged): forget the service, never received
+                    del self.services[svc_ref]
+                    self._future_value.remove(service)
+                    if not self._future_value:
+                        self._future_value = None
+                    self._context.unget_service(svc_ref)
+                    return False
                 return True
 
             return None

@@ -451,7 +451,13 @@ class SimpleDependency(_RuntimeDependency):
                     self._keys[svc_ref] = prop_value
 
                     # Call back iPOPO
-                    self._ipopo_instance.bind(self, service, svc_ref)
+                    if not self._ipopo_instance.bind(self, service, svc_ref):
+                        # Refused by the component (error logged): forget the service, never received
+                        del self._future_value[prop_value]
+                        del self.services[svc_ref]
+                        del self._keys[svc_ref]
+                        self._context.unget_service(svc_ref)
+                        return False
                     return True
 
             return None
@@ -510,7 +516,11 @@ class SimpleDependency(_RuntimeDependency):
                         self._keys[svc_ref] = prop_value
 
                         # Notify the property modification, with a value change
-                        self._ipopo_instance.update(self, service, svc_ref, old_properties, True)
+                        if not self._ipopo_instance.update(self, service, svc_ref, old_properties, True):
+                            # Refused by the component (error logged): it still has the previous key
+                            del self._future_value[prop_value]
+                            self._future_value[old_value] = service
+                            self._keys[svc_ref] = old_value
                     else:
                         # Consider the service as gone
                         del self._future_value[old_value]
@@ -595,7 +605,13 @@ class AggregateDependency(_RuntimeDependency):
                     self.services[svc_ref] = service
                     self._keys[svc_ref] = prop_value
 
-                    self._ipopo_instance.bind(self, service, svc_ref)
+                    if not self._ipopo_instance.bind(self, service, svc_ref):
+                        # Refused by the component (error logged): forget the service, never received
+                        self.__remove_service(prop_value, service)
+                        del self.services[svc_ref]
+                        del self._keys[svc_ref]
+                        self._context.unget_service(svc_ref)
+                        return False
                     return True
 
             return None
@@ -659,7 +675,12 @@ class AggregateDependency(_RuntimeDependency):
                         self._keys[svc_ref] = prop_value
 
                         # Notify the property modification, with a value change
-                        self._ipopo_instance.update(self, service, svc_ref, old_properties, True)
+                        if not self._ipopo_instance.update(self, service, svc_ref, old_properties, True):
+                            # Refused by the component (error logged): it still has the previous key
+                            self.__remove_service(prop_value, service)
+                            if old_value is not None or self._allow_none:
+                                self.__store_service(old_value, service)
+                            self._keys[svc_ref] = old_value
                     else:
                         # Consider the service as gone
                         self.__remove_service(old_value, service)

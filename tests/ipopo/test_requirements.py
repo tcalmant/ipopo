@@ -18,6 +18,7 @@ from pelix.internals.registry import ServiceRegistration
 from pelix.ipopo import constants
 from pelix.ipopo.constants import IPopoEvent
 from pelix.ipopo.decorators import (
+    Bind,
     ComponentFactory,
     Property,
     Requires,
@@ -27,6 +28,7 @@ from pelix.ipopo.decorators import (
     RequiresMap,
     RequiresVarFilter,
     Temporal,
+    Unbind,
 )
 from pelix.ipopo.instance import StoredInstance
 from pelix.services.condition import CONDITION_ID, INSTANCE, SERVICE_CONDITION
@@ -882,12 +884,16 @@ class RequirementTest(unittest.TestCase):
 
     def testInjectionBundleException(self):
         """
-        Tests that a BundleException raised while injecting a service, found
-        by an event or by a scan of the registry, is logged as an error,
-        unlike a late event
+        Tests a component refusing the injection of a service, found by an
+        event or by a scan of the registry: the error is logged once and the
+        handler forgets the service, as the component never received it
         """
         context = self.framework.get_bundle_context()
         spec = "test.inject.error"
+        # Provided by another bundle: the framework ignores the services a bundle uses from itself
+        provider_bundle = context.install_bundle("tests.framework.simple_bundle")
+        provider_bundle.start()
+        provider = provider_bundle.get_bundle_context()
         for idx, requirement in enumerate(
             (
                 Requires("_svc", spec),
@@ -896,8 +902,8 @@ class RequirementTest(unittest.TestCase):
                 RequiresMap("_svc", spec, "key"),
                 RequiresMap("_svc", spec, "key", aggregate=True),
                 RequiresBroadcast("_svc", spec, optional=False),
-                RequiresVarFilter("_svc", spec, spec_filter="(key={key})"),
-                RequiresVarFilter("_svc", spec, aggregate=True, spec_filter="(key={key})"),
+                RequiresVarFilter("_svc", spec, spec_filter="(key=*)"),
+                RequiresVarFilter("_svc", spec, aggregate=True, spec_filter="(key=*)"),
                 Temporal("_svc", spec),
             )
         ):
@@ -908,34 +914,111 @@ class RequirementTest(unittest.TestCase):
             class Consumer:
                 armed = False
 
+                def __init__(self):
+                    self.calls = []
+
                 def __setattr__(self, name, value):
                     # The requirement decorator replaces a property: fail in __setattr__.
-                    # RequiresMap injects an empty dictionary at start
-                    if name == "_svc" and value and self.armed:
+                    # RequiresMap injects an empty dictionary at start, and the field
+                    # is reset after @Unbind (the Temporal proxy is kept): only fail
+                    # injections
+                    if name == "_svc" and value and self.armed and not self.__dict__.pop("unbound", False):
                         raise BundleException("injection failure")
                     super().__setattr__(name, value)
 
+                @Bind
+                def bind(self, svc, ref):
+                    self.calls.append(("bind", ref))
+
+                @Unbind
+                def unbind(self, svc, ref):
+                    self.calls.append(("unbind", ref))
+                    self.unbound = True
+
             self.ipopo.register_factory(context, Consumer)
-            for path in ("event", "scan"):
+            paths = ["event", "scan"]
+            if isinstance(requirement, RequiresMap):
+                paths.append("modify")
+            elif isinstance(requirement, Temporal):
+                paths.append("grace")
+
+            for path in paths:
                 with self.subTest(requirement=type(requirement).__name__, idx=idx, path=path):
                     name = f"inject-error-{idx}-{path}"
-                    registration = None
-                    Consumer.armed = True
+                    registrations: list[ServiceRegistration] = []
+                    services = [object(), object()]
                     try:
-                        with self.assertLogs(level="ERROR") as logs:
-                            if path == "event":
-                                self.ipopo.instantiate(f"inject-error-{idx}", name)
-                                registration = context.register_service(spec, object(), {"key": 1})
-                            else:
-                                registration = context.register_service(spec, object(), {"key": 1})
-                                self.ipopo.instantiate(f"inject-error-{idx}", name)
-                        self.assertIn(
-                            "injection failure",
+                        if path == "modify":
+                            # Bound under a key, then refused under the new one
+                            consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
+                            registrations.append(provider.register_service(spec, services[0], {"key": 1}))
+                            Consumer.armed = True
+                            with self.assertLogs(level="ERROR") as logs:
+                                registrations[0].set_properties({"key": 2})
+                        elif path == "grace":
+                            # Refused during the grace period of a previous service, which it ends
+                            consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
+                            previous = provider.register_service(spec, object(), {"key": 1})
+                            previous_ref = previous.get_reference()
+                            previous.unregister()
+                            Consumer.armed = True
+                            with self.assertLogs(level="ERROR") as logs:
+                                registrations.append(provider.register_service(spec, object(), {"key": 1}))
+                        else:
+                            Consumer.armed = True
+                            with self.assertLogs(level="ERROR") as logs:
+                                if path == "event":
+                                    consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
+                                    registrations.append(
+                                        provider.register_service(spec, object(), {"key": 1})
+                                    )
+                                else:
+                                    registrations.append(
+                                        provider.register_service(spec, object(), {"key": 1})
+                                    )
+                                    consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
+
+                        self.assertEqual(
                             [str(record.exc_info[1]) for record in logs.records if record.exc_info],
+                            ["injection failure"],
                         )
+                        first = registrations[0].get_reference()
+                        details = self.ipopo.get_instance_details(name)
+                        if path == "modify":
+                            # Still bound under its previous key, which the next service doesn't take
+                            Consumer.armed = False
+                            registrations.append(provider.register_service(spec, services[1], {"key": 2}))
+                            second = registrations[1].get_reference()
+                            expected = {1: services[0], 2: services[1]}
+                            if requirement._requirement.aggregate:
+                                expected = {key: [svc] for key, svc in expected.items()}
+                            self.assertEqual(consumer._svc, expected)
+                            self.assertEqual(consumer.calls, [("bind", first), ("bind", second)])
+                            continue
+
+                        # Forgotten and released by the handler, component left invalid
+                        self.assertEqual(details["dependencies"]["_svc"]["bindings"], [])
+                        self.assertEqual(details["state"], StoredInstance.INVALID)
+                        self.assertEqual(first.get_using_bundles(), [])
+                        if path == "grace":
+                            self.assertEqual(
+                                consumer.calls, [("bind", previous_ref), ("unbind", previous_ref)]
+                            )
+                            continue
+                        self.assertEqual(consumer.calls, [])
+
+                        # The next service is injected as usual, and only it is unbound
+                        Consumer.armed = False
+                        registrations.append(provider.register_service(spec, object(), {"key": 1}))
+                        second = registrations[1].get_reference()
+                        self.assertEqual(self.ipopo.get_instance_details(name)["state"], StoredInstance.VALID)
+                        self.ipopo.kill(name)
+                        self.assertEqual(consumer.calls, [("bind", second), ("unbind", second)])
+                        self.assertEqual(first.get_using_bundles(), [])
+                        self.assertEqual(second.get_using_bundles(), [])
                     finally:
                         Consumer.armed = False
-                        if registration is not None:
+                        for registration in registrations:
                             registration.unregister()
                         if self.ipopo.is_registered_instance(name):
                             self.ipopo.kill(name)

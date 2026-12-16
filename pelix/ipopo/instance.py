@@ -365,14 +365,20 @@ class StoredInstance:
 
     def bind(
         self, dependency: handlers_const.DependencyHandler, svc: T, svc_ref: ServiceReference[T]
-    ) -> None:
+    ) -> bool:
         """
         Called by a dependency manager to inject a new service and update the
         component life cycle.
+
+        :return: False if the component refused the injection (error logged): the
+                 handler must then forget the service, as the component never
+                 received it nor was called back
         """
         with self._lock:
-            self.__set_binding(dependency, svc, svc_ref)
+            if not self.__set_binding(dependency, svc, svc_ref):
+                return False
             self.check_lifecycle()
+            return True
 
     def update(
         self,
@@ -381,7 +387,7 @@ class StoredInstance:
         svc_ref: ServiceReference[T],
         old_properties: dict[str, Any],
         new_value: bool = False,
-    ) -> None:
+    ) -> bool:
         """
         Called by a dependency manager when the properties of an injected
         dependency have been updated.
@@ -391,10 +397,14 @@ class StoredInstance:
         :param svc_ref: The reference of the injected service
         :param old_properties: Previous properties of the dependency
         :param new_value: If True, inject the new value of the handler
+        :return: False if the component refused the new value (error logged):
+                 the handler must then restore its previous value
         """
         with self._lock:
-            self.__update_binding(dependency, svc, svc_ref, old_properties, new_value)
+            if not self.__update_binding(dependency, svc, svc_ref, old_properties, new_value):
+                return False
             self.check_lifecycle()
+            return True
 
     def unbind(
         self, dependency: handlers_const.DependencyHandler, svc: T, svc_ref: ServiceReference[T]
@@ -1207,20 +1217,21 @@ class StoredInstance:
 
     def __set_binding(
         self, dependency: handlers_const.DependencyHandler, service: T, reference: ServiceReference[T]
-    ) -> None:
+    ) -> bool:
         """
         Injects a service in the component
 
         :param dependency: The dependency handler
         :param service: The injected service
         :param reference: The reference of the injected service
+        :return: False if the component refused the injection
         """
         field = dependency.get_field()
         if not field:
             raise ValueError("Trying to bind a field with no name")
 
-        # Set the value
-        setattr(self.instance, field, dependency.get_value())
+        if not self.__inject(field, dependency):
+            return False
 
         # Call the component back
         self.safe_callback(constants.IPOPO_CALLBACK_BIND, service, reference)
@@ -1233,6 +1244,20 @@ class StoredInstance:
         )
 
         self.__fire_binding_event(constants.IPopoEvent.BOUND, field)
+        return True
+
+    def __inject(self, field: str, dependency: handlers_const.DependencyHandler) -> bool:
+        """
+        Sets the value of an injected field, before any call back
+
+        :return: False if the component refused the value (error logged)
+        """
+        try:
+            setattr(self.instance, field, dependency.get_value())
+        except Exception:
+            self._logger.exception("Component '%s': error injecting field %s", self.name, field)
+            return False
+        return True
 
     def __update_binding(
         self,
@@ -1241,7 +1266,7 @@ class StoredInstance:
         reference: ServiceReference[T],
         old_properties: dict[str, Any],
         new_value: bool,
-    ) -> None:
+    ) -> bool:
         """
         Calls back component binding and field binding methods when the
         properties of an injected dependency have been updated.
@@ -1251,14 +1276,14 @@ class StoredInstance:
         :param reference: The reference of the injected service
         :param old_properties: Previous properties of the dependency
         :param new_value: If True, inject the new value of the handler
+        :return: False if the component refused the new value
         """
         field = dependency.get_field()
         if not field:
             raise ValueError("Trying to update a field with no name")
 
-        if new_value:
-            # Set the value
-            setattr(self.instance, field, dependency.get_value())
+        if new_value and not self.__inject(field, dependency):
+            return False
 
         # Call the component back
         self.__safe_field_callback(
@@ -1270,6 +1295,7 @@ class StoredInstance:
         )
 
         self.safe_callback(constants.IPOPO_CALLBACK_UPDATE, service, reference, old_properties)
+        return True
 
     def __unset_binding(
         self, dependency: handlers_const.DependencyHandler, service: T, reference: ServiceReference[T]

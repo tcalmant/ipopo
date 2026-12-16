@@ -317,7 +317,12 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
             self._future_len += 1
 
             # Bind it
-            self._ipopo_instance.bind(self, svc, svc_ref)
+            if not self._ipopo_instance.bind(self, svc, svc_ref):
+                # Refused by the component (error logged): forget the service, never received
+                del self._services[svc_ref]
+                self._future_len -= 1
+                self._context.unget_service(svc_ref)
+                return False
             return True
 
     def on_service_departure(self, svc_ref: ServiceReference[Any]) -> bool:
