@@ -32,6 +32,7 @@ import logging
 import socket
 import ssl
 import threading
+import time
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -635,6 +636,12 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
     """
 
     daemon_threads = False
+    # HTTPServer sets SO_REUSEADDR: on Windows, it lets another socket bind the port in use,
+    # and which socket then gets the connections is undefined (see set_reuse_address())
+    allow_reuse_address = False
+
+    # Set when the server stops: until then, connections are closed as socketserver does
+    graceful_deadline: float | None = None
 
     def __init__(
         self,
@@ -662,24 +669,48 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         self.request_queue_size = request_queue_size
 
         # Set up the server, socket, ... but do not bind immediately
+        self._logger = logger
         HTTPServer.__init__(self, server_address, request_handler_class, False)
         self.server_name = server_address[0]
         self.server_port = server_address[1]
+        self._setup_socket()
 
+        # Bind & accept
+        self.server_bind()
+        self.server_activate()
+
+    def _setup_socket(self) -> None:
+        """
+        Sets the options of the server socket which must be set before its bind
+        """
+        utilities.set_reuse_address(self.socket)
         if self.address_family == socket.AF_INET6:
             # Explicitly ask to be accessible both by IPv4 and IPv6
             try:
                 pelix.ipv6utils.set_double_stack(self.socket)
             except AttributeError:
-                if logger is not None:
-                    logger.exception("System misses IPv6 constant")
+                if self._logger is not None:
+                    self._logger.exception("System misses IPv6 constant")
             except OSError:
-                if logger is not None:
-                    logger.exception("Error setting up IPv6 double stack")
+                if self._logger is not None:
+                    self._logger.exception("Error setting up IPv6 double stack")
 
-        # Bind & accept
-        self.server_bind()
-        self.server_activate()
+    def _renew_socket(self) -> None:
+        """
+        Replaces the server socket which failed to bind by a new one
+        """
+        self.socket.close()
+        self.socket = socket.socket(self.address_family, self.socket_type)
+        self._setup_socket()
+
+    def shutdown_request(self, request: Any) -> None:
+        """
+        While the server stops, lets the client end its connection before closing it,
+        so that the port can be bound again on Windows (see utilities.close_gracefully())
+        """
+        if self.graceful_deadline is not None:
+            utilities.close_gracefully(request, self.graceful_deadline - time.monotonic())
+        super().shutdown_request(request)
 
     def server_bind(self) -> None:
         """
@@ -687,7 +718,7 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
 
         See https://ironpython.codeplex.com/workitem/29477
         """
-        TCPServer.server_bind(self)
+        utilities.retry_bind(lambda: TCPServer.server_bind(self), self._renew_socket)
         host, port = self.socket.getsockname()[:2]
         self.server_port = port
         try:
@@ -898,6 +929,10 @@ class HttpServiceImpl(AbstractHttpService):
 
         # Shutdown server (if active)
         if self._server is not None:
+            # The connections ending from now on are closed gracefully, all within this delay
+            cast(_HttpServerFamily, self._server).graceful_deadline = (
+                time.monotonic() + utilities.GRACEFUL_CLOSE_TIMEOUT
+            )
             self._server.shutdown()
 
             # Wait for the thread to stop...
