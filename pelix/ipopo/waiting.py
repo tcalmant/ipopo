@@ -88,6 +88,10 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         # Some locking
         self.__lock = threading.RLock()
 
+        # Set before _stop() removes the listeners: tells a late service event
+        # that the listener it adds would never be removed
+        self.__stopped = False
+
     def _try_instantiate(
         self, context: BundleContext, ipopo: IPopoService, factory: str, component: str
     ) -> None:
@@ -168,6 +172,8 @@ class IPopoWaitingListImpl(IPopoWaitingList):
         if self.__context is None:
             raise ValueError("Missing context for iPOPO waiting list")
 
+        self.__stopped = True
+
         # Unregisters the iPOPO service listener
         self.__context.remove_service_listener(self)
 
@@ -202,6 +208,10 @@ class IPopoWaitingListImpl(IPopoWaitingList):
             # iPOPO service registered: register to factory events
             with use_ipopo(context) as ipopo:
                 ipopo.add_listener(self)
+                if self.__stopped:
+                    # _stop() ran meanwhile: both calls hold the listeners lock of
+                    # iPOPO, so either it removed this listener or this sees the flag
+                    ipopo.remove_listener(self)
 
     def handle_ipopo_event(self, event: IPopoEvent) -> None:
         """

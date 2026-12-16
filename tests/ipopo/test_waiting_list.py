@@ -6,6 +6,7 @@ Tests the iPOPO waiting list service
 :author: Thomas Calmant
 """
 
+import threading
 import unittest
 from typing import Any
 from unittest import mock
@@ -13,6 +14,7 @@ from unittest import mock
 from pelix.framework import FrameworkFactory
 from pelix.internals.events import ServiceEvent
 from pelix.ipopo import constants
+from pelix.ipopo.constants import use_ipopo
 from pelix.ipopo.decorators import ComponentFactory
 from pelix.ipopo.waiting import IPopoWaitingListImpl
 from tests.ipopo import install_bundle, install_ipopo
@@ -346,8 +348,9 @@ class WaitingListTest(unittest.TestCase):
 
     def testEventDuringClear(self):
         """
-        An event handled while the waiting list is cleared, from the thread
-        stopping its bundle, must be ignored without an error
+        An event handled or a method called while the waiting list is stopped
+        and cleared, from the thread stopping its bundle, must end without an
+        error and without leaving a listener behind
         """
         assert self.framework is not None
         install_ipopo(self.framework)
@@ -362,7 +365,9 @@ class WaitingListTest(unittest.TestCase):
                 waiting = IPopoWaitingListImpl(context)
 
                 def get_kind(waiting: IPopoWaitingListImpl = waiting, kind: int = kind) -> int:
-                    # Cleared right after the handler checked its context
+                    # Stopped and cleared, as by its activator, right after the
+                    # handler checked its context
+                    waiting._stop()
                     waiting._clear()
                     return kind
 
@@ -371,6 +376,42 @@ class WaitingListTest(unittest.TestCase):
 
                 # A late event, once cleared, is ignored too
                 getattr(waiting, handler)(event)
+
+                # No listener left behind in iPOPO
+                with use_ipopo(context) as ipopo:
+                    self.assertFalse(ipopo.remove_listener(waiting))
+
+        class ClearingLock:
+            """
+            Clears the waiting list each time it is released, between the check
+            of the context by a method and its use
+            """
+
+            def __init__(self, waiting: IPopoWaitingListImpl) -> None:
+                self.waiting = waiting
+                self.lock = threading.RLock()
+
+            def __enter__(self) -> None:
+                self.lock.acquire()
+
+            def __exit__(self, *_: object) -> None:
+                self.lock.release()
+                self.waiting._clear()
+
+        for method, queued in (("add", False), ("update", True), ("remove", True)):
+            with self.subTest(method=method):
+                waiting = IPopoWaitingListImpl(context)
+                if queued:
+                    # Unknown factory: the component stays in the queue
+                    waiting.add(FACTORY_A, NAME_A)
+
+                waiting._IPopoWaitingListImpl__lock = ClearingLock(waiting)  # type: ignore[attr-defined]
+                if method == "add":
+                    waiting.add(FACTORY_A, NAME_A)
+                elif method == "update":
+                    waiting.update(NAME_A, {"answer": 42})
+                else:
+                    waiting.remove(NAME_A)
 
 
 # ------------------------------------------------------------------------------
