@@ -297,6 +297,26 @@ class DefaultExecutorServlet:
         await response.send_content(200, "ok", "text/plain")
 
 
+class BlockingServlet:
+    """
+    Synchronous servlet which answers once released
+    """
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def do_GET(
+        self, request: http.AbstractHTTPServletRequest, response: http.AbstractHTTPServletResponse
+    ) -> None:
+        """
+        Waits to be released, then answers
+        """
+        self.entered.set()
+        self.release.wait(10)
+        response.send_content(200, "done", "text/plain")
+
+
 class DefaultExecutorStopTest(unittest.TestCase):
     """
     Tests the stop of the async service once the default executor of its loop has been used
@@ -328,6 +348,48 @@ class DefaultExecutorStopTest(unittest.TestCase):
 
                 with self.assertNoLogs(level="ERROR"):
                     kill_server(ipopo, "test-async-executor")
+
+    def test_servlet_outlives_stop(self) -> None:
+        """
+        A synchronous servlet still running when the stop gives up waiting for
+        the server thread ends its request, then that thread closes the loop
+        """
+        framework = FrameworkFactory.get_framework()
+        framework.start()
+        self.addCleanup(FrameworkFactory.delete_framework)
+        ipopo = install_ipopo(framework)
+        framework.install_bundle("pelix.http.basic_async").start()
+        servlet = BlockingServlet()
+        self.addCleanup(servlet.release.set)
+        framework.get_bundle_context().register_service(
+            http.HTTP_SERVLET, servlet, {http.HTTP_SERVLET_PATH: "/blocking"}
+        )
+
+        svc = cast(
+            Any, instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-blocked", "127.0.0.1", 0)
+        )
+        loop: asyncio.AbstractEventLoop = svc._loop
+        thread: threading.Thread = svc._thread
+        conn = httplib.HTTPConnection("127.0.0.1", svc.get_access()[1], timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/blocking")
+        self.assertTrue(servlet.entered.wait(10))
+
+        # Don't wait 5 seconds for a stop which can't end in time
+        svc._stop_done_event.wait = lambda timeout=None: False
+        with self.assertNoLogs(level="ERROR"):
+            kill_server(ipopo, "test-async-blocked")
+            self.assertTrue(loop.is_running())
+
+            servlet.release.set()
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), b"done")
+
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+
+        self.assertTrue(loop.is_closed())
 
 
 # ------------------------------------------------------------------------------
