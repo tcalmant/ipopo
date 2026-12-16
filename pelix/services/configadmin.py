@@ -1447,8 +1447,9 @@ class ConfigurationAdmin(services.IConfigurationAdmin):
         pid = configuration.get_pid()
 
         # Remove this object only, outside of the lock: a new configuration
-        # can have taken the PID meanwhile and must be kept. The directory is
-        # a service: it must not be called with the lock held
+        # can have taken the PID meanwhile and must be kept. A directory
+        # update can lead to a nested deletion and its notifications, while
+        # the kill of a component takes this lock under the component's one
         if not directory_updated:
             self._directory.delete_configuration(configuration)
 
