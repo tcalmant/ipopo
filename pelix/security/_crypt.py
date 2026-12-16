@@ -42,6 +42,7 @@ import base64
 import hashlib
 import hmac
 import re
+from collections.abc import Iterable
 from enum import Enum
 from typing import assert_never
 
@@ -67,6 +68,7 @@ __all__ = [
     "apr1",
     "classify",
     "dummy_hash",
+    "dummy_like",
     "sha_crypt",
     "verify",
 ]
@@ -126,6 +128,18 @@ _DES_CRYPT = re.compile(rf"^[{re.escape(_ITOA64)}]{{13}}$")
 
 # Matches the optional "rounds=" parameter of a SHA-crypt salt
 _ROUNDS = re.compile(r"^rounds=(\d+)$")
+
+# Matches a complete bcrypt hash: cost, then 22 characters of salt and 31 of checksum
+_BCRYPT = re.compile(r"\$2[aby]\$(\d{2})\$[./A-Za-z0-9]{53}", re.ASCII)
+
+# SHA-crypt rounds when the hash doesn't say
+_DEFAULT_ROUNDS = 5000
+
+# Salt of the dummy hashes
+_DUMMY_SALT = "pelix.dummy.slt"
+
+# Schemes by increasing usual cost, to pick the dummy hash of a file
+_COST_ORDER = (Scheme.PLAINTEXT, Scheme.SHA1, Scheme.APR1, Scheme.SHA256, Scheme.SHA512, Scheme.BCRYPT)
 
 # SHA-crypt parameters, per digest
 _SHA_CRYPT = {
@@ -293,6 +307,49 @@ def dummy_hash(scheme: Scheme) -> str:
     return _DUMMY_HASHES[scheme]
 
 
+def dummy_like(hashes: Iterable[str]) -> str:
+    """
+    Returns a hash over the dummy password costing what the most expensive of the given
+    hashes costs: same scheme, same rounds or cost factor.
+
+    The schemes are ranked by their usual cost, bcrypt first, then by their work factor.
+
+    :param hashes: The stored hashes of a file
+    :return: A stored hash, the SHA-512 dummy if none of the hashes can be verified
+    """
+    best: tuple[int, int] | None = None
+    best_scheme = Scheme.SHA512
+    for stored in hashes:
+        try:
+            scheme = classify(stored)
+        except UnsupportedHash:
+            continue
+
+        factor = _work_factor(stored, scheme)
+        if factor is None:
+            # Refused at verification, so it costs nothing
+            continue
+
+        rank = (_COST_ORDER.index(scheme), factor)
+        if best is None or rank > best:
+            best, best_scheme = rank, scheme
+
+    if best is None:
+        return _DUMMY_HASHES[Scheme.SHA512]
+
+    factor = best[1]
+    match best_scheme:
+        case Scheme.BCRYPT if bcrypt is not None:
+            return bcrypt.hashpw(DUMMY_PASSWORD.encode("utf-8"), bcrypt.gensalt(factor)).decode("ascii")
+
+        case Scheme.SHA256 | Scheme.SHA512 if factor != _DEFAULT_ROUNDS:
+            prefix = "$5$" if best_scheme == Scheme.SHA256 else "$6$"
+            return sha_crypt(DUMMY_PASSWORD, f"{prefix}rounds={factor}${_DUMMY_SALT}$", best_scheme)
+
+        case _:
+            return _DUMMY_HASHES[best_scheme]
+
+
 # ------------------------------------------------------------------------------
 
 
@@ -308,6 +365,40 @@ def _equals(computed: str, stored: str) -> bool:
     :return: True if both are equal
     """
     return hmac.compare_digest(computed.encode("utf-8"), stored.encode("utf-8"))
+
+
+def _work_factor(stored: str, scheme: Scheme) -> int | None:
+    """
+    Reads the work factor of a stored hash: SHA-crypt rounds or bcrypt cost.
+
+    :param stored: The hash as it appears in the file
+    :param scheme: Its scheme
+    :return: The work factor, 0 for schemes without one, None if verifying it is refused
+    """
+    match scheme:
+        case Scheme.SHA256 | Scheme.SHA512:
+            match = _ROUNDS.match(stored[3:].split("$", 1)[0])
+            if match is None:
+                return _DEFAULT_ROUNDS
+
+            rounds = int(match.group(1))
+            return max(rounds, 1000) if rounds <= MAX_ROUNDS else None
+
+        case Scheme.BCRYPT:
+            # A malformed entry is refused at once by bcrypt: it must not set the cost
+            match = _BCRYPT.fullmatch(stored)
+            if match is None:
+                return None
+
+            # The range bcrypt accepts
+            cost = int(match.group(1))
+            return cost if 4 <= cost <= 31 else None
+
+        case _:
+            return 0
+
+
+# ------------------------------------------------------------------------------
 
 
 def _has_md5() -> bool:
@@ -413,7 +504,7 @@ def sha_crypt(password: str, stored: str, scheme: Scheme) -> str:
     prefix = "$5$" if scheme == Scheme.SHA256 else "$6$"
 
     fields = stored[len(prefix) :].split("$")
-    rounds = 5000
+    rounds = _DEFAULT_ROUNDS
     explicit_rounds = False
     match = _ROUNDS.match(fields[0]) if fields else None
     if match is not None:

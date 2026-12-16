@@ -400,9 +400,13 @@ build cannot verify is reported with its file and line number, and its user is l
 operator at deploy time. A world-readable password file is reported too.
 
 An unknown user is checked against a dummy hash before the store abstains, so that it
-does not answer visibly faster than a known one. One residual leak cannot be closed
-there and is worth knowing: with several stores registered, an unknown user is
-consulted against every one of them while a known user stops at the first.
+does not answer visibly faster than a known one. The dummy hash has the scheme and the
+rounds or cost factor of the most expensive entry of the file, the schemes ranked from
+bcrypt down to SHA-512, SHA-256, ``$apr1$``, ``{SHA}`` and plaintext: in a file mixing
+schemes or costs, a user with a cheaper entry still answers faster. Another residual
+leak cannot be closed there and is worth knowing: with several stores registered, an
+unknown user is consulted against every one of them while a known user stops at the
+first.
 
 The policy file
 ===============

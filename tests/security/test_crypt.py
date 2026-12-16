@@ -362,6 +362,40 @@ class DummyHashTest(unittest.TestCase):
                 self.assertEqual(_crypt.classify(stored), scheme)
                 self.assertTrue(_crypt.verify(_crypt.DUMMY_PASSWORD, stored))
 
+    def test_the_dummy_costs_what_the_most_expensive_entry_costs(self) -> None:
+        """
+        Same scheme and same work factor, or a known user answers visibly slower than
+        an unknown one
+        """
+        sha512 = _crypt.dummy_hash(_crypt.Scheme.SHA512)
+        cases: list[tuple[list[str], str]] = [
+            ([], sha512),
+            (["plain"], _crypt.DUMMY_PASSWORD),
+            ([Sha1Test.VECTOR, "plain"], Sha1Test.VECTOR[:5]),
+            ([Sha1Test.VECTOR, Apr1Test.VECTORS["a"], sha512], sha512),
+            (["$6$rounds=5000$Salt1234$x"], sha512),
+            (["$6$rounds=20000$Salt1234$x", "$6$Salt1234$x"], "$6$rounds=20000$"),
+            (["$5$rounds=20000$Salt1234$x", "$5$rounds=2000$Salt1234$x"], "$5$rounds=20000$"),
+            # The real check of an entry over the cap is refused at once
+            ([f"$6$rounds={_crypt.MAX_ROUNDS + 1}$Salt1234$x", Sha1Test.VECTOR], Sha1Test.VECTOR[:5]),
+        ]
+        if importlib.util.find_spec("bcrypt") is not None:
+            import bcrypt
+
+            well_formed = bcrypt.hashpw(b"hunter2", bcrypt.gensalt(5, b"2b")).decode("ascii")
+            cases += [
+                ([well_formed, sha512], "$2b$05$"),
+                # A malformed entry is refused at once, whatever cost it claims
+                (["$2b$17$typo", sha512], sha512),
+                (["$2b$\u00b3\u00b9$" + "a" * 53, Sha1Test.VECTOR], Sha1Test.VECTOR[:5]),
+            ]
+
+        for hashes, expected in cases:
+            with self.subTest(hashes=hashes):
+                stored = _crypt.dummy_like(hashes)
+                self.assertTrue(stored.startswith(expected), stored)
+                self.assertTrue(_crypt.verify(_crypt.DUMMY_PASSWORD, stored))
+
 
 # ------------------------------------------------------------------------------
 
