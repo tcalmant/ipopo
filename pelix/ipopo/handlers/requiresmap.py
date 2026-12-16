@@ -208,6 +208,9 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
         # Reference -> Service
         self.services: dict[ServiceReference[Any], Any] = {}
 
+        # Reference -> Key it is stored under (events can carry older properties)
+        self._keys: dict[ServiceReference[Any], Any] = {}
+
         # Future injected dictionary
         self._future_value: dict[str | None, Any] = {}
 
@@ -239,6 +242,7 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
         been called
         """
         self.services.clear()
+        self._keys.clear()
         self._future_value.clear()
         self._ipopo_instance = None
         self._context = None
@@ -443,6 +447,7 @@ class SimpleDependency(_RuntimeDependency):
                     # Store the information
                     self._future_value[prop_value] = service
                     self.services[svc_ref] = service
+                    self._keys[svc_ref] = prop_value
 
                     # Call back iPOPO
                     self._ipopo_instance.bind(self, service, svc_ref)
@@ -464,8 +469,8 @@ class SimpleDependency(_RuntimeDependency):
                 # Get the service instance
                 service = self.services.pop(svc_ref)
 
-                # Get the key property
-                prop_value = svc_ref.get_property(self._key)
+                # Get the key the service is stored under
+                prop_value = self._keys.pop(svc_ref)
 
                 # Remove the injected service
                 del self._future_value[prop_value]
@@ -492,7 +497,7 @@ class SimpleDependency(_RuntimeDependency):
                     raise ValueError("Requirement not set up")
 
                 # Get the property values
-                old_value = old_properties.get(self._key)
+                old_value = self._keys[svc_ref]
                 prop_value = svc_ref.get_property(self._key)
                 service = self.services[svc_ref]
 
@@ -501,6 +506,7 @@ class SimpleDependency(_RuntimeDependency):
                         # New property accepted and not yet in use
                         del self._future_value[old_value]
                         self._future_value[prop_value] = service
+                        self._keys[svc_ref] = prop_value
 
                         # Notify the property modification, with a value change
                         self._ipopo_instance.update(self, service, svc_ref, old_properties, True)
@@ -508,6 +514,7 @@ class SimpleDependency(_RuntimeDependency):
                         # Consider the service as gone
                         del self._future_value[old_value]
                         del self.services[svc_ref]
+                        del self._keys[svc_ref]
                         self._ipopo_instance.unbind(self, service, svc_ref)
                 else:
                     # Notify the property modification
@@ -585,6 +592,7 @@ class AggregateDependency(_RuntimeDependency):
                     # Store the information
                     self.__store_service(prop_value, service)
                     self.services[svc_ref] = service
+                    self._keys[svc_ref] = prop_value
 
                     self._ipopo_instance.bind(self, service, svc_ref)
                     return True
@@ -606,8 +614,8 @@ class AggregateDependency(_RuntimeDependency):
                 # Get the service instance
                 service = self.services.pop(svc_ref)
 
-                # Get the key property
-                prop_value = svc_ref.get_property(self._key)
+                # Get the key the service is stored under
+                prop_value = self._keys.pop(svc_ref)
 
                 # Remove the injected service
                 self.__remove_service(prop_value, service)
@@ -636,7 +644,7 @@ class AggregateDependency(_RuntimeDependency):
 
                 # Get the property values
                 service = self.services[svc_ref]
-                old_value = old_properties.get(self._key)
+                old_value = self._keys[svc_ref]
                 prop_value = svc_ref.get_property(self._key)
 
                 if old_value != prop_value:
@@ -647,6 +655,7 @@ class AggregateDependency(_RuntimeDependency):
                             self.__remove_service(old_value, service)
 
                         self.__store_service(prop_value, service)
+                        self._keys[svc_ref] = prop_value
 
                         # Notify the property modification, with a value change
                         self._ipopo_instance.update(self, service, svc_ref, old_properties, True)
@@ -654,6 +663,7 @@ class AggregateDependency(_RuntimeDependency):
                         # Consider the service as gone
                         self.__remove_service(old_value, service)
                         del self.services[svc_ref]
+                        del self._keys[svc_ref]
                         self._ipopo_instance.unbind(self, service, svc_ref)
                 else:
                     # Simple property update

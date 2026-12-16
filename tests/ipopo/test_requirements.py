@@ -877,6 +877,38 @@ class RequirementTest(unittest.TestCase):
         finally:
             low.unregister()
 
+    def testLateModifiedEvent(self):
+        """
+        Tests a MODIFIED event carrying a key older than the one the service is
+        bound under: the service stays bound under its current key
+        """
+        context = self.framework.get_bundle_context()
+        for idx, aggregate in enumerate((False, True)):
+            with self.subTest(aggregate=aggregate):
+                spec = f"test.late.modified.{idx}"
+
+                @ComponentFactory(f"late-modified-{idx}")
+                @RequiresMap("_svc", spec, "key", aggregate=aggregate)
+                class Consumer:
+                    pass
+
+                self.ipopo.register_factory(context, Consumer)
+                svc = object()
+                reg = context.register_service(spec, svc, {"key": 1})
+                try:
+                    consumer = self.ipopo.instantiate(f"late-modified-{idx}", f"late-modified-{idx}")
+                    reg.set_properties({"key": 2})
+                    with self.assertNoLogs(level="ERROR"):
+                        # Late copy of the event of the change above
+                        self.framework._dispatcher.fire_service_event(
+                            ServiceEvent(ServiceEvent.MODIFIED, reg.get_reference(), {"key": 1})
+                        )
+                    self.assertEqual(consumer._svc, {2: [svc] if aggregate else svc})
+                finally:
+                    if self.ipopo.is_registered_instance(f"late-modified-{idx}"):
+                        self.ipopo.kill(f"late-modified-{idx}")
+                    reg.unregister()
+
 
 # ------------------------------------------------------------------------------
 
