@@ -621,9 +621,11 @@ class StoredInstance:
                 # Try to bind
                 try:
                     handler.try_binding()
-                except Exception as ex:  # noqa: BLE001
-                    # Ignore exception
+                except handlers_const._ServiceGone as ex:
+                    # Unregistered while scanning: the handler gets its event
                     self._logger.debug("Error calling try_binding() on %s: %s", handler, ex)
+                except Exception:
+                    self._logger.exception("Error calling try_binding() on %s", handler)
 
                 # Update the validity flag
                 try:

@@ -19,11 +19,14 @@ from pelix.ipopo import constants
 from pelix.ipopo.constants import IPopoEvent
 from pelix.ipopo.decorators import (
     ComponentFactory,
+    Property,
     Requires,
     RequiresBest,
     RequiresBroadcast,
     RequiresCondition,
     RequiresMap,
+    RequiresVarFilter,
+    Temporal,
 )
 from pelix.ipopo.instance import StoredInstance
 from pelix.services.condition import CONDITION_ID, INSTANCE, SERVICE_CONDITION
@@ -879,51 +882,63 @@ class RequirementTest(unittest.TestCase):
 
     def testInjectionBundleException(self):
         """
-        Tests that a BundleException raised while injecting a registered
-        service is logged, unlike a late event
+        Tests that a BundleException raised while injecting a service, found
+        by an event or by a scan of the registry, is logged as an error,
+        unlike a late event
         """
         context = self.framework.get_bundle_context()
         spec = "test.inject.error"
         for idx, requirement in enumerate(
             (
-                Requires("_svc", spec, optional=True),
-                Requires("_svc", spec, aggregate=True, optional=True),
-                RequiresBest("_svc", spec, optional=True),
-                RequiresMap("_svc", spec, "key", optional=True),
-                RequiresMap("_svc", spec, "key", aggregate=True, optional=True),
-                RequiresBroadcast("_svc", spec),
+                Requires("_svc", spec),
+                Requires("_svc", spec, aggregate=True),
+                RequiresBest("_svc", spec),
+                RequiresMap("_svc", spec, "key"),
+                RequiresMap("_svc", spec, "key", aggregate=True),
+                RequiresBroadcast("_svc", spec, optional=False),
+                RequiresVarFilter("_svc", spec, spec_filter="(key={key})"),
+                RequiresVarFilter("_svc", spec, aggregate=True, spec_filter="(key={key})"),
+                Temporal("_svc", spec),
             )
         ):
 
             @ComponentFactory(f"inject-error-{idx}")
             @requirement
+            @Property("_key", "key", 1)
             class Consumer:
                 armed = False
 
                 def __setattr__(self, name, value):
-                    # The requirement decorator replaces a property: fail in __setattr__
-                    if name == "_svc" and self.armed:
+                    # The requirement decorator replaces a property: fail in __setattr__.
+                    # RequiresMap injects an empty dictionary at start
+                    if name == "_svc" and value and self.armed:
                         raise BundleException("injection failure")
                     super().__setattr__(name, value)
 
             self.ipopo.register_factory(context, Consumer)
-            with self.subTest(requirement=type(requirement).__name__, idx=idx):
-                name = f"inject-error-{idx}"
-                consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
-                consumer.armed = True
-                registration = None
-                try:
-                    with self.assertLogs(level="ERROR") as logs:
-                        registration = context.register_service(spec, object(), {"key": 1})
-                    self.assertIn(
-                        "injection failure",
-                        [str(record.exc_info[1]) for record in logs.records if record.exc_info],
-                    )
-                finally:
-                    consumer.armed = False
-                    if registration is not None:
-                        registration.unregister()
-                    self.ipopo.kill(name)
+            for path in ("event", "scan"):
+                with self.subTest(requirement=type(requirement).__name__, idx=idx, path=path):
+                    name = f"inject-error-{idx}-{path}"
+                    registration = None
+                    Consumer.armed = True
+                    try:
+                        with self.assertLogs(level="ERROR") as logs:
+                            if path == "event":
+                                self.ipopo.instantiate(f"inject-error-{idx}", name)
+                                registration = context.register_service(spec, object(), {"key": 1})
+                            else:
+                                registration = context.register_service(spec, object(), {"key": 1})
+                                self.ipopo.instantiate(f"inject-error-{idx}", name)
+                        self.assertIn(
+                            "injection failure",
+                            [str(record.exc_info[1]) for record in logs.records if record.exc_info],
+                        )
+                    finally:
+                        Consumer.armed = False
+                        if registration is not None:
+                            registration.unregister()
+                        if self.ipopo.is_registered_instance(name):
+                            self.ipopo.kill(name)
 
     def testLateModifiedEvent(self):
         """

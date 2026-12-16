@@ -56,23 +56,17 @@ __all__ = ["AggregateDependency", "SimpleDependency"]
 # ------------------------------------------------------------------------------
 
 
-class _ServiceGone(BundleException):
-    """
-    The service of an event has been unregistered before it could be injected
-    """
-
-
 def _get_service(context: BundleContext, svc_ref: ServiceReference[Any]) -> Any:
     """
     Gets the service to inject, telling a late event apart from the errors of
     the injection itself (see ``service_changed()``)
 
-    :raise _ServiceGone: The service has been unregistered since the event
+    :raise constants._ServiceGone: The service has been unregistered since the event
     """
     try:
         return context.get_service(svc_ref)
     except BundleException as ex:
-        raise _ServiceGone(str(ex)) from ex
+        raise constants._ServiceGone(str(ex)) from ex
 
 
 # ------------------------------------------------------------------------------
@@ -313,7 +307,7 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener, abc.ABC):
                 elif kind == ServiceEvent.MODIFIED:
                     # Modified properties (can be a new injection)
                     self.on_service_modify(svc_ref, event.get_previous_properties() or {})
-            except _ServiceGone as ex:
+            except constants._ServiceGone as ex:
                 # Late event: the service has been unregistered since. Other errors, from
                 # the injection itself, are left to the dispatcher, which logs them
                 _logger.debug("Ignoring the event of a service already gone: %s", ex)
@@ -486,7 +480,7 @@ class SimpleDependency(_RuntimeDependency):
                 try:
                     self.on_service_arrival(pending)
                     return
-                except BundleException as ex:
+                except constants._ServiceGone as ex:
                     # Gone since it was chosen: fall back to the best remaining service
                     _logger.debug("Pending service %s is gone: %s", pending, ex)
 
@@ -684,7 +678,7 @@ class AggregateDependency(_RuntimeDependency):
                     added = self.on_service_arrival(reference)
                     if added:
                         results.append(reference)
-            except BundleException as ex:
+            except constants._ServiceGone as ex:
                 # Get the logger for this instance
                 logger = logging.getLogger(f"{self._ipopo_instance.name}-AggregateDependency")
                 logger.debug("Error binding multiple references: %s", ex)

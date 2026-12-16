@@ -346,7 +346,7 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
                 elif kind == ServiceEvent.MODIFIED:
                     # Modified properties (can be a new injection)
                     self.on_service_modify(svc_ref, event.get_previous_properties() or {})
-            except requires._ServiceGone as ex:
+            except constants._ServiceGone as ex:
                 # Late event: the service has been unregistered since. Other errors, from
                 # the injection itself, are left to the dispatcher, which logs them
                 _logger.debug("Ignoring the event of a service already gone: %s", ex)
@@ -407,7 +407,7 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
                     added = self.on_service_arrival(reference)
                     if added:
                         results.append(reference)
-            except BundleException as ex:
+            except constants._ServiceGone as ex:
                 # Get the logger for this instance
                 logger = logging.getLogger(f"{self._ipopo_instance.name}-RequiresMap-Runtime")
                 logger.debug("Error binding multiple references: %s", ex)

@@ -379,7 +379,7 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
                 if kind == ServiceEvent.REGISTERED:
                     # Service coming
                     self.on_service_arrival(svc_ref)
-            except requires._ServiceGone as ex:
+            except constants._ServiceGone as ex:
                 # Late event: the service has been unregistered since. Other errors, from
                 # the injection itself, are left to the dispatcher, which logs them
                 self._logger.debug("Ignoring the event of a service already gone: %s", ex)
@@ -440,7 +440,7 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
                     added = self.on_service_arrival(reference)
                     if added:
                         results.append(reference)
-            except BundleException as ex:
+            except constants._ServiceGone as ex:
                 self._logger.debug("Error binding multiple references: %s", ex)
 
                 # Undo what has just been done, ignoring errors
