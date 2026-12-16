@@ -280,6 +280,8 @@ Unreleased
 
 * The HTTP service and the remote shell reserve their port with
   `SO_EXCLUSIVEADDRUSE` on Windows (`pelix.utilities.set_reuse_address()`)
+* Restart on the same port on Windows: graceful close at stop and retried
+  bind, see the HTTP and Shell reference cards
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform
