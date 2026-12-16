@@ -384,6 +384,9 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         """
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change the response code")
+        if message is not None:
+            # Else refused by aiohttp once the servlet returned, dropping the connection
+            http._check_header_value(message)
 
         self._code = code
         self._message = message
@@ -862,6 +865,9 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         """
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change the response code")
+        if message is not None:
+            # Else refused by aiohttp once the servlet returned, dropping the connection
+            http._check_header_value(message)
 
         self._response.set_status(code, message)
 

@@ -863,6 +863,19 @@ class HeaderNamesTest(unittest.TestCase):
             self.assertTrue(response.is_header_set("x-custom.name_1"))
             self.assertTrue(response.is_header_set("Set-Cookie"))
 
+    def test_invalid_response_message(self) -> None:
+        """
+        A response message with a control character would add a header or
+        drop the connection
+        """
+        for response in self.responses():
+            for message in ("OK\r\nX-C: 1", "OK\nX-C: 1", "O\x00K", "O\x7fK"):
+                with (
+                    self.subTest(response=type(response).__name__, message=message),
+                    self.assertRaises(ValueError),
+                ):
+                    response.set_response(200, message)
+
 
 class SendFileTest(unittest.TestCase):
     """

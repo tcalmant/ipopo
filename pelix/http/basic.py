@@ -228,7 +228,10 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
 
         :param code: HTTP result code
         :param message: Associated message
+        :raise ValueError: The message holds a control character
         """
+        if message is not None:
+            http._check_header_value(message)
         self._handler.send_response(code, message)
 
     def set_header(self, name: str, value: Any) -> None:
