@@ -622,6 +622,7 @@ Unreleased
 * Fixed the shell completion without the `readline` module (Windows): it
   raised a `NameError`
 * Fixed the timeouts and the stop of the remote shell over TLS
+* Fixed several issues in the registry of the shell commands
 
 ### Remote
 

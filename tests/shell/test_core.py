@@ -585,6 +585,35 @@ class ShellCommandTest(unittest.TestCase):
         )
         self.assertFalse(service.flag, "Bad flag value")
 
+    def testWhiteboardConflict(self) -> None:
+        """
+        A provider declaring a command already registered doesn't remove it when it goes
+        """
+        calls: list[str] = []
+
+        class CommandService(ShellCommandsProvider):
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def get_namespace(self) -> str:
+                return "test"
+
+            def get_methods(self) -> list[tuple[str, ShellCommandMethod]]:
+                return [("command", self._command)]
+
+            def _command(self, io_handler: beans.ShellSession) -> None:
+                calls.append(self.name)
+
+        first = self.context.register_service(ShellCommandsProvider, CommandService("first"), {})
+        with self.assertLogs("pelix.shell.core", "ERROR"):
+            self.context.register_service(ShellCommandsProvider, CommandService("second"), {}).unregister()
+
+        self.assertTrue(self.shell.execute("test.command", local_session()), "'test.command' was removed")
+        self.assertEqual(calls, ["first"])
+
+        first.unregister()
+        self.assertFalse(self.shell.execute("test.command", local_session()), "'test.command' still there")
+
 
 # ------------------------------------------------------------------------------
 

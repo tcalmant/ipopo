@@ -303,8 +303,9 @@ class _ShellService(parser.Shell, ShellService):
 
         # Register all service methods directly
         for command, method in handler.get_methods():
-            self.register_command(namespace, command, method)
-            commands.append(command)
+            # A command refused for a conflict belongs to another provider: keep it at unbind
+            if self.register_command(namespace, command, method):
+                commands.append(command)
 
         # Store the reference
         self._bound_references[svc_ref] = handler
