@@ -14,6 +14,8 @@ Unreleased
   requires Python 3.11 or newer. Use iPOPO 3.2.x with Python 3.10
 * Removed the `tomli` dependency, replaced by the standard `tomllib`
 * The tests also run on Windows in the CI, with the latest supported Python
+* The source distribution only holds the package, its tests, samples and
+  documentation, the README and the license
 
 ### Framework
 

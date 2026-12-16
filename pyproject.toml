@@ -5,6 +5,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["pelix"]
 
+[tool.hatch.build.targets.sdist]
+# Only what builds, tests and documents the package (the tests import samples),
+# not every tracked file. hatchling always adds pyproject.toml, README.rst and LICENSE
+only-include = ["pelix", "tests", "samples", "docs"]
+
 [project]
 name = "iPOPO"
 version = "3.3.0"
