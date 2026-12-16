@@ -71,6 +71,8 @@ def make_test_class(
             "test_servlet_path_prop": prop_servlet_path,
             "test_servlet_class_name": servlet_class,
             "test_servlet_type": servlet_type,
+            # llhttp only accepts the methods it knows
+            "unknown_method_code": 400,
         },
     )
 

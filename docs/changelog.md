@@ -387,6 +387,8 @@ Unreleased
   name
 * Stricter validation of the HTTP properties, also in live updates: an invalid
   value gives the default or keeps the previous one, with a warning
+* The basic HTTP service only dispatches the upper-case request methods, and
+  answers 501 to the others
 
 ### Services
 

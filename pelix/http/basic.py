@@ -30,6 +30,7 @@ Python library.
 
 import logging
 import os
+import re
 import socket
 import ssl
 import stat
@@ -89,6 +90,13 @@ __all__ = ["DEFAULT_BIND_ADDRESS", "HTTP_SERVICE_EXTRA", "LOCALHOST_ADDRESS", "H
 
 # socket.sendfile() only avoids the copy through Python with os.sendfile()
 _HAS_SENDFILE = hasattr(os, "sendfile")
+
+_SERVLET_METHOD = re.compile(r"do_[A-Z][A-Z-]*")
+"""
+Name of the servlet method handling a request: an HTTP method is case-sensitive
+(RFC 9110, 9.1) and the registered ones are upper-case. The method is a token,
+which could also name another do_* attribute of the servlet (do_async_GET)
+"""
 
 # ------------------------------------------------------------------------------
 
@@ -457,8 +465,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
         :return: The found attribute
         :raise AttributeError: Attribute not found
         """
-        if not name.startswith("do_"):
-            # Not a request handling
+        if not _SERVLET_METHOD.fullmatch(name):
+            # Not a request handling, or not a method a client can call: answered 501
+            # by BaseHTTPRequestHandler.handle_one_request(), as do_async_GET must not be
             return object.__getattribute__(self, name)
 
         # Keep-alive connections reuse the handler: forget the previous request

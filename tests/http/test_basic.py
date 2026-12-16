@@ -464,6 +464,9 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
     http_factory: str = http.FACTORY_HTTP_BASIC
     instance_name: str = "test-http-service"
 
+    # Code of the requests with a method unknown to the server itself, None if it has none
+    unknown_method_code: int | None = None
+
     def setUp(self) -> None:
         """
         Sets up the test environment
@@ -615,6 +618,36 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
                     logger.warning("End of the update")
                 self.assertEqual(any("only applied" in line for line in logs.output), warned)
                 self.assertEqual(self.http_svc.get_access()[1], bound_port)
+
+    def test_method_names(self) -> None:
+        """
+        Only an upper-case method reaches the servlet method of its name: the
+        others are not implemented, whatever do_* attribute they would name
+        """
+        called: list[str] = []
+
+        class Servlet:
+            def do_GET(self, request: http.AbstractHTTPServletRequest, response: Any) -> None:
+                called.append("GET")
+                response.send_content(200, "ok", "text/plain")
+
+            def do_async_GET(self, request: Any, response: Any) -> None:
+                called.append("async_GET")
+
+            def do_helper(self, request: Any, response: Any) -> None:
+                called.append("helper")
+
+            do_get = do_helper
+
+        self.http_svc.register_servlet("/methods", Servlet())
+        self._port = self.http_svc.get_access()[1]
+        for method, code in (("GET", 200), ("async_GET", 501), ("helper", 501), ("get", 501), ("FOO", 404)):
+            with self.subTest(method=method):
+                called.clear()
+                if code != 200 and self.unknown_method_code is not None:
+                    code = self.unknown_method_code
+                self.assertEqual(self.get_http_code("/methods", method), code)
+                self.assertEqual(called, ["GET"] if code == 200 else [])
 
     def testGetServlet(self) -> None:
         """
