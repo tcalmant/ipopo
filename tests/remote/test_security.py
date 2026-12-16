@@ -398,6 +398,7 @@ password = "x"
         signed = json.loads(json.dumps(signer.sign(payload)))
         self.assertEqual(signer.verify(signed), payload)
 
+        sig = "pelix.remote.signature"
         tampered = json.loads(json.dumps(signed))
         tampered["event"] = "remove"
         expired = security.DiscoverySigner(key).sign(payload)
@@ -411,6 +412,7 @@ password = "x"
             ("unsigned", signer, payload),
             ("bad signature", signer, {**payload, "pelix.remote.signature": "x"}),
             ("not a dict", signer, ["event"]),
+            ("non-ASCII mac", signer, {**signed, "pelix.remote.signature": {**signed[sig], "mac": "é" * 64}}),
             ("expired", expired_signer, expired),
         ):
             with self.subTest(name=name):

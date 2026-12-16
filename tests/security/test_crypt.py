@@ -70,6 +70,21 @@ class VerifyTest(unittest.TestCase):
     Tests what verify() does whatever the scheme
     """
 
+    def test_non_ascii_text_is_compared(self) -> None:
+        """
+        compare_digest() refuses a str holding a non-ASCII character: the answer must
+        still be a plain match or mismatch
+        """
+        for password, stored, expected in (
+            ("sécret", "sécret", True),
+            ("sécret", "secret", False),
+            ("secret", "sécret", False),
+            ("x", "$6$sél$abcdef", False),
+            ("x", "$apr1$sél$abcdef", False),
+        ):
+            with self.subTest(password=password, stored=stored):
+                self.assertEqual(_crypt.verify(password, stored), expected)
+
     def test_an_over_long_password_is_refused(self) -> None:
         """
         The cost of SHA-crypt grows with the password length: a longer candidate than
@@ -308,6 +323,9 @@ class BcryptTest(unittest.TestCase):
         self.assertEqual(_crypt.classify(stored), _crypt.Scheme.BCRYPT)
         self.assertTrue(_crypt.verify("hunter2", stored))
         self.assertFalse(_crypt.verify("wrong", stored))
+
+        # bcrypt 5 raises ValueError over 72 bytes: a mismatch all the same
+        self.assertFalse(_crypt.verify("a" * 73, stored))
 
     @unittest.skipIf(importlib.util.find_spec("bcrypt") is not None, "bcrypt is installed")
     def test_it_is_refused_with_a_remediation(self) -> None:

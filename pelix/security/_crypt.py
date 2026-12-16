@@ -254,21 +254,25 @@ def verify(password: str, stored: str) -> bool:
                 # is unreachable through it. It is also what says the attribute below exists
                 raise UnsupportedHash("bcrypt is not installed")
 
-            return bcrypt.checkpw(password.encode("utf-8"), stored.encode("utf-8"))
+            try:
+                return bcrypt.checkpw(password.encode("utf-8"), stored.encode("utf-8"))
+            except ValueError:
+                # bcrypt 5 refuses a password over 72 bytes, older ones truncate it
+                return False
 
         case Scheme.PLAINTEXT:
-            return hmac.compare_digest(password, stored)
+            return _equals(password, stored)
 
         case Scheme.SHA1:
             digest = base64.b64encode(hashlib.sha1(password.encode("utf-8")).digest()).decode("ascii")
-            return hmac.compare_digest(f"{{SHA}}{digest}", stored)
+            return _equals(f"{{SHA}}{digest}", stored)
 
         case Scheme.APR1:
             salt = stored[len("$apr1$") :].split("$", 1)[0]
-            return hmac.compare_digest(apr1(password, salt), stored)
+            return _equals(apr1(password, salt), stored)
 
         case Scheme.SHA256 | Scheme.SHA512:
-            return hmac.compare_digest(sha_crypt(password, stored, scheme), stored)
+            return _equals(sha_crypt(password, stored, scheme), stored)
 
         case _:
             # The type checker reports a scheme added to the enumeration but not here
@@ -290,6 +294,20 @@ def dummy_hash(scheme: Scheme) -> str:
 
 
 # ------------------------------------------------------------------------------
+
+
+def _equals(computed: str, stored: str) -> bool:
+    """
+    Compares two hashes in constant time.
+
+    :func:`hmac.compare_digest` refuses a ``str`` holding a non-ASCII character, which
+    a plaintext entry or a malformed salt can hold: bytes are compared instead.
+
+    :param computed: The hash computed over the candidate password
+    :param stored: The hash as it appears in the file
+    :return: True if both are equal
+    """
+    return hmac.compare_digest(computed.encode("utf-8"), stored.encode("utf-8"))
 
 
 def _has_md5() -> bool:

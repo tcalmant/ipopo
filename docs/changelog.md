@@ -277,6 +277,8 @@ Unreleased
   trusted criterion is no longer equal to its untrusted twin
 * The `.htpasswd` store refuses the passwords longer than 511 bytes, and
   SHA-crypt uses less memory for the long ones
+* Fixed the check of the `.htpasswd` entries holding non-ASCII characters, and
+  of the passwords over 72 bytes against bcrypt hashes
 
 ### HTTP service
 
@@ -667,6 +669,7 @@ Unreleased
   by the new `mqttrpc.peer.name` exporter property (anonymous by default), and
   the MQTT-RPC importer gives up waiting for a reply after
   `pelix.remote.client.timeout`
+* The discoveries ignore the announcements with a non-ASCII signature
 * A refused remote call gets an `Access denied` or `Authentication required`
   error, without the permission it lacked
 * New `pelix.remote.allowed_clients` property of the exporters and of the
