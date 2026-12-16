@@ -35,16 +35,39 @@ pelix.http.max_body_size        1048576   Maximum size, in bytes, of the body of
                                           request. A request with a bigger body is
                                           answered with a 413 error code. A value
                                           lesser than or equal to 0 removes the
-                                          limit
-pelix.http.socket_timeout       60        Accepted for compatibility with the
-                                          basic HTTP service, but not applied: the
-                                          timeouts of the connections are left to
-                                          ``aiohttp``
+                                          limit, an invalid one gives the default
+                                          (the previous limit in an update)
+pelix.http.socket_timeout       60        Seconds a client can stop reading the
+                                          answer of a servlet before its
+                                          connection is cut, freeing the thread of
+                                          a synchronous servlet. A file sent by
+                                          ``send_file()`` must be read by blocks
+                                          of 1 MiB within that time. A value
+                                          lesser than or equal to 0 removes the
+                                          timeout. The other timeouts of the
+                                          connections are left to ``aiohttp``
 pelix.http.case_sensitive_paths True      If set, servlet paths are matched
                                           case-sensitively, as URI paths are
                                           defined to be. Unset it to restore the
                                           folding of earlier releases
+pelix.http.executor_size        5         Number of threads running the
+                                          synchronous servlets: it bounds the
+                                          synchronous servlets handling a request
+                                          at once, and one less of them can
+                                          stream their response at once (one if
+                                          there is a single thread). As many
+                                          threads check the passwords, apart from
+                                          them
+pelix.http.write_queue_size     262144    Bytes a synchronous servlet streaming
+                                          its response can write ahead of the
+                                          event loop before waiting for it: it
+                                          bounds the memory held for a slow
+                                          client
 =============================== ========= ========================================
+
+.. versionadded:: 3.3.0
+   ``pelix.http.executor_size``: the executor had 5 threads.
+   ``pelix.http.write_queue_size``.
 
 .. versionadded:: 3.2.3
    ``pelix.http.case_sensitive_paths``.
@@ -126,10 +149,22 @@ The body written by a synchronous servlet is buffered up to 64 KiB: a small
 answer gets a computed ``Content-Length`` header, and an error page can still
 replace it if the servlet fails. From that size, or as soon as the servlet calls
 ``get_wfile().flush()``, the headers and the body written so far are sent, then
-each write is sent to the client before the servlet goes on (waiting for the
-client to read it if needed). If the servlet
-fails after that point, the connection is closed: the client gets an incomplete
-answer instead of an error page.
+the next writes are queued for the event loop, which sends them while the
+servlet goes on. Once 256 KiB wait in that queue, a write waits for the client
+to read: the memory held for a slow client stays bounded. While the queue isn't
+empty, the client must read a whole queue within ``pelix.http.socket_timeout``,
+or its connection is cut and the servlet gets a
+``TimeoutError``: a client reading a few bytes at a time would otherwise hold a
+thread of the executor. As a streamed response holds its thread until the client
+read it, at most ``pelix.http.executor_size`` minus one responses are streamed at
+once, which leaves a thread to the other requests: the write starting one more
+raises an ``OSError`` and the client gets a 503 error code with a
+``Retry-After: 5`` header, even if the servlet catches it. A write failing in the
+event loop, because the client left, is reported (as a ``ConnectionAbortedError``)
+by the next write, by
+``flush()``, which waits for the queue to be sent, or when the servlet returns.
+If the servlet fails after that point, the connection is closed: the client gets
+an incomplete answer instead of an error page.
 
 .. versionchanged:: 3.3.0
    The whole body of a synchronous servlet used to be kept in memory and sent
@@ -141,6 +176,17 @@ Asynchronous Servlet service
 To use the whiteboard pattern, an asynchronous servlet can be registered as a
 service providing the ``pelix.http.servlet.async`` specification.
 It must also have a valid ``pelix.http.path.async`` property, or it will be ignored.
+
+A service providing both the ``pelix.http.servlet`` and the
+``pelix.http.servlet.async`` specifications is handled as an asynchronous
+servlet on the paths of its ``pelix.http.path`` property too: its
+``do_async_<VERB>`` coroutines answer in the event loop, and its ``do_<VERB>``
+methods answer the verbs it only has in synchronous form. The synchronous HTTP
+service only uses its ``do_<VERB>`` methods.
+
+.. versionchanged:: 3.3.0
+   A service providing both specifications was synchronous on the paths of
+   ``pelix.http.path``.
 
 Like for synchronous servlets, the binding methods described below have a
 ``parameters`` argument, which represents a set of properties of the server,
