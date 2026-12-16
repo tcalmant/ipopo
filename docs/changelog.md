@@ -395,6 +395,10 @@ Unreleased
   entry of the properties
 * ConfigAdmin: managed service factories (and managed services) sharing a PID
   are notified by decreasing service ranking
+* ConfigAdmin: fixed several issues in the JSON persistence, see the
+  ConfigAdmin reference card
+* ConfigAdmin: `Configuration.update()` keeps the previous properties, and
+  notifies no managed service, when they can't be stored
 * **Breaking:** ConfigAdmin keeps the `str` and `bytes` values of the keys
   matching the new `pelix.security.secret_keys` framework property as
   `pelix.security.Secret` objects owned by the configuration PID: they are what

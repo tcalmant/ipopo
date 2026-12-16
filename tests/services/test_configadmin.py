@@ -1008,7 +1008,7 @@ class _DeletionCounter(services.IManagedService):
 
 class PersistenceErrorTest(unittest.TestCase):
     """
-    Tests the deletion of a configuration when the persistence service fails
+    Tests a configuration when the persistence service fails
     """
 
     PID = "test.persistence.error"
@@ -1076,6 +1076,32 @@ class PersistenceErrorTest(unittest.TestCase):
         self.assertEqual(self.service.deletions, 1)
         self.assertFalse(configuration.is_valid())
         self.assertRaises(KeyError, self.directory.get_configuration, self.PID)
+
+    def test_store_error_keeps_properties(self) -> None:
+        """
+        A configuration which can't be stored must keep its previous properties
+        """
+        configuration = self.config.get_configuration(self.PID)
+        configuration.update({"answer": 42})
+        properties = configuration.get_properties()
+        location = configuration.get_bundle_location()
+        change_count = configuration.get_change_count()
+
+        operations = {
+            "update": lambda: configuration.update({"answer": 0}),
+            "update_if_different": lambda: configuration.update_if_different({"answer": 0}),
+            "set_bundle_location": lambda: configuration.set_bundle_location("other.bundle"),
+        }
+        for error in (OSError("disk full"), ValueError("persistence invalidated")):
+            for name, operation in operations.items():
+                with self.subTest(error=type(error).__name__, operation=name):
+                    with mock.patch.object(self.persistence, "store", side_effect=error):
+                        self.assertRaises(type(error), operation)
+
+                    self.assertEqual(configuration.get_properties(), properties)
+                    self.assertEqual(configuration.get_bundle_location(), location)
+                    self.assertEqual(configuration.get_change_count(), change_count)
+                    self.assertEqual(self.persistence.storage[self.PID]["answer"], 42)
 
     def testDirectoryDeletionErrorCleansUp(self) -> None:
         """
@@ -1572,6 +1598,26 @@ class JsonPersistencePidTest(unittest.TestCase):
 
         self.assertEqual(set(self.persistence.get_pids()), {"spam"})
 
+    def test_load_refuses_bad_content(self) -> None:
+        """
+        A file which doesn't hold a configuration is refused with a ValueError,
+        the error expected by the callers
+        """
+        for content in (
+            "[1]",
+            '"spam"',
+            "42",
+            "null",
+            '{"$secret": "value"}',
+            '{"service.factoryPid": [1]}',
+            '{"service.factoryPid": 42}',
+            "[" * 100000 + "]" * 100000,
+        ):
+            with self.subTest(content=content[:30]):
+                with open(os.path.join(self.conf_folder, "bad.config.js"), "w") as filep:
+                    filep.write(content)
+                self.assertRaises(ValueError, self.persistence.load, "bad")
+
 
 class JsonPersistenceAtomicTest(unittest.TestCase):
     """
@@ -1673,6 +1719,116 @@ class PersistenceDefaultsTest(unittest.TestCase):
         config.update({"answer": 42})
         self.assertEqual(config.get_properties(), {"answer": 42, services.CONFIG_PROP_PID: self.PID})
         self.assertEqual(os.listdir(self.temp_dir), [])
+
+    def test_bad_file_doesnt_stop_others(self) -> None:
+        """
+        A file which doesn't hold a configuration doesn't keep the other
+        configurations from their managed services, at start-up and on a
+        FileInstall notification
+        """
+        bad_contents = ("[1]", '"spam"', '{"$secret": "value"}', '{"service.factoryPid": [1]}', "[" * 100000)
+        for idx, content in enumerate(bad_contents):
+            with open(os.path.join(self.temp_dir, f"bad{idx}.config.js"), "w") as filep:
+                filep.write(content)
+        with open(os.path.join(self.temp_dir, f"{self.PID}.config.js"), "w") as filep:
+            json.dump({"index": 1}, filep)
+
+        framework = pelix.framework.create_framework(
+            ("pelix.ipopo.core",), {"configuration.folder": self.temp_dir}
+        )
+        self.addCleanup(pelix.framework.FrameworkFactory.delete_framework)
+        framework.start()
+        context = framework.get_bundle_context()
+
+        # Registered before ConfigurationAdmin: configured with the stored PIDs
+        service = _RecordingService()
+        context.register_service(services.IManagedService, service, {constants.SERVICE_PID: self.PID})
+        context.install_bundle("pelix.services.configadmin").start()
+
+        deadline = time.monotonic() + 5
+        while not service.received and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(service.received, [1])
+
+        config_ref = context.get_service_reference(services.IConfigurationAdmin)
+        assert config_ref is not None
+        self.assertRaises(ValueError, context.get_service(config_ref).get_configuration, "bad0")
+
+        # A FileInstall notification goes on after the bad files
+        persistence_ref = context.get_service_reference(services.IConfigurationAdminPersistence)
+        assert persistence_ref is not None
+        persistence = cast(JsonPersistence, context.get_service(persistence_ref))
+        with open(os.path.join(self.temp_dir, f"{self.PID}.config.js"), "w") as filep:
+            json.dump({"index": 2}, filep)
+        names = [f"bad{idx}.config.js" for idx in range(len(bad_contents))]
+        persistence.folder_change(self.temp_dir, [], [*names, f"{self.PID}.config.js"], [])
+
+        deadline = time.monotonic() + 5
+        while len(service.received) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(service.received, [1, 2])
+
+        # Any error on a PID doesn't keep the next ones from their services
+        admin = context.get_service(config_ref)
+        get_configuration = admin.get_configuration
+
+        def failing_get_configuration(pid: str) -> services.Configuration:
+            if pid == "boom":
+                raise RuntimeError("boom")
+            return get_configuration(pid)
+
+        with (
+            mock.patch.object(admin, "get_configuration", side_effect=failing_get_configuration),
+            mock.patch.object(admin, "_update") as update,
+        ):
+            admin._ConfigurationAdmin__notify_pids(["boom", self.PID])  # type: ignore[attr-defined]
+        update.assert_called_once()
+        self.assertEqual(update.call_args.args[0].get_pid(), self.PID)
+
+    def test_invalidated_json_persistence(self) -> None:
+        """
+        Once invalidated, the JSON persistence doesn't fall back on the working
+        directory
+        """
+        old_cwd = os.getcwd()
+        work_dir = os.path.join(self.temp_dir, "cwd")
+        os.makedirs(work_dir)
+        os.chdir(work_dir)
+        self.addCleanup(os.chdir, old_cwd)
+        with open(os.path.join(work_dir, f"{self.PID}.config.js"), "w") as filep:
+            json.dump({"answer": 1}, filep)
+
+        persistence = JsonPersistence()
+        persistence._conf_folder = os.path.join(self.temp_dir, "conf")
+        persistence.validate(mock.Mock())
+        persistence.invalidate(mock.Mock())
+
+        self.assertRaises(ValueError, persistence.store, self.PID, {"answer": 42})
+        self.assertRaises(ValueError, persistence.load, self.PID)
+        self.assertFalse(persistence.exists(self.PID))
+        self.assertFalse(persistence.delete(self.PID))
+        self.assertEqual(os.listdir(work_dir), [f"{self.PID}.config.js"])
+        with open(os.path.join(work_dir, f"{self.PID}.config.js")) as filep:
+            self.assertEqual(json.load(filep), {"answer": 1})
+
+        # Invalidated while computing the file name: the folder is read once
+        class VanishingFolder(JsonPersistence):
+            reads: list[str]
+
+            @property
+            def _conf_folder(self) -> str:  # type: ignore[override]
+                return self.reads.pop(0) if self.reads else ""
+
+            @_conf_folder.setter
+            def _conf_folder(self, value: str) -> None:
+                pass
+
+        conf_folder = os.path.join(self.temp_dir, "conf")
+        vanishing = VanishingFolder()
+        vanishing.reads = [conf_folder]
+        vanishing.store(self.PID, {"answer": 42})
+        self.assertEqual(os.listdir(work_dir), [f"{self.PID}.config.js"])
+        self.assertEqual(os.listdir(conf_folder), [f"{self.PID}.config.js"])
 
     def test_memory_persistence(self) -> None:
         """
@@ -1845,8 +2001,10 @@ class SecretKeysTest(unittest.TestCase):
         self.assertEqual(properties["number"], {"$secret": 42})
 
         # Only secrets get a JSON form
+        persistence = JsonPersistence()
+        persistence._conf_folder = self.temp_dir
         with self.assertRaises(TypeError):
-            JsonPersistence().store(self.PID, {"object": object()})
+            persistence.store(self.PID, {"object": object()})
 
 
 class _MutatingService(services.IManagedService):
