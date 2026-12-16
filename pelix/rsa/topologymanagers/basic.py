@@ -104,7 +104,8 @@ class BasicTopologyManager(TopologyManager):
                     ed_id,
                     imported_reg.get_reference(),
                 )
-        elif event_type == EndpointEvent.REMOVED:
+        elif event_type in (EndpointEvent.REMOVED, EndpointEvent.MODIFIED_ENDMATCH):
+            # MODIFIED_ENDMATCH: the endpoint no longer matches our scope
             self._unimport_removed_endpoint(ed)
             _logger.debug("BasicTopologyManager: endpoint removed. endpoint.id=%s", ed_id)
         elif event_type == EndpointEvent.MODIFIED:

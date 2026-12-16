@@ -657,6 +657,8 @@ Unreleased
   imported one must win over
 * The update of a service imported by Remote Service Admin applies the same
   rules to its properties as the import
+* The endpoint listeners of Remote Service Admin get the new `MODIFIED_ENDMATCH`
+  event, see the RSA reference card
 * **Breaking:** imported services have a `service.ranking` of at most -1, so
   that a peer can't outrank the local services. The
   `pelix.remote.import.max_ranking` framework property changes the cap

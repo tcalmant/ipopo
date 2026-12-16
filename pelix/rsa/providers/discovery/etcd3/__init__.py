@@ -441,7 +441,9 @@ class Etcd3EndpointDiscovery(EndpointAdvertiser, EndpointSubscriber):
                         value,
                     )
         # fire event outside lock
-        self._fire_endpoint_event(event_type, new_ed)
+        self._fire_endpoint_event(
+            event_type, new_ed, old_ed if event_type == EndpointEvent.MODIFIED else None
+        )
 
     def _process_kv(self, key: str, value: str, add_remove: bool):
         endpoint_key = self._create_endpoint_key(key)
@@ -452,11 +454,13 @@ class Etcd3EndpointDiscovery(EndpointAdvertiser, EndpointSubscriber):
             else:
                 self._remove_endpoint(endpoint_key)
 
-    def _fire_endpoint_event(self, event_type: int, ed: EndpointDescription) -> None:
+    def _fire_endpoint_event(
+        self, event_type: int, ed: EndpointDescription, old_ed: EndpointDescription | None = None
+    ) -> None:
         # send notifications via thread so doesn't block asyncio loop thread
         assert self._loop is not None
         self._loop.run_in_executor(
-            self._call_executor, EndpointSubscriber._fire_endpoint_event, self, event_type, ed
+            self._call_executor, EndpointSubscriber._fire_endpoint_event, self, event_type, ed, old_ed
         )
 
     async def _putKV(self, key, value) -> rpc_pb2.PutResponse:

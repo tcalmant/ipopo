@@ -151,6 +151,28 @@ class TopologyManagerTest(unittest.TestCase):
         # MODIFIED event: the imported endpoint must be updated
         topology_manager.endpoint_changed(EndpointEvent(EndpointEvent.MODIFIED, parsed_endpoint), None)
 
+        # MODIFIED_ENDMATCH event: the endpoint left the scope, its import must be closed
+        topology_manager.endpoint_changed(
+            EndpointEvent(EndpointEvent.MODIFIED_ENDMATCH, parsed_endpoint), None
+        )
+        imported = [
+            import_ref
+            for import_ref in self.rsa.get_imported_endpoints()
+            if import_ref.get_description().get_id() == parsed_endpoint.get_id()  # type: ignore
+        ]
+        self.assertFalse(imported, "Endpoint still imported after MODIFIED_ENDMATCH event")
+
+        # ADDED event, as sent when the endpoint enters the scope again: imported again
+        topology_manager.endpoint_changed(EndpointEvent(EndpointEvent.ADDED, parsed_endpoint), None)
+        self.assertTrue(
+            [
+                import_ref
+                for import_ref in self.rsa.get_imported_endpoints()
+                if import_ref.get_description().get_id() == parsed_endpoint.get_id()  # type: ignore
+            ],
+            "Endpoint not imported again on ADDED event",
+        )
+
         # REMOVED event: the imported endpoint must be closed
         topology_manager.endpoint_changed(EndpointEvent(EndpointEvent.REMOVED, parsed_endpoint), None)
         imported = [

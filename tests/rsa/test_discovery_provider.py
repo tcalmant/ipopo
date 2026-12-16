@@ -262,6 +262,35 @@ class EndpointSubscriberTest(unittest.TestCase):
         self.assertIs(ed, event.get_endpoint_description())
         self.assertEqual("(endpoint.id=*)", matched_filter)
 
+    def test_fire_modified_event(self) -> None:
+        """
+        A modification is given as MODIFIED, MODIFIED_ENDMATCH or ADDED depending on whether
+        the scope of the listener matched the previous and the new endpoint (OSGi 122.6.4)
+        """
+        # previous color, new color, expected event type (None: not notified)
+        for old_color, new_color, expected in (
+            ("blue", "blue", EndpointEvent.MODIFIED),
+            ("blue", "red", EndpointEvent.MODIFIED_ENDMATCH),
+            ("red", "blue", EndpointEvent.ADDED),
+            ("red", "red", None),
+        ):
+            with self.subTest(old_color=old_color, new_color=new_color):
+                self.setUp()
+                listener = self.add_listener("(color=blue)")
+                # Keeps a listener matching both, so that the event is never dropped as a whole
+                self.add_listener("(objectClass=*)")
+                old_ed = make_ed(extra={"color": old_color})
+                new_ed = make_ed(extra={"color": new_color})
+                self.subscriber._fire_endpoint_event(EndpointEvent.MODIFIED, new_ed, old_ed)
+                if expected is None:
+                    self.assertEqual([], listener.events)
+                else:
+                    self.assertEqual(1, len(listener.events))
+                    event, matched_filter = listener.events[0]
+                    self.assertEqual(expected, event.get_type())
+                    self.assertIs(new_ed, event.get_endpoint_description())
+                    self.assertEqual("(color=blue)", matched_filter)
+
     def test_fire_event_no_listener(self) -> None:
         """
         No matching listener: the event is dropped

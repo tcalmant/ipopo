@@ -52,6 +52,15 @@ Module / Package           Description
 ``topologymanagers.basic`` Basic implementation of a Topology Manager
 ========================== ====================================================
 
+When a discovery provider modifies an endpoint, the endpoint event listeners
+whose scope matched its previous description but doesn't match the new one get
+a ``MODIFIED_ENDMATCH`` event (OSGi RSA 122.6.4): the basic topology manager
+then closes the import of the endpoint. A listener whose scope only matches the
+new description gets an ``ADDED`` event, so that the endpoint is imported.
+
+.. versionadded:: 3.3.0
+   The ``MODIFIED_ENDMATCH`` endpoint event.
+
 Like in :ref:`Pelix Remote Services <refcard_remote_services>`, a remote caller
 can only reach the public API of an exported service: the transport providers
 resolve the name given by the caller with
