@@ -661,6 +661,8 @@ Unreleased
   event, see the RSA reference card
 * New `pelix.rsa.topologymanager.import.filter` framework property, an LDAP
   filter on the endpoints to import, see the RSA reference card
+* The exporter of a Remote Service Admin endpoint can choose its `endpoint.id`,
+  see the RSA reference card
 * **Breaking:** imported services have a `service.ranking` of at most -1, so
   that a peer can't outrank the local services. The
   `pelix.remote.import.max_ranking` framework property changes the cap

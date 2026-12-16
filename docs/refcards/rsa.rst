@@ -81,9 +81,25 @@ can be called. The permission is read from the current properties of the
 service only, so that a change after the export applies to the next calls: a
 ``pelix.remote.permission`` given in the export properties is ignored, and
 left out of the endpoint description announced to the peers. The
-``endpoint.id`` of an export is generated when it is
-created: to write a policy, prefer setting ``pelix.remote.permission`` on the
-service, or grant ``pelix.remote.call`` without resource. The
+``endpoint.id`` of an export is a UUID generated when it is created, unless
+the exporter gives it in the properties passed to ``export_service`` or in the
+properties of the service (the export ones win, as for every property). A fixed
+``endpoint.id`` gives a stable ``pelix.remote.call:<endpoint.id>`` permission
+to write a policy with, for example:
+
+.. code-block:: python
+
+   rsa.export_service(svc_ref, {
+       "service.exported.interfaces": "*",
+       "endpoint.id": "sample-hello",
+   })
+
+The ``endpoint.id`` must be unique (OSGi RSA 122.4.3): an export using the
+``endpoint.id`` of another export of the framework fails, and its export
+registration holds the error. A service exported with several configurations
+needs a distinct ``endpoint.id`` for each one. The other ways to write a
+policy are setting ``pelix.remote.permission`` on the service, or granting
+``pelix.remote.call`` without resource. The
 ``pelix.remote.allowed_clients`` and ``pelix.remote.auth.required`` properties
 of Pelix Remote Services don't apply to this provider.
 

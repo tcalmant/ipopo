@@ -638,6 +638,13 @@ class ExportContainer(Container):
         )
         extra_props = rsa.get_extra_props(export_props)
         merged = rsa.merge_dicts(rsa_props, ecf_props, extra_props)
+        # The exporter can choose the endpoint.id, as in ECF: the export properties override
+        # the service ones (OSGi RSA 122.5.1), else a UUID is generated
+        endpoint_id = export_props.get(ENDPOINT_ID)
+        if endpoint_id is not None:
+            if not isinstance(endpoint_id, str) or not endpoint_id.strip():
+                raise RemoteServiceError(f"Invalid {ENDPOINT_ID}: {endpoint_id!r}")
+            merged[ENDPOINT_ID] = endpoint_id.strip()
         # remove service.bundleid
         merged.pop(SERVICE_BUNDLE_ID, None)
         # remove service.scope

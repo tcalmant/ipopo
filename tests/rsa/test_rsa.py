@@ -18,6 +18,7 @@ import pelix.framework
 import pelix.rsa.remoteserviceadmin as rsa
 from pelix.ipopo.constants import use_ipopo
 from pelix.remote import security
+from pelix.rsa import ENDPOINT_ID
 from pelix.rsa.edef import EDEFReader, EDEFWriter
 from pelix.rsa.endpointdescription import EndpointDescription
 from pelix.security import UsernamePassword
@@ -303,6 +304,41 @@ class RSABasicFeatures(unittest.TestCase):
                 self.assertEqual(ed.get_properties().get(security.PROP_PERMISSION), service_permission)
                 updated = export_reg.update({security.PROP_PERMISSION: "update"})
                 self.assertEqual(updated.get_properties().get(security.PROP_PERMISSION), service_permission)
+
+    def test_endpoint_id(self):
+        """
+        The endpoint.id can be given by the export or service properties, the export one
+        winning, and must be unique among the exports of the framework
+        """
+        # Starts the HTTP service and the XML-RPC provider
+        self._export_hello("127.0.0.1", {})
+        context = self.framework.get_bundle_context()
+        configs = {rsa.SERVICE_EXPORTED_INTERFACES: "*", rsa.SERVICE_EXPORTED_CONFIGS: "ecf.xmlrpc.server"}
+        # service endpoint.id, export endpoint.id, expected endpoint.id (None: generated, "": refused)
+        for svc_id, export_id, expected in (
+            (None, None, None),
+            ("from-service", None, "from-service"),
+            (None, " from-export ", "from-export"),
+            ("ignored", "both", "both"),
+            (None, "from-export", ""),
+            ("from-service", None, ""),
+        ):
+            with self.subTest(svc_id=svc_id, export_id=export_id):
+                properties = {} if svc_id is None else {ENDPOINT_ID: svc_id}
+                export_props = configs if export_id is None else {**configs, ENDPOINT_ID: export_id}
+                svc_ref = context.register_service("test.hello", HelloService(), properties).get_reference()
+                export_reg = self.rsa.export_service(svc_ref, export_props)[0]
+                if expected == "":
+                    exception = export_reg.get_exception()
+                    assert exception is not None
+                    self.assertIn("already used", str(exception[1]))
+                else:
+                    self.assertIsNone(export_reg.get_exception())
+                    endpoint_id = export_reg.get_description().get_id()
+                    if expected is None:
+                        self.assertTrue(endpoint_id)
+                    else:
+                        self.assertEqual(endpoint_id, expected)
 
     def test_import_credentials(self):
         """

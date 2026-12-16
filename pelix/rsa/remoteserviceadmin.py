@@ -58,6 +58,7 @@ from pelix.remote.security import PROP_PERMISSION
 from pelix.rsa import (
     ECF_ENDPOINT_TIMESTAMP,
     ENDPOINT_FRAMEWORK_UUID,
+    ENDPOINT_ID,
     REMOTE_CONFIGS_SUPPORTED,
     SERVICE_EXPORTED_CONFIGS,
     SERVICE_EXPORTED_INTENTS,
@@ -431,6 +432,12 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
                             ed_props = exporter.prepare_endpoint_props(
                                 exported_intfs, service_ref, export_props
                             )
+                            # OSGi RSA 122.4.3: the endpoint.id must be unique
+                            endpoint_id = ed_props[ENDPOINT_ID]
+                            if endpoint_id in self._get_exported_endpoint_ids():
+                                raise RemoteServiceError(
+                                    f"{ENDPOINT_ID} {endpoint_id!r} is already used by another export"
+                                )
                             # export service and expect and EndpointDescription
                             # instance in response
                             export_ed = exporter.export_service(service_ref, ed_props)
@@ -577,6 +584,21 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
             if er.match_sr(svc_ref, cid):
                 return er
         return None
+
+    def _get_exported_endpoint_ids(self) -> set[str]:
+        """
+        Returns the endpoint.id of the valid exports
+        """
+        result = set()
+        with self._exported_regs_lock:
+            for export_reg in self._exported_regs:
+                try:
+                    if export_reg.get_exception() is None:
+                        result.add(export_reg.get_description().get_id())
+                except (RemoteServiceError, ValueError):
+                    # Closed meanwhile
+                    pass
+        return result
 
     def _add_exported_service(self, export_reg: "ExportRegistrationImpl") -> None:
         with self._exported_regs_lock:
