@@ -650,6 +650,8 @@ Unreleased
 * **WARNING:** a call from another host to a service exported by the XML-RPC
   provider of Remote Service Admin needs `pelix.remote.call:<endpoint.id>`: set
   `pelix.remote.permission` to `*` on the service to allow every caller
+* The XML-RPC importer of Remote Service Admin sends the credentials the
+  `pelix.remote.credentials.provider` services give for `remote.xmlrpc`
 * **Breaking:** imported services have a `service.ranking` of at most -1, so
   that a peer can't outrank the local services. The
   `pelix.remote.import.max_ranking` framework property changes the cap

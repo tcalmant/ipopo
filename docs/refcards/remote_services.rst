@@ -289,8 +289,11 @@ not set                     other hosts                      the caller holds ``
 any other permission        anywhere                         the caller holds that permission
 =========================== ================================ ======================================================
 
-The XML-RPC provider of :doc:`rsa` follows these rules too, with the
-``endpoint.id`` of the export in place of the endpoint name.
+The XML-RPC provider of :doc:`rsa` applies this table, with the
+``endpoint.id`` of the export in place of the endpoint name, and the
+restriction to the members of a ``Protocol`` specification described below.
+The ``pelix.remote.allowed_clients`` and ``pelix.remote.auth.required``
+properties don't apply to it.
 
 A transport is *local* when its HTTP service is bound to a loopback address
 (the default ``127.0.0.1``), or when the MQTT broker is on the local host. A

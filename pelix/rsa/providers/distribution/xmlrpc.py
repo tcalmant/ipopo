@@ -331,17 +331,23 @@ class XmlRpcImportContainer(ImportContainer):
         xmlrpc.client.ServerProxy
         """
 
-        limits = get_client_limits(self._get_bundle_context())
+        context = self._get_bundle_context()
+        limits = get_client_limits(context)
 
         class XmlRpcProxy:
             def __init__(self, get_remoteservice_id: tuple[tuple[Any, str], int]) -> None:
                 self._url = get_remoteservice_id[0][1]
                 self._rsid = str(get_remoteservice_id[1])
+                self._headers = security.get_auth_headers(
+                    context, "remote.xmlrpc", self._url, endpoint_description.get_properties()
+                )
 
             def __getattr__(self, name: str) -> Any:
                 return getattr(
                     xmlrpclib.ServerProxy(
-                        self._url, allow_none=True, transport=make_client_transport(self._url, limits)
+                        self._url,
+                        allow_none=True,
+                        transport=make_client_transport(self._url, limits, self._headers),
                     ),
                     f"{self._rsid}.{name}",
                 )

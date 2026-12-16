@@ -73,11 +73,21 @@ service only, so that a change after the export applies to the next calls: a
 ``pelix.remote.permission`` given in the export properties is ignored. The
 ``endpoint.id`` of an export is generated when it is
 created: to write a policy, prefer setting ``pelix.remote.permission`` on the
-service, or grant ``pelix.remote.call`` without resource.
+service, or grant ``pelix.remote.call`` without resource. The
+``pelix.remote.allowed_clients`` and ``pelix.remote.auth.required`` properties
+of Pelix Remote Services don't apply to this provider.
+
+The XML-RPC importer sends the credentials given by the
+``pelix.remote.credentials.provider`` services, as the Pelix Remote Services
+importers do, with the transport name of their XML-RPC importer,
+``remote.xmlrpc``: one entry of a credentials provider covers both. Peers which
+send no credentials can only call the services exported on a loopback HTTP
+service or with a ``pelix.remote.permission`` of ``"*"``.
 
 .. versionchanged:: 3.3.0
    The calls to the services exported by the XML-RPC provider are checked as
-   in Pelix Remote Services, and run as the authenticated caller.
+   in Pelix Remote Services, and run as the authenticated caller. The XML-RPC
+   importer sends credentials.
 
 Providers included with Pelix/iPOPO
 ===================================

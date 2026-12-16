@@ -9,7 +9,9 @@ Tests the RSA basic methods
 import tempfile
 import unittest
 import xmlrpc.client as xmlrpclib
+from collections.abc import Mapping
 from typing import Any, cast
+from unittest import mock
 
 import pelix.constants
 import pelix.framework
@@ -17,6 +19,7 @@ import pelix.rsa.remoteserviceadmin as rsa
 from pelix.ipopo.constants import use_ipopo
 from pelix.remote import security
 from pelix.rsa.edef import EDEFReader, EDEFWriter
+from pelix.security import UsernamePassword
 
 # ------------------------------------------------------------------------------
 
@@ -33,6 +36,19 @@ class HelloService:
 
     def hello(self) -> str:
         return "hello"
+
+
+class FixedCredentials:
+    """
+    Credentials provider recording its requests
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str]] = []
+
+    def get_credentials(self, transport: str, url: str, endpoint: Mapping[str, Any]) -> UsernamePassword:
+        self.requests.append((transport, url))
+        return UsernamePassword("batch", "secret")
 
 
 # ------------------------------------------------------------------------------
@@ -260,6 +276,31 @@ class RSABasicFeatures(unittest.TestCase):
         needs an authenticated caller
         """
         self._check_anonymous_calls("0.0.0.0", ((None, False), ("*", True), ("admin.only", False)))
+
+    def test_import_credentials(self):
+        """
+        The XML-RPC importer sends the credentials given by the credentials providers
+        """
+        _, ed = self._export_hello("127.0.0.1", {security.PROP_PERMISSION: "*"})
+        provider = FixedCredentials()
+        context = self.framework.get_bundle_context()
+        context.register_service(security.RemoteCredentialsProvider, provider, {})
+
+        import pelix.rsa.providers.distribution.xmlrpc as xmlrpc_provider
+
+        with mock.patch.object(
+            xmlrpc_provider, "make_client_transport", wraps=xmlrpc_provider.make_client_transport
+        ) as make_transport:
+            import_reg = self.rsa.import_service(EDEFReader().parse(EDEFWriter().to_string([ed]))[0])
+            assert import_reg is not None
+            self.assertIsNone(import_reg.get_exception())
+            svc_ref = context.get_service_reference("test.hello", "(service.imported=*)")
+            assert svc_ref is not None
+            self.assertEqual(context.get_service(svc_ref).hello(), "hello")
+
+        self.assertEqual(provider.requests, [("remote.xmlrpc", ed.get_remoteservice_id()[0][1])])
+        headers = make_transport.call_args.args[2]
+        self.assertTrue(headers["Authorization"].startswith("Basic "))
 
     def test_export_import_update(self):
         """

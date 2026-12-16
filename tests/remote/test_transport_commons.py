@@ -821,7 +821,11 @@ class ClientLimitsTest(unittest.TestCase):
         """
         Tests that the proxies of the imported services apply the limits and send the headers
         """
-        context = mock.Mock(get_property={pelix.remote.PROP_CLIENT_TIMEOUT: 0.5}.get)
+        # No credentials provider: the RSA importer asks them since it sends credentials
+        context = mock.Mock(
+            get_property={pelix.remote.PROP_CLIENT_TIMEOUT: 0.5}.get,
+            get_all_service_references=lambda *_: None,
+        )
         limits = commons.get_client_limits(context)
         headers = {"Authorization": "Basic dXNlcjpwYXNz"}
         container = XmlRpcImportContainer()
