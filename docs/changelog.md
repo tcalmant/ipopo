@@ -594,8 +594,7 @@ Unreleased
   waiting. A component now leaves the waiting list when it starts, not once all of them are
   started
 * Fixed the "Missing context for iPOPO waiting list" error logged when the
-  framework stops: the waiting list couldn't stop listening to iPOPO, hidden
-  by the framework stop, and received its last events after being cleared
+  framework stops
 
 ### Shell
 
@@ -609,9 +608,8 @@ Unreleased
   a line as a `pelix.security.Secret`, without echo in the console. The remote
   and XMPP shells have no echo control. It raises an `EOFError` when there is
   nothing to read
-* Fixed `ShellSession.prompt()` in the remote and XMPP shells, and with any
-  `IOHandler` reading a stream: it returned the line with its end of line. It
-  now removes it, as the console does
+* Fixed `ShellSession.prompt()` in the remote and XMPP shells: it now removes
+  the end of line, as the console does
 * The remote shell can listen on a Unix domain socket (Linux and macOS), with
   the new `pelix.shell.unix.path` property or the `--unix` argument of
   `python -m pelix.shell.remote`. The socket is created with the mode `0600` in
