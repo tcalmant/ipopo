@@ -394,6 +394,17 @@ The ``rounds=`` parameter of a SHA-crypt hash is capped at 100000. The format al
 than 511 bytes (UTF-8) is refused before any hashing, as the cost of SHA-crypt grows
 with the password length.
 
+A candidate password checked against a bcrypt hash is truncated to its first 72 bytes
+(UTF-8), as Apache does. The algorithm reads no more than that: Apache checks a
+password with ``apr_password_validate`` of APR-util, whose `crypt_blowfish
+implementation <https://github.com/apache/apr-util/blob/1.6.x/crypto/crypt_blowfish.c>`_
+takes 18 words of four bytes of the password in ``BF_set_key`` and ignores the rest.
+A longer password is therefore accepted by Apache when its first 72 bytes match. The
+`bcrypt distribution <https://pypi.org/project/bcrypt/5.0.0/>`_ truncated it the same
+way until its version 5.0.0, which raises a ``ValueError`` instead: without the
+explicit truncation, the long password of a user created with ``htpasswd -B`` would
+be refused.
+
 The whole file is parsed when it is loaded, not entry by entry at login. An entry this
 build cannot verify is reported with its file and line number, and its user is left
 **absent** rather than present and unverifiable: a load-time failure is found by the

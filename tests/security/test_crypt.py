@@ -325,8 +325,23 @@ class BcryptTest(unittest.TestCase):
         self.assertTrue(_crypt.verify("hunter2", stored))
         self.assertFalse(_crypt.verify("wrong", stored))
 
-        # bcrypt 5 raises ValueError over 72 bytes: a mismatch all the same
-        self.assertFalse(_crypt.verify("a" * 73, stored))
+    @unittest.skipIf(importlib.util.find_spec("bcrypt") is None, "bcrypt is not installed")
+    def test_a_password_is_truncated_to_72_bytes(self) -> None:
+        """
+        As Apache does: the algorithm ignores what follows, but bcrypt 5 refuses it
+        """
+        import bcrypt
+
+        password = "".join(chr(ord("a") + i % 26) for i in range(72))
+        stored = bcrypt.hashpw(password.encode("ascii"), bcrypt.gensalt(4, b"2b")).decode("ascii")
+        for candidate, expected in (
+            (password[:71], False),
+            (password, True),
+            (f"{password}x", True),
+            (password + "x" * 400, True),
+        ):
+            with self.subTest(length=len(candidate)):
+                self.assertEqual(_crypt.verify(candidate, stored), expected)
 
     @unittest.skipIf(importlib.util.find_spec("bcrypt") is not None, "bcrypt is installed")
     def test_it_is_refused_with_a_remediation(self) -> None:

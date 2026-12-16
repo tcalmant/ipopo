@@ -132,6 +132,9 @@ _ROUNDS = re.compile(r"^rounds=(\d+)$")
 # Matches a complete bcrypt hash: cost, then 22 characters of salt and 31 of checksum
 _BCRYPT = re.compile(r"\$2[aby]\$(\d{2})\$[./A-Za-z0-9]{53}", re.ASCII)
 
+# Bytes of the password the bcrypt algorithm reads
+_BCRYPT_MAX_BYTES = 72
+
 # SHA-crypt rounds when the hash doesn't say
 _DEFAULT_ROUNDS = 5000
 
@@ -272,10 +275,13 @@ def verify(password: str, stored: str) -> bool:
                 # is unreachable through it. It is also what says the attribute below exists
                 raise UnsupportedHash("bcrypt is not installed")
 
+            # The algorithm reads 72 bytes at most, and so does Apache: bcrypt 5 refuses
+            # a longer password instead of truncating it, as older versions did
+            candidate = password.encode("utf-8")[:_BCRYPT_MAX_BYTES]
             try:
-                return bcrypt.checkpw(password.encode("utf-8"), stored.encode("utf-8"))
+                return bcrypt.checkpw(candidate, stored.encode("utf-8"))
             except ValueError:
-                # bcrypt 5 refuses a password over 72 bytes, older ones truncate it
+                # Malformed stored hash
                 return False
 
         case Scheme.PLAINTEXT:
