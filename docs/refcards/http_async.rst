@@ -149,7 +149,8 @@ replace it if the servlet fails. From that size, or as soon as the servlet calls
 the next writes are queued for the event loop, which sends them while the
 servlet goes on. Once 256 KiB wait in that queue, a write waits for the client
 to read: the memory held for a slow client stays bounded. A write failing in the
-event loop, because the client left, is reported by the next write, by
+event loop, because the client left, is reported (as a ``ConnectionAbortedError``)
+by the next write, by
 ``flush()``, which waits for the queue to be sent, or when the servlet returns.
 If the servlet fails after that point, the connection is closed: the client gets
 an incomplete answer instead of an error page.

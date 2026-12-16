@@ -502,12 +502,15 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         left = self._pending_size
         while True:
             if self._failure is not None:
+                if isinstance(self._failure, (ConnectionError, asyncio.CancelledError)):
+                    # The client left: not an error of the servlet (see __response_started)
+                    raise ConnectionAbortedError("The response could not be sent") from self._failure
                 raise OSError("The response could not be sent") from self._failure
             if ready():
                 return
             if self._ended.is_set():
                 # The loop thread waits for the executor threads when the server stops
-                raise OSError("The request handling has ended")
+                raise ConnectionAbortedError("The request handling has ended")
             if self._pending_size < left:
                 # The client reads, slowly maybe: only a stalled one is cut
                 left = self._pending_size

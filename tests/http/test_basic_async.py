@@ -433,10 +433,13 @@ class StreamedSyncResponseTest(unittest.TestCase):
         """
         servlet, response = self.flood()
         self.assertEqual(len(response.read(len(BLOCK))), len(BLOCK))
-        self.conn.close()
+        with self.assertNoLogs("aiohttp.server", logging.ERROR):
+            self.conn.close()
 
-        self.assertTrue(servlet.done.wait(5))
-        self.assertIsInstance(servlet.error, OSError)
+            self.assertTrue(servlet.done.wait(5))
+            # Not an error of the servlet: aiohttp must not log it
+            self.assertIsInstance(servlet.error, ConnectionError)
+            time.sleep(0.5)
         self.assertLess(servlet.written, FloodServlet.SIZE)
 
     def test_client_stalled(self) -> None:
