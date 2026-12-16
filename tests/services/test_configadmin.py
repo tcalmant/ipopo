@@ -1084,17 +1084,24 @@ class PersistenceErrorTest(unittest.TestCase):
         configuration = self.config.get_configuration(self.PID)
         configuration.update({"answer": 42})
         properties = configuration.get_properties()
+        location = configuration.get_bundle_location()
         change_count = configuration.get_change_count()
 
+        operations = {
+            "update": lambda: configuration.update({"answer": 0}),
+            "update_if_different": lambda: configuration.update_if_different({"answer": 0}),
+            "set_bundle_location": lambda: configuration.set_bundle_location("other.bundle"),
+        }
         for error in (OSError("disk full"), ValueError("persistence invalidated")):
-            with self.subTest(error=type(error).__name__):
-                with mock.patch.object(self.persistence, "store", side_effect=error):
-                    self.assertRaises(type(error), configuration.update, {"answer": 0})
-                    self.assertRaises(type(error), configuration.update_if_different, {"answer": 0})
+            for name, operation in operations.items():
+                with self.subTest(error=type(error).__name__, operation=name):
+                    with mock.patch.object(self.persistence, "store", side_effect=error):
+                        self.assertRaises(type(error), operation)
 
-                self.assertEqual(configuration.get_properties(), properties)
-                self.assertEqual(configuration.get_change_count(), change_count)
-                self.assertEqual(self.persistence.storage[self.PID]["answer"], 42)
+                    self.assertEqual(configuration.get_properties(), properties)
+                    self.assertEqual(configuration.get_bundle_location(), location)
+                    self.assertEqual(configuration.get_change_count(), change_count)
+                    self.assertEqual(self.persistence.storage[self.PID]["answer"], 42)
 
     def testDirectoryDeletionErrorCleansUp(self) -> None:
         """

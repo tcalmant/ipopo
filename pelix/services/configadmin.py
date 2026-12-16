@@ -244,16 +244,20 @@ class Configuration(services.Configuration):
             if self.__deleted or location == self.__location:
                 return
 
+            if self.__properties is not None:
+                # Persist it with the other properties, which are already stored,
+                # before changing anything: a persistence error keeps the location
+                properties = self.__properties.copy()
+                if location:
+                    properties[services.CONFIG_PROP_BUNDLE_LOCATION] = location
+                else:
+                    properties.pop(services.CONFIG_PROP_BUNDLE_LOCATION, None)
+
+                self.__persistence.store(self.__pid, properties)
+                self.__properties = properties
+
             self.__location = location
             self.__change_count += 1
-            if self.__properties is not None:
-                # Persist it with the other properties, which are already stored
-                if location:
-                    self.__properties[services.CONFIG_PROP_BUNDLE_LOCATION] = location
-                else:
-                    self.__properties.pop(services.CONFIG_PROP_BUNDLE_LOCATION, None)
-
-                self.__persistence.store(self.__pid, self.__properties)
 
         cast(ConfigurationAdmin, self.__config_admin)._send_event(services.CM_LOCATION_CHANGED, self)
 
