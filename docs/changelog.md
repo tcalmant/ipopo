@@ -663,6 +663,8 @@ Unreleased
   endpoints must match to be imported
 * The XML-RPC, JSON-RPC and Jabsorb-RPC importers only replace `{server}` in the
   access URL of the endpoints
+* `pelix.remote.import.filter` is checked again on each endpoint update, and the
+  multicast, MQTT and mDNS discoveries import unknown updated endpoints
 * The multicast discovery signs its packets with a key shared by the group,
   and ignores the others, when `pelix.remote.discovery.key.file` is set
 * The MQTT discovery signs its messages the same way with

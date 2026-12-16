@@ -152,20 +152,36 @@ class ImportsRegistry(RemoteServiceRegistry):
         """
         Updates an end point and notifies listeners
 
+        An endpoint whose new properties are refused by the import filter is removed.
+
         :param uid: The UID of the end point
         :param new_properties: The new properties of the end point
-        :return: True if the endpoint is known, else False
+        :return: True if the endpoint has been updated, else False
         """
+        if not isinstance(new_properties, dict):
+            _logger.warning("Ignoring the update of endpoint %s: invalid properties", uid)
+            return False
+
         try:
             with self.__lock:
                 # Update the stored end point
                 stored_endpoint = self._registry[uid]
 
-                # Replace the stored properties
-                old_properties = stored_endpoint.properties.copy()
-                stored_endpoint.properties = new_properties
+                assert self._context is not None
+                properties = {**new_properties, pelix.constants.OBJECTCLASS: stored_endpoint.specifications}
+                accepted = security.accept_import(self._context, properties)
+                if accepted:
+                    # Replace the stored properties
+                    old_properties = stored_endpoint.properties.copy()
+                    stored_endpoint.properties = new_properties
         except KeyError:
             # Unknown end point: ignore it
+            return False
+
+        if not accepted:
+            # The filter applies to the endpoint as it is now, not as it was added
+            _logger.debug("Endpoint update refused by the import filter: %s", stored_endpoint)
+            self.remove(uid)
             return False
         else:
             # Notify listeners

@@ -379,7 +379,9 @@ default value, a local service of the default ranking always wins over an
 imported one. The import filter applies to the ``objectClass`` (the exported
 specifications) and the other properties of the endpoint, for example
 ``(&(objectClass=sample.*)(endpoint.framework.uuid=...))``. An invalid filter
-refuses every endpoint.
+refuses every endpoint. The filter is checked again when an endpoint is
+updated: an imported endpoint whose new properties don't match it is removed.
+The discoveries import it again on a later update matching the filter.
 
 Signed announcements
 --------------------

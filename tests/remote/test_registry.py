@@ -167,6 +167,28 @@ class ImportsRegistryTest(unittest.TestCase):
                 self.assertEqual(registry.add(endpoint), expected)
                 self.assertEqual(registry.contains(endpoint), expected)
 
+        # The filter applies to the updates too: a refused one removes the endpoint
+        listener = ImportListener()
+        context.register_service(pelix.remote.RemoteServiceImportEndpointListener, listener, {})
+        for new_framework_uid, expected in (("peer", True), ("other", False)):
+            with self.subTest(update=new_framework_uid):
+                listener.clear()
+                properties = {pelix.remote.PROP_ENDPOINT_FRAMEWORK_UUID: new_framework_uid}
+                self.assertEqual(registry.update("1", properties), expected)
+                self.assertEqual(registry.contains("1"), expected)
+                self.assertListEqual(listener.events, [UPDATED if expected else REMOVED])
+
+    def testUpdateInvalidProperties(self) -> None:
+        """
+        Tests that an update without a dictionary of properties is ignored
+        """
+        endpoint = beans.ImportEndpoint("service-uid", "some-framework", ["config"], "name", "test.spec", {})
+        self.assertTrue(self.service.add(endpoint))
+        for new_properties in (None, [], "props", 42):
+            with self.subTest(new_properties=new_properties):
+                self.assertFalse(self.service.update(endpoint.uid, new_properties))  # type: ignore[arg-type]
+                self.assertDictEqual(endpoint.properties, {})
+
     def testUpdate(self) -> None:
         """
         Tests the update of an endpoint
