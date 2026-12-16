@@ -665,6 +665,8 @@ Unreleased
   see the RSA reference card
 * The etcd3 discovery of Remote Service Admin ignores the announcements which
   are not newer than the known endpoint
+* Fixed several issues in the closing of the import and export registrations of
+  Remote Service Admin
 * **Breaking:** imported services have a `service.ranking` of at most -1, so
   that a peer can't outrank the local services. The
   `pelix.remote.import.max_ranking` framework property changes the cap

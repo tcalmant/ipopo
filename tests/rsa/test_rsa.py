@@ -340,6 +340,34 @@ class RSABasicFeatures(unittest.TestCase):
                     else:
                         self.assertEqual(endpoint_id, expected)
 
+    def test_shared_registrations(self):
+        """
+        Each closed registration of an endpoint imported or exported twice leaves the RSA,
+        whatever the closing order
+        """
+        _, ed = self._export_hello("127.0.0.1", {})
+        context = self.framework.get_bundle_context()
+        configs = {rsa.SERVICE_EXPORTED_INTERFACES: "*", rsa.SERVICE_EXPORTED_CONFIGS: "ecf.xmlrpc.server"}
+        sides = {
+            "import": (self.rsa._get_import_regs, self.rsa.get_imported_endpoints),
+            "export": (self.rsa._get_export_regs, self.rsa.get_exported_services),
+        }
+        for side, first in (("import", 0), ("import", 1), ("export", 0), ("export", 1)):
+            with self.subTest(side=side, first=first):
+                get_regs, get_references = sides[side]
+                baseline = len(get_regs())
+                if side == "import":
+                    regs = [self.rsa.import_service(ed), self.rsa.import_service(ed)]
+                else:
+                    svc_ref = context.register_service("test.hello", HelloService(), {}).get_reference()
+                    regs = [self.rsa.export_service(svc_ref, configs)[0] for _ in range(2)]
+
+                for closed, reg in enumerate((regs[first], regs[1 - first]), 1):
+                    reg.close()
+                    self.assertEqual(len(get_regs()), baseline + 2 - closed)
+                    # Must not fail on a closed registration
+                    get_references()
+
     def test_import_credentials(self):
         """
         The XML-RPC importer sends the credentials given by the credentials providers

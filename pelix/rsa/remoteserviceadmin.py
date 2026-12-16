@@ -549,19 +549,22 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
     @Invalidate
     def _invalidate(self, _: BundleContext) -> None:
         with self._exported_regs_lock:
-            for export_reg in self._exported_regs:
+            # Closing a registration removes it from the list
+            for export_reg in list(self._exported_regs):
                 export_reg.close()
             del self._exported_regs[:]
 
         with self._imported_regs_lock:
-            for import_reg in self._imported_regs:
+            # Closing a registration removes it from the list
+            for import_reg in list(self._imported_regs):
                 import_reg.close()
 
             del self._imported_regs[:]
 
     def _unexport_service(self, svc_ref: ServiceReference[Any]) -> None:
         with self._exported_regs_lock:
-            for reg in self._exported_regs:
+            # Closing a registration removes it from the list
+            for reg in list(self._exported_regs):
                 if reg.match_sr(svc_ref, None):
                     reg.close()
 
@@ -722,6 +725,9 @@ class _ExportEndpoint:
                 self.__active_registrations.remove(export_reg)
             except ValueError:
                 pass
+            else:
+                # Each closed registration leaves the RSA, not only the last one
+                self.__rsa._remove_exported_service(export_reg)
 
             if len(self.__active_registrations) == 0:
                 try:
@@ -731,8 +737,6 @@ class _ExportEndpoint:
                         "get_exception in exporter.unexport_service ed=%s",
                         self.__ed,
                     )
-
-                self.__rsa._remove_exported_service(export_reg)
 
                 # Clean up
                 self.__ed = None
@@ -1156,6 +1160,9 @@ class _ImportEndpoint:
                 self.__active_registrations.remove(import_reg)
             except ValueError:
                 pass
+            else:
+                # Each closed registration leaves the RSA, not only the last one
+                self.__rsa._remove_imported_service(import_reg)
 
             if not self.__active_registrations:
                 if self.__svc_reg:
@@ -1178,8 +1185,6 @@ class _ImportEndpoint:
                         self.__ed,
                     )
                     return False
-
-                self.__rsa._remove_imported_service(import_reg)
 
                 self.__importer = None  # type: ignore
                 self.__ed = None  # type: ignore
