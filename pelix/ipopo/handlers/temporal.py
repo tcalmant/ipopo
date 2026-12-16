@@ -310,7 +310,7 @@ class TemporalDependency(requires.SimpleDependency):
                 assert self._context is not None and self._ipopo_instance is not None
 
                 # Inject the service
-                service = self._context.get_service(svc_ref)
+                service = requires._get_service(self._context, svc_ref)
                 self.reference = svc_ref
                 self._value.set_service(service)
                 self.__still_valid = True
@@ -319,7 +319,14 @@ class TemporalDependency(requires.SimpleDependency):
                 self.__cancel_timer()
 
                 # Bind the service
-                self._ipopo_instance.bind(self, self._value, self.reference)
+                if not self._ipopo_instance.bind(self, self._value, self.reference):
+                    # Refused by the component (error logged): forget the service, never received.
+                    # The grace period of the previous service is over (timer cancelled above)
+                    self.reference = None
+                    self._value.unset_service()
+                    self.__still_valid = False
+                    self._context.unget_service(svc_ref)
+                    self._ipopo_instance.check_lifecycle()
 
     def on_service_departure(self, svc_ref: ServiceReference[Any]) -> None:
         """

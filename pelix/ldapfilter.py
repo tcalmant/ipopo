@@ -83,8 +83,11 @@ OR = 1
 NOT = 2
 """ 'Not' LDAP operation """
 
-_DEDUP_SCAN_MAX = 3
-""" Number of children up to which duplicates are searched with a linear scan """
+_MAX_DEPTH = 100
+"""
+Maximum nesting of the operators of a parsed filter: the filter objects are handled recursively,
+deeper filters are refused before they could reach the recursion limit of Python
+"""
 
 # ------------------------------------------------------------------------------
 
@@ -190,33 +193,7 @@ class LDAPFilter:
         """
         Returns the first meaningful object in this filter.
         """
-        if not self.subfilters:
-            # No sub-filters
-            return None
-
-        # New sub-filters list
-        if len(self.subfilters) > _DEDUP_SCAN_MAX:
-            new_filters = _normalize_unique(self.subfilters)
-        else:
-            # Few children: a linear scan is cheaper than a set
-            new_filters = []
-            for subfilter in self.subfilters:
-                # Normalize the sub-filter before storing it
-                norm_filter = subfilter.normalize()
-                if norm_filter is not None and norm_filter not in new_filters:
-                    new_filters.append(norm_filter)
-
-        # Update the instance
-        self.subfilters = new_filters
-
-        size = len(self.subfilters)
-        if size > 1 or self.operator == NOT:
-            # Normal filter or NOT
-            # NOT is the only operator to accept 1 operand
-            return self
-
-        # Return the only child as the filter object
-        return self.subfilters[0].normalize()
+        return _normalize_filter(self)[0]
 
 
 class LDAPCriteria:
@@ -335,40 +312,84 @@ class LDAPCriteria:
         return self
 
 
-def _normalize_unique(subfilters: list[LDAPCriteria | LDAPFilter]) -> list[LDAPCriteria | LDAPFilter]:
+_NormKey = tuple[Any, ...]
+""" Hashable key of a normalized filter or criterion, equal when the objects are equal """
+
+
+def _normalize(
+    ldap_filter: "LDAPFilter | LDAPCriteria",
+) -> tuple["LDAPFilter | LDAPCriteria | None", _NormKey | None]:
     """
-    Normalizes sub-filters and removes the duplicates, like ``LDAPFilter.normalize()`` does.
+    Normalizes a filter and its children, like ``LDAPFilter.normalize()``, and removes the duplicates.
 
-    Plain criteria (exact ``str`` name and value) are compared through a set instead of
-    a scan of the result list, which made long filters quadratic. Anything else keeps the scan.
+    The duplicates are found through a key computed once per object, instead of a scan of the children
+    comparing each sub-tree, which made the parsing quadratic. Only plain objects get a key (exact
+    ``str`` names and values of the criteria, no subclass): the others are compared with ``==``, as
+    their equality can convert the values.
 
-    :param subfilters: The sub-filters to normalize
-    :return: The normalized sub-filters, in their order and without duplicates
+    :param ldap_filter: The filter or criterion to normalize
+    :return: The normalized object (None for an empty filter) and its key (None if not plain)
+    """
+    if type(ldap_filter) is LDAPCriteria:
+        if type(ldap_filter.name) is str and type(ldap_filter.value) is str:
+            return ldap_filter, (
+                ldap_filter.name,
+                ldap_filter.comparator,
+                ldap_filter.value,
+                ldap_filter.untrusted,
+            )
+        return ldap_filter, None
+    elif type(ldap_filter) is not LDAPFilter:
+        # Subclass: its normalize() can be overridden
+        return ldap_filter.normalize(), None
+    return _normalize_filter(ldap_filter)
+
+
+def _normalize_filter(
+    ldap_filter: "LDAPFilter",
+) -> tuple["LDAPFilter | LDAPCriteria | None", _NormKey | None]:
+    """
+    Normalizes the children of a filter, see ``_normalize()``. Kept apart for ``LDAPFilter.normalize()``
+    to be callable from the subclasses.
+
+    :param ldap_filter: The filter to normalize
+    :return: The normalized object (None for an empty filter) and its key (None if not plain)
     """
     result: list[LDAPCriteria | LDAPFilter] = []
-    plain_keys: set[tuple[str, Callable[[Any, Any], bool], str, bool]] = set()
+    result_keys: list[_NormKey | None] = []
+    keys: set[_NormKey] = set()
     others: list[LDAPCriteria | LDAPFilter] = []
-    for subfilter in subfilters:
-        norm_filter = subfilter.normalize()
+    for subfilter in ldap_filter.subfilters:
+        norm_filter, key = _normalize(subfilter)
         if norm_filter is None:
             continue
 
-        if (
-            type(norm_filter) is LDAPCriteria
-            and type(norm_filter.name) is str
-            and type(norm_filter.value) is str
-        ):
-            key = (norm_filter.name, norm_filter.comparator, norm_filter.value, norm_filter.untrusted)
-            if key in plain_keys or (others and norm_filter in others):
+        if key is not None:
+            if key in keys or (others and norm_filter in others):
                 continue
-            plain_keys.add(key)
+            keys.add(key)
         elif norm_filter in result:
             continue
         else:
             others.append(norm_filter)
         result.append(norm_filter)
+        result_keys.append(key)
 
-    return result
+    had_children = bool(ldap_filter.subfilters)
+    ldap_filter.subfilters = result
+    if not result:
+        if had_children and ldap_filter.operator == NOT:
+            # Kept as the NOT of empty filters it was: it matches nothing
+            return ldap_filter, None
+        # No sub-filters
+        return None, None
+    elif len(result) > 1 or ldap_filter.operator == NOT:
+        # Normal filter or NOT, the only operator to accept 1 operand
+        plain = not others and type(ldap_filter) is LDAPFilter
+        return ldap_filter, (ldap_filter.operator, frozenset(keys)) if plain else None
+
+    # The only child, already normalized, replaces the filter
+    return result[0], result_keys[0]
 
 
 # Utility type alias
@@ -982,7 +1003,7 @@ def _parse_ldap(ldap_filter: str) -> LDAPCriteria | LDAPFilter | None:
     :return: An LDAPFilter object, None if the filter was empty
     :raise ValueError: The LDAP filter string is invalid (RFC 1960: a single filter, no text outside
                        the parentheses or between the sub-filters, no operator without sub-filter, no unescaped
-                       parenthesis in a criterion)
+                       parenthesis in a criterion), or nests more than 100 operators
     """
     if ldap_filter is None:
         # Nothing to do
@@ -1021,6 +1042,9 @@ def _parse_ldap(ldap_filter: str) -> LDAPCriteria | LDAPFilter | None:
 
                 operator = _compute_operation(ldap_filter, idx)
                 if operator is not None:
+                    if len(stack) >= _MAX_DEPTH:
+                        raise ValueError(f"Filter nested deeper than {_MAX_DEPTH} operators:{idx}")
+
                     # New sub-filter
                     stack.append(LDAPFilter(operator))
                     operator_idx = idx

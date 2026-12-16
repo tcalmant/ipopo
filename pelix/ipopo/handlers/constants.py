@@ -29,7 +29,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Protocol
 
-from pelix.constants import Specification
+from pelix.constants import BundleException, Specification
 from pelix.internals.events import ServiceEvent
 from pelix.internals.registry import ServiceReference
 
@@ -233,6 +233,13 @@ class Handler(ABC):
 class HandlerException(Exception):
     """
     Kind of exception used by handlers
+    """
+
+
+class _ServiceGone(BundleException):
+    """
+    A dependency handler could not get a service: it has been unregistered since
+    it was found (late event or scan)
     """
 
 

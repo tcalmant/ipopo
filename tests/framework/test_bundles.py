@@ -12,6 +12,7 @@ import pathlib
 import sys
 import tempfile
 import textwrap
+import threading
 import tomllib
 import unittest
 import zipfile
@@ -295,6 +296,58 @@ class BundlesTest(unittest.TestCase):
 
         found_bundle = self.framework.get_bundle_by_name(self.test_bundle_name)
         self.assertIsNone(found_bundle, "Bundle is still accessible by name through the framework")
+
+        # An uninstalled bundle can't come back outside the framework
+        module_: Any = bundle.get_module()
+        module_.started = False
+        for method in (bundle.start, bundle.update):
+            with self.subTest(method=method.__name__):
+                self.assertRaises(BundleException, method)
+                self.assertEqual(bundle.get_state(), Bundle.UNINSTALLED)
+                self.assertFalse(module_.started)
+
+    def testConcurrentStop(self):
+        """
+        Tests that a stop waiting for the bundle lock doesn't stop it again
+        """
+        bundle = self.context.install_bundle(self.test_bundle_name)
+        bundle.start()
+
+        stopping: list[BundleEvent] = []
+
+        class Listener:
+            def bundle_changed(self, event: BundleEvent) -> None:
+                if event.get_kind() == BundleEvent.STOPPING:
+                    stopping.append(event)
+
+        self.context.add_bundle_listener(Listener())
+
+        # Detects when the other thread waits for the lock
+        lock = bundle._lock
+        waiting = threading.Event()
+
+        class SpyLock:
+            def __enter__(self):
+                if threading.current_thread() is not threading.main_thread():
+                    waiting.set()
+                return lock.__enter__()
+
+            def __exit__(self, *args):
+                return lock.__exit__(*args)
+
+        bundle._lock = SpyLock()  # type: ignore[assignment]
+        results: list[bool] = []
+        with lock:
+            # The other thread sees the bundle active, then waits for the lock
+            thread = threading.Thread(target=lambda: results.append(bundle.stop()))
+            thread.start()
+            self.assertTrue(waiting.wait(5))
+            self.assertTrue(bundle.stop())
+
+        thread.join(5)
+        self.assertEqual(results, [False])
+        self.assertEqual(len(stopping), 1)
+        self.assertEqual(bundle.get_state(), Bundle.RESOLVED)
 
     def testUpdate(self):
         """

@@ -49,7 +49,25 @@ __version__ = ".".join(str(x) for x in __version_info__)
 # Documentation strings format
 __docformat__ = "restructuredtext en"
 
+_logger = logging.getLogger(__name__)
+
 __all__ = ["AggregateDependency", "SimpleDependency"]
+
+# ------------------------------------------------------------------------------
+
+
+def _get_service(context: BundleContext, svc_ref: ServiceReference[Any]) -> Any:
+    """
+    Gets the service to inject, telling a late event apart from the errors of
+    the injection itself (see ``service_changed()``)
+
+    :raise constants._ServiceGone: The service has been unregistered since the event
+    """
+    try:
+        return context.get_service(svc_ref)
+    except BundleException as ex:
+        raise constants._ServiceGone(str(ex)) from ex
+
 
 # ------------------------------------------------------------------------------
 
@@ -262,30 +280,37 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener, abc.ABC):
         ...
 
     def service_changed(self, event: ServiceEvent[Any]) -> None:
-        if self._ipopo_instance is None or not self._ipopo_instance.check_event(event):
-            # stop() and clean() may have been called after we have been put
-            # inside a listener list copy...
-            # or we've been told to ignore this event
-            return
+        # kill() clears the handler under the component lock: test and handle the event under it too
+        with self._lock:
+            if self._ipopo_instance is None or not self._ipopo_instance.check_event(event):
+                # stop() and clean() may have been called after we have been put
+                # inside a listener list copy...
+                # or we've been told to ignore this event
+                return
 
-        # Call sub-methods
-        kind = event.get_kind()
-        svc_ref = event.get_service_reference()
+            # Call sub-methods
+            kind = event.get_kind()
+            svc_ref = event.get_service_reference()
 
-        if kind == ServiceEvent.REGISTERED:
-            # Service coming
-            self.on_service_arrival(svc_ref)
+            if kind in (
+                ServiceEvent.UNREGISTERING,
+                ServiceEvent.MODIFIED_ENDMATCH,
+            ):
+                # Service gone or not matching anymore
+                self.on_service_departure(svc_ref)
+                return
 
-        elif kind in (
-            ServiceEvent.UNREGISTERING,
-            ServiceEvent.MODIFIED_ENDMATCH,
-        ):
-            # Service gone or not matching anymore
-            self.on_service_departure(svc_ref)
-
-        elif kind == ServiceEvent.MODIFIED:
-            # Modified properties (can be a new injection)
-            self.on_service_modify(svc_ref, event.get_previous_properties() or {})
+            try:
+                if kind == ServiceEvent.REGISTERED:
+                    # Service coming
+                    self.on_service_arrival(svc_ref)
+                elif kind == ServiceEvent.MODIFIED:
+                    # Modified properties (can be a new injection)
+                    self.on_service_modify(svc_ref, event.get_previous_properties() or {})
+            except constants._ServiceGone as ex:
+                # Late event: the service has been unregistered since. Other errors, from
+                # the injection itself, are left to the dispatcher, which logs them
+                _logger.debug("Ignoring the event of a service already gone: %s", ex)
 
     def start(self) -> None:
         if self._context is None:
@@ -350,11 +375,16 @@ class SimpleDependency(_RuntimeDependency):
         """
         with self._lock:
             if self._value is None and self._context is not None and self._ipopo_instance is not None:
-                # Inject the service
+                # Inject the service (get it first: it can be gone already)
+                self._value = _get_service(self._context, svc_ref)
                 self.reference = svc_ref
-                self._value = self._context.get_service(svc_ref)
 
-                self._ipopo_instance.bind(self, self._value, self.reference)
+                if not self._ipopo_instance.bind(self, self._value, self.reference):
+                    # Refused by the component (error logged): forget the service, never received
+                    self._value = None
+                    self.reference = None
+                    self._context.unget_service(svc_ref)
+                    return False
                 return True
 
         return None
@@ -448,17 +478,21 @@ class SimpleDependency(_RuntimeDependency):
             if self.requirement is None:
                 raise ValueError("Requirement not set")
 
-            ref: ServiceReference[Any] | None
             if self._pending_ref is not None:
                 # Get the reference we chose to keep this component valid
-                ref = self._pending_ref
+                pending = self._pending_ref
                 self._pending_ref = None
-            else:
-                # Get the first matching service
-                ref = self._context.get_service_reference(
-                    self.requirement.lookup_specification, self.requirement.lookup_filter
-                )
+                try:
+                    self.on_service_arrival(pending)
+                    return
+                except constants._ServiceGone as ex:
+                    # Gone since it was chosen: fall back to the best remaining service
+                    _logger.debug("Pending service %s is gone: %s", pending, ex)
 
+            # Get the first matching service
+            ref: ServiceReference[Any] | None = self._context.get_service_reference(
+                self.requirement.lookup_specification, self.requirement.lookup_filter
+            )
             if ref is not None:
                 # Found a service
                 self.on_service_arrival(ref)
@@ -537,7 +571,7 @@ class AggregateDependency(_RuntimeDependency):
                     raise ValueError("StoredInstance not set")
 
                 # Get the new service
-                service = self._context.get_service(svc_ref)
+                service = _get_service(self._context, svc_ref)
 
                 if self._future_value is None:
                     # First value
@@ -547,7 +581,14 @@ class AggregateDependency(_RuntimeDependency):
                 self._future_value.append(service)
                 self.services[svc_ref] = service
 
-                self._ipopo_instance.bind(self, service, svc_ref)
+                if not self._ipopo_instance.bind(self, service, svc_ref):
+                    # Refused by the component (error logged): forget the service, never received
+                    del self.services[svc_ref]
+                    self._future_value.remove(service)
+                    if not self._future_value:
+                        self._future_value = None
+                    self._context.unget_service(svc_ref)
+                    return False
                 return True
 
             return None
@@ -649,7 +690,7 @@ class AggregateDependency(_RuntimeDependency):
                     added = self.on_service_arrival(reference)
                     if added:
                         results.append(reference)
-            except BundleException as ex:
+            except constants._ServiceGone as ex:
                 # Get the logger for this instance
                 logger = logging.getLogger(f"{self._ipopo_instance.name}-AggregateDependency")
                 logger.debug("Error binding multiple references: %s", ex)

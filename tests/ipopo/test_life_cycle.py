@@ -318,6 +318,7 @@ class LifeCycleTest(unittest.TestCase):
             ({"label": "default"}, None),
             ({"label": "new", "answer": 42}, ({"label": "new"}, {"label": "default"})),
             ({"other": 1}, ({"other": 1}, {})),
+            ({"none": None}, ({"none": None}, {})),
             ({".secret": "rotated"}, ({"secret": Secret("rotated")}, {"secret": Secret("declared")})),
             ({"secret": "ignored"}, None),
             ({"answer": 0}, None),
@@ -330,6 +331,7 @@ class LifeCycleTest(unittest.TestCase):
                 self.assertEqual(component.changes, [expected] if expected else [])
 
         self.assertEqual(details(NAME_A)["state"], StoredInstance.VALID)
+        self.assertIn("none", details(NAME_A)["properties"])
 
         # The component setting its own property is not notified
         component.label = "own"
