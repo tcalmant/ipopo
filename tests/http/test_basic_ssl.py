@@ -8,12 +8,15 @@ Pelix basic HTTP service test module.
 
 import http.client as httplib
 import logging
+import os
 import shutil
 import socket
 import ssl
 import sys
+import tempfile
 import threading
 import unittest
+import unittest.mock
 from typing import Any
 from unittest import mock
 
@@ -48,14 +51,14 @@ PASSWORD = "test_password"
 # ------------------------------------------------------------------------------
 
 
-def get_https_code(
+def get_https_page(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     uri: str = "/",
     method: str = "GET",
     headers: dict[str, Any] | None = None,
     content: Any = None,
-) -> int:
+) -> tuple[int, bytes]:
     """
     Retrieves the result of an HTTP request
 
@@ -65,8 +68,7 @@ def get_https_code(
     :param method: Request HTTP method (GET, POST, ...)
     :param headers: Request headers
     :param content: POST request content
-    :param content: POST request content
-    :return: A status code
+    :return: The status code and the body of the answer
     """
     # Setup the certificate authority
     ctx = create_default_context()
@@ -79,9 +81,16 @@ def get_https_code(
     conn.connect()
     conn.request(method, uri, content, headers or {})
     result = conn.getresponse()
-    result.read()
+    body = result.read()
     conn.close()
-    return result.status
+    return result.status, body
+
+
+def get_https_code(*args: Any, **kwargs: Any) -> int:
+    """
+    Retrieves the status code of an HTTP request: see get_https_page()
+    """
+    return get_https_page(*args, **kwargs)[0]
 
 
 # ------------------------------------------------------------------------------
@@ -260,6 +269,38 @@ class BasicHTTPSTest(unittest.TestCase):
 
         with self.assertRaises(ConnectionRefusedError):
             socket.create_connection((DEFAULT_HOST, port), timeout=10).close()
+
+    def testStaticFile(self) -> None:
+        """
+        Files are copied by blocks over TLS: the kernel can't encrypt them
+        """
+        srv = self.instantiate_server(cert_file="server.crt", key_file="server.key")
+        port = srv.get_access()[1]
+        install_bundle(self.framework, "pelix.http.static")
+        data = os.urandom(200 * 1024 + 7)
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "big.bin"), "wb") as file:
+                file.write(data)
+            self.ipopo.instantiate(
+                http.FACTORY_HTTP_STATIC,
+                "test-https-static",
+                {http.HTTP_SERVLET_PATH: "/static", http.HTTP_STATIC_ROOT: root},
+            )
+
+            cases = [(None, 200, data), ("bytes=65530-131080", 206, data[65530:131081])]
+            with (
+                unittest.mock.patch.object(socket.socket, "sendfile") as sendfile,
+                unittest.mock.patch.object(ssl.SSLSocket, "sendfile") as ssl_sendfile,
+            ):
+                for range_header, status, content in cases:
+                    with self.subTest(range=range_header):
+                        headers = {"Range": range_header} if range_header else None
+                        self.assertEqual(
+                            get_https_page(port=port, uri="/static/big.bin", headers=headers),
+                            (status, content),
+                        )
+            sendfile.assert_not_called()
+            ssl_sendfile.assert_not_called()
 
 
 # ------------------------------------------------------------------------------

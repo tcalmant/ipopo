@@ -12,19 +12,24 @@ import importlib.util
 import os
 import pathlib
 import shutil
+import socket
+import ssl
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
 import zlib
 from email.message import Message
-from typing import Any
+from typing import Any, ClassVar
 
 from pelix import http
 from pelix.framework import Framework, FrameworkFactory
+from pelix.http import static
 from pelix.http.static import StaticFilesServlet
 from pelix.ipopo.constants import IPopoService
-from tests.http.utils import DEFAULT_HOST, install_ipopo
+from tests.http.gen_cert import make_certs
+from tests.http.utils import DEFAULT_HOST, get_tmp_dir, install_ipopo
 
 # ------------------------------------------------------------------------------
 
@@ -70,6 +75,76 @@ class StaticFilesServletTest(unittest.TestCase):
                 with self.subTest(**kwargs), self.assertRaises(ValueError):
                     StaticFilesServlet(tmp, **kwargs)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "No FIFO on this platform")
+    def test_fifo_not_opened(self) -> None:
+        """
+        A FIFO is refused without being opened: it would unblock the process
+        waiting to write in it
+        """
+        cases = [(False, True), (True, True), (False, False)] if static._WALK_WITH_FD else [(False, False)]
+        for follow_links, walk in cases:
+            with (
+                self.subTest(follow_links=follow_links, walk=walk),
+                tempfile.TemporaryDirectory() as tmp,
+                unittest.mock.patch.object(static, "_WALK_WITH_FD", walk),
+            ):
+                fifo = pathlib.Path(tmp, "pipe")
+                os.mkfifo(fifo)
+                opened = threading.Event()
+
+                def write(fifo: pathlib.Path = fifo, opened: threading.Event = opened) -> None:
+                    # A local process, blocked until a reader opens the FIFO
+                    os.close(os.open(fifo, os.O_WRONLY))
+                    opened.set()
+
+                writer = threading.Thread(target=write)
+                writer.start()
+                try:
+                    answer = StaticFilesServlet(tmp, follow_links=follow_links)._resolve(
+                        "/pipe", "/pipe", lambda _: None, True
+                    )
+                    self.assertEqual(answer.code, 404)
+                    self.assertFalse(opened.wait(0.3))
+                finally:
+                    # Release the writer
+                    os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
+                    writer.join(5)
+
+    @unittest.skipUnless(static._WALK_WITH_FD, "Needs to open files relatively to a folder")
+    def test_link_swapped_after_resolution(self) -> None:
+        """
+        A folder swapped for a link between the resolution of a followed path
+        and its opening is refused, as it could lead anywhere
+        """
+        resolve = pathlib.Path.resolve
+        for links_outside in (False, True):
+            with self.subTest(links_outside=links_outside), tempfile.TemporaryDirectory() as tmp:
+                root, outside = pathlib.Path(tmp, "root"), pathlib.Path(tmp, "outside")
+                (root / "folder").mkdir(parents=True)
+                (root / "folder" / "file.txt").write_text("public")
+                outside.mkdir()
+                (outside / "file.txt").write_text("private")
+                servlet = StaticFilesServlet(root, follow_links=True, links_outside=links_outside)
+
+                def racing(
+                    path: pathlib.Path,
+                    strict: bool = False,
+                    root: pathlib.Path = root,
+                    outside: pathlib.Path = outside,
+                ) -> pathlib.Path:
+                    resolved = resolve(path, strict)
+                    if resolved.name == "file.txt" and not (root / "folder").is_symlink():
+                        # A local process swaps the folder right after the resolution
+                        (root / "folder").rename(root / "old")
+                        (root / "folder").symlink_to(outside)
+                    return resolved
+
+                with unittest.mock.patch.object(pathlib.Path, "resolve", racing):
+                    answer = servlet._resolve("/folder/file.txt", "/folder/file.txt", lambda _: None, True)
+                self.assertEqual(answer.code, 404)
+                if answer.file is not None:
+                    answer.file.close()
+
 
 class _StaticServerTests:
     """
@@ -78,6 +153,11 @@ class _StaticServerTests:
 
     http_bundle = "pelix.http.basic"
     http_factory = http.FACTORY_HTTP_BASIC
+    # The files are sent with socket.sendfile()
+    uses_sendfile = True
+    # Property of the servlet path: it chooses the synchronous or asynchronous servlet
+    path_property = http.HTTP_SERVLET_PATH
+    server_properties: ClassVar[dict[str, Any]] = {}
 
     framework: Framework
     ipopo: IPopoService
@@ -138,7 +218,7 @@ class _StaticServerTests:
         svc = self.ipopo.instantiate(
             self.http_factory,
             SERVER_NAME,
-            {http.HTTP_SERVICE_ADDRESS: DEFAULT_HOST, http.HTTP_SERVICE_PORT: 0},
+            {http.HTTP_SERVICE_ADDRESS: DEFAULT_HOST, http.HTTP_SERVICE_PORT: 0, **self.server_properties},
         )
         self.port = svc.get_access()[1]
 
@@ -154,8 +234,14 @@ class _StaticServerTests:
         self.ipopo.instantiate(
             http.FACTORY_HTTP_STATIC,
             STATIC_NAME,
-            {http.HTTP_SERVLET_PATH: "/static", http.HTTP_STATIC_ROOT: str(self.root), **properties},
+            {self.path_property: "/static", http.HTTP_STATIC_ROOT: str(self.root), **properties},
         )
+
+    def connect(self) -> httplib.HTTPConnection:
+        """
+        Prepares a connection to the server
+        """
+        return httplib.HTTPConnection(DEFAULT_HOST, self.port)
 
     def request(
         self, uri: str, method: str = "GET", headers: dict[str, str] | None = None
@@ -163,7 +249,7 @@ class _StaticServerTests:
         """
         Sends a request and returns the status, headers and body of the answer
         """
-        conn = httplib.HTTPConnection(DEFAULT_HOST, self.port)
+        conn = self.connect()
         try:
             conn.request(method, uri, None, headers or {})
             response = conn.getresponse()
@@ -227,10 +313,12 @@ class _StaticServerTests:
 
     def test_no_index(self) -> None:
         """
-        An empty index refuses the requests on folders
+        An empty index refuses the requests on folders, without telling they exist
         """
         self.serve(**{http.HTTP_STATIC_INDEX: ""})
-        self.assertEqual(self.request("/static/")[0], 404)
+        for uri in ("/static/", "/static", "/static/sub", "/static/missing"):
+            with self.subTest(uri=uri):
+                self.assertEqual(self.request(uri)[0], 404)
         self.assertEqual(self.request("/static/index.html")[0], 200)
 
     def test_head(self) -> None:
@@ -317,6 +405,35 @@ class _StaticServerTests:
 
         # The range of an empty file could only be empty
         self.assertEqual(self.request("/static/empty.txt", headers={"Range": "bytes=-1"})[0], 200)
+
+    def test_send_file(self) -> None:
+        """
+        Ranges of a file spanning several blocks, sent by the kernel where the server can
+        """
+        self.serve()
+        size = len(BIG)
+        cases = [
+            (None, BIG),
+            ("bytes=0-", BIG),
+            ("bytes=1-", BIG[1:]),
+            ("bytes=65530-131080", BIG[65530:131081]),
+            ("bytes=-70000", BIG[-70000:]),
+            (f"bytes={size - 1}-", BIG[-1:]),
+        ]
+        with unittest.mock.patch.object(
+            socket.socket, "sendfile", autospec=True, side_effect=socket.socket.sendfile
+        ) as sendfile:
+            for range_header, content in cases:
+                with self.subTest(range=range_header):
+                    code, headers, body = self.request(
+                        "/static/big.bin", headers={"Range": range_header} if range_header else None
+                    )
+                    self.assertEqual(code, 206 if range_header else 200)
+                    self.assertEqual(int(headers["Content-Length"]), len(content))
+                    self.assertEqual(body, content)
+        # Windows has no os.sendfile()
+        by_kernel = self.uses_sendfile and hasattr(os, "sendfile")
+        self.assertEqual(sendfile.call_count, len(cases) if by_kernel else 0)
 
     def test_if_range(self) -> None:
         """
@@ -532,7 +649,7 @@ class _StaticServerTests:
         """
         The component is not valid without a root folder
         """
-        self.ipopo.instantiate(http.FACTORY_HTTP_STATIC, STATIC_NAME, {http.HTTP_SERVLET_PATH: "/static"})
+        self.ipopo.instantiate(http.FACTORY_HTTP_STATIC, STATIC_NAME, {self.path_property: "/static"})
         self.assertEqual(self.request("/static/index.html")[0], 404)
 
 
@@ -540,6 +657,20 @@ class BasicStaticTest(_StaticServerTests, unittest.TestCase):
     """
     Static files on the basic HTTP service
     """
+
+
+class CopiedFileStaticTest(_StaticServerTests, unittest.TestCase):
+    """
+    Static files copied by blocks, as on Windows which has no os.sendfile()
+    """
+
+    uses_sendfile = False
+
+    def setUp(self) -> None:
+        patcher = unittest.mock.patch("pelix.http.basic._HAS_SENDFILE", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
 
 
 class CheckedPathStaticTest(_StaticServerTests, unittest.TestCase):
@@ -563,3 +694,51 @@ class AsyncStaticTest(_StaticServerTests, unittest.TestCase):
 
     http_bundle = "pelix.http.basic_async"
     http_factory = http.FACTORY_HTTP_ASYNC
+    # Its responses to the synchronous servlets copy the files by blocks
+    uses_sendfile = False
+
+    def test_servlet_type(self) -> None:
+        """
+        The component provides both servlet specifications: the async service
+        runs it as an asynchronous servlet, whichever path property is used
+        """
+        self.serve()
+        context = self.framework.get_bundle_context()
+        reference = context.get_service_reference(http.HTTPService)
+        assert reference is not None
+        servlet = context.get_service(reference).get_servlet("/static/index.html")
+        assert servlet is not None
+        self.assertEqual(servlet[3], http.ServletType.ASYNC)
+
+
+@unittest.skipUnless(HAS_AIOHTTP, "aiohttp not installed")
+class NativeAsyncStaticTest(AsyncStaticTest):
+    """
+    Static files on the async HTTP service, with the asynchronous servlet
+    """
+
+    path_property = http.HTTP_SERVLET_ASYNC_PATH
+
+
+@unittest.skipUnless(HAS_AIOHTTP, "aiohttp not installed")
+class NativeAsyncTlsStaticTest(NativeAsyncStaticTest):
+    """
+    Static files on the async HTTPS service, with the asynchronous servlet:
+    asyncio can't use sendfile over TLS and falls back to writes
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        tmp = get_tmp_dir()
+        make_certs(tmp, "password")
+        cls.addClassCleanup(shutil.rmtree, tmp, True)
+        cls.server_properties = {
+            http.HTTPS_CERT_FILE: str(tmp / "server.crt"),
+            http.HTTPS_KEY_FILE: str(tmp / "server.key"),
+        }
+
+    def connect(self) -> httplib.HTTPConnection:
+        context = ssl.create_default_context(cafile=str(get_tmp_dir() / "ca.crt"))
+        # The certificate doesn't name the test host
+        context.check_hostname = False
+        return httplib.HTTPSConnection(DEFAULT_HOST, self.port, context=context)

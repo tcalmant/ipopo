@@ -28,6 +28,7 @@ Provides an implementation of the Pelix HTTP service based on aiohttp.
 """
 
 import asyncio
+import collections
 import concurrent.futures
 import contextvars
 import functools
@@ -36,18 +37,22 @@ import logging
 import socket
 import ssl
 import threading
+import time
 import traceback
 import urllib.parse
-from collections.abc import Coroutine
-from typing import IO, TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Coroutine
+from typing import IO, TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar, cast
 
 import aiohttp.client_exceptions
+import aiohttp.hdrs
 import aiohttp.web
+from aiohttp.abc import AbstractStreamWriter
 from multidict import CIMultiDict
 
 import pelix.constants as fw_constants
 from pelix import http, utilities
 from pelix.http._base import (
+    _RESTART_FIELDS,
     DEFAULT_BIND_ADDRESS,
     HTTP_SERVICE_EXTRA,
     LOCALHOST_ADDRESS,
@@ -55,6 +60,7 @@ from pelix.http._base import (
     AbstractHttpService,
     RequestRouting,
     SessionContext,
+    _LiveConfiguration,
     compute_sub_path,
 )
 from pelix.internals.registry import ServiceReference
@@ -62,6 +68,7 @@ from pelix.ipopo.decorators import (
     BindField,
     ComponentFactory,
     Invalidate,
+    Property,
     Provides,
     Requires,
     UnbindField,
@@ -112,6 +119,23 @@ _SESSIONS_KEY: Any = (
 
 _WS_CLOSE_TIMEOUT = 2.0
 """ Seconds a peer has to answer the close of a WebSocket (aiohttp's is 10): the stop waits for it """
+
+_DEFAULT_EXECUTOR_SIZE = 5
+""" Threads running the synchronous servlets, by default """
+
+_STREAM_RETRY_AFTER = "5"
+"""
+Seconds the client of a refused streamed response should wait (RFC 9110, 10.2.3):
+a slot frees whenever another response ends, which can't be foreseen
+"""
+
+_SENDFILE_BLOCK_SIZE = 1024 * 1024
+"""
+Bytes sent by each sendfile call of an asynchronous servlet, which must leave
+within the socket timeout: asyncio doesn't tell how much of a call is sent
+"""
+
+_T = TypeVar("_T")
 
 
 class _SyncHTTPServletRequest(http.AbstractHTTPServletRequest):
@@ -246,6 +270,32 @@ class _ResponseStartedError(ConnectionError):
     """
 
 
+class _WriteTimeoutError(TimeoutError, ConnectionError):
+    """
+    The client did not read the response within ``pelix.http.socket_timeout``:
+    its connection is cut. A connection error too, as the servlet did not fail
+    """
+
+
+class _StreamLimitError(OSError):
+    """
+    Each synchronous servlet streaming its response holds a thread until its
+    client read it: the one too many is refused, so that the others get a thread
+    """
+
+
+def _cut_connection(request: aiohttp.web.Request) -> None:
+    """
+    Closes the connection of a request at once, in the event loop
+
+    :param request: The request whose client stopped reading
+    """
+    transport = request.transport
+    if transport is not None:
+        # close() would wait for the client to read what is buffered
+        transport.abort()
+
+
 class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
     """
     HTTP Servlet response helper
@@ -253,7 +303,9 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
     The body is buffered up to ``_STREAM_THRESHOLD`` bytes, so that small
     answers keep their computed Content-Length and an error page can still
     replace them. From that size, or on ``flush()``, the response is streamed from
-    the servlet thread through the event loop.
+    the servlet thread through the event loop: the next writes are queued for the
+    loop, which sends them while the servlet goes on, up to the write queue
+    size of the service (``pelix.http.write_queue_size``) waiting in the queue.
     """
 
     _STREAM_THRESHOLD = 64 * 1024
@@ -262,14 +314,29 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
     _WAIT_STEP = 0.5
     """ Seconds between two checks of the end of the request while waiting for the event loop """
 
-    def __init__(self, request: aiohttp.web.Request, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        request: aiohttp.web.Request,
+        loop: asyncio.AbstractEventLoop,
+        queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE,
+        timeout: float | None = None,
+        streams: threading.BoundedSemaphore | None = None,
+    ) -> None:
         """
         Sets up the response helper
 
         :param request: The aiohttp Request object
         :param loop: The asyncio event loop
+        :param queue_size: Bytes the servlet can write ahead of the event loop
+        :param timeout: Seconds the client can stop reading before its connection
+                        is cut, None to wait forever
+        :param streams: Slots of the responses streamed at once, None for no limit
         """
         self._request = request
+        self._streams = streams
+        self.refused = False
+        self._queue_size = queue_size
+        self._timeout = timeout
         self._loop = loop
         self._headers: CIMultiDict[str] = CIMultiDict()
         self._headers_set: bool = False
@@ -280,6 +347,18 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         self._ended = threading.Event()
         self._writer = _WriteWrapper(self)
 
+        # Writes waiting for the event loop, guarded by the condition
+        self._condition = threading.Condition()
+        self._pending: collections.deque[bytes] = collections.deque()
+        self._pending_size = 0
+        self._draining = False
+        self._drain_task: asyncio.Task[None] | None = None
+        self._failure: BaseException | None = None
+        # Bytes handed to aiohttp, and the deadline by which the client must have
+        # read a whole queue from the given count while the queue isn't empty
+        self._sent_size = 0
+        self._window: tuple[float, int] | None = None
+
     @property
     def streamed(self) -> bool:
         """
@@ -289,9 +368,16 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
 
     def end(self) -> None:
         """
-        Marks the end of the request handling: the servlet can't write anymore
+        Marks the end of the request handling: the servlet can't write anymore.
+        Called in the event loop, which owns the drain task.
         """
         self._ended.set()
+        if self._stream is not None and self._streams is not None:
+            self._streams.release()
+            self._streams = None
+        if self._drain_task is not None and not self._drain_task.done():
+            # The servlet failed with writes still queued: nobody waits for them
+            self._drain_task.cancel()
 
     def to_aiohttp_response(self) -> aiohttp.web.StreamResponse:
         """
@@ -318,6 +404,9 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         """
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change the response code")
+        if message is not None:
+            # Else refused by aiohttp once the servlet returned, dropping the connection
+            http._check_header_value(message)
 
         self._code = code
         self._message = message
@@ -330,22 +419,24 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         :param name: Header name
         :param value: Header value
         """
+        http._check_header_name(name)
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 
         if value is None:
             self._headers.popall(name, None)
         else:
-            self._headers[name] = str(value)
+            self._headers[name] = http._check_header_value(value)
 
     def add_header(self, name: str, value: Any) -> None:
         """
         See :meth:`pelix.http.AbstractHTTPServletResponse.add_header`
         """
+        http._check_header_name(name)
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 
-        self._headers.add(name, str(value))
+        self._headers.add(name, http._check_header_value(value))
 
     def is_header_set(self, name: str) -> bool:
         """
@@ -393,22 +484,175 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
         elif not self._empty_body():
             # The transport keeps a view on the data it couldn't send yet (asyncio's
             # _SelectorSocketTransport.write()): the servlet could reuse a mutable buffer
-            self._run(self._stream.write(bytes(data)))
+            self._push(bytes(data))
 
     def flush(self) -> None:
         """
-        Sends the headers and the buffered body, then streams the next writes
+        Sends the headers and the buffered body, then streams the next writes.
+        Once streaming, waits for the event loop to have handed the queued writes
+        to aiohttp.
         """
         if not self._headers_set:
             self.end_headers()
 
         if self._stream is None:
+            # Waiting for a slot would hold the very thread the limit keeps free
+            if self.refused or (self._streams is not None and not self._streams.acquire(blocking=False)):
+                self.refused = True
+                raise _StreamLimitError("Too many responses are already streamed")
             self._stream = aiohttp.web.StreamResponse(
                 status=self._code, reason=self._message, headers=self._headers
             )
             data = self._buffer.getvalue()
             self._buffer = io.BytesIO()
             self._run(self._start_stream(self._stream, b"" if self._empty_body() else data))
+        else:
+            self.wait_sent()
+
+    def wait_sent(self) -> None:
+        """
+        Waits for the event loop to have handed the queued writes to aiohttp,
+        if the response is streamed
+
+        :raise OSError: A write failed, or the request handling has ended
+        """
+        with self._condition:
+            self._wait(lambda: not self._draining)
+
+    def _wait(self, ready: Callable[[], bool]) -> None:
+        """
+        Waits for a state of the queue of writes, with the condition held
+
+        :param ready: Tells if the expected state is reached
+        :raise OSError: A write failed, or the request handling has ended
+        :raise TimeoutError: The client stopped reading for longer than the timeout
+        """
+        # aiohttp waits for the client to read without a deadline (StreamResponse.drain()):
+        # a client which never reads would keep the executor thread forever, and one
+        # reading a trickle nearly as long. It must read a whole queue per timeout.
+        while True:
+            if self._failure is not None:
+                if isinstance(self._failure, (ConnectionError, asyncio.CancelledError)):
+                    # The client left: not an error of the servlet (see __response_started)
+                    raise ConnectionAbortedError("The response could not be sent") from self._failure
+                raise OSError("The response could not be sent") from self._failure
+            if ready():
+                return
+            if self._ended.is_set():
+                # The loop thread waits for the executor threads when the server stops
+                raise ConnectionAbortedError("The request handling has ended")
+            if self._timeout is not None:
+                now = time.monotonic()
+                if self._window is None or self._sent_size - self._window[1] >= self._queue_size:
+                    self._window = (now + self._timeout, self._sent_size)
+                elif now >= self._window[0]:
+                    self._time_out()
+            self._condition.wait(self._WAIT_STEP)
+
+    def _deadline(self) -> float | None:
+        """
+        Computes the time by which the client must have read, from now
+        """
+        return None if self._timeout is None else time.monotonic() + self._timeout
+
+    def _time_out(self) -> NoReturn:
+        """
+        Fails the response of a client which stopped reading, and cuts its
+        connection from the event loop, which owns it
+
+        :raise TimeoutError: Always
+        """
+        error = _WriteTimeoutError(f"The client did not read the response for {self._timeout} seconds")
+        with self._condition:
+            self._failure = error
+        try:
+            self._loop.call_soon_threadsafe(self._abort)
+        except RuntimeError:
+            # The loop is closed, and the connection with it
+            pass
+        raise error
+
+    def _abort(self) -> None:
+        """
+        Stops sending the queued writes and cuts the connection (in the event loop)
+        """
+        if self._drain_task is not None:
+            self._drain_task.cancel()
+        _cut_connection(self._request)
+
+    def _push(self, data: bytes) -> None:
+        """
+        Queues a write for the event loop, waiting while the queue is full
+
+        :param data: Data to write
+        :raise OSError: A write failed, or the request handling has ended
+        """
+        if self._ended.is_set():
+            raise OSError("The response has already been sent")
+
+        with self._condition:
+            self._wait(lambda: self._pending_size < self._queue_size)
+            self._pending.append(data)
+            self._pending_size += len(data)
+            if self._draining:
+                # The loop is already sending the queue
+                return
+
+            self._draining = True
+            try:
+                self._loop.call_soon_threadsafe(self._start_drain)
+            except RuntimeError as ex:
+                # The loop is closed
+                self._failure = ex
+                raise OSError("The HTTP server is stopped") from ex
+
+    def _start_drain(self) -> None:
+        """
+        Starts sending the queued writes (in the event loop)
+        """
+        if self._ended.is_set():
+            # Scheduled by a servlet which failed right after
+            return
+        # Keep a reference to the task: the loop only keeps a weak one
+        self._drain_task = self._loop.create_task(self._drain())
+
+    async def _drain(self) -> None:
+        """
+        Sends the queued writes, in order, until the queue is empty (in the event loop)
+        """
+        stream = self._stream
+        assert stream is not None
+        try:
+            while True:
+                with self._condition:
+                    if not self._pending:
+                        # The client read everything: the next wait gets a new deadline
+                        self._window = None
+                        self._draining = False
+                        self._condition.notify_all()
+                        return
+                    data = self._pending[0]
+
+                await stream.write(data)
+
+                with self._condition:
+                    self._pending.popleft()
+                    self._sent_size += len(data)
+                    before = self._pending_size
+                    self._pending_size -= len(data)
+                    if before >= self._queue_size // 2 > self._pending_size:
+                        # Wake the servlet once half of the queue is sent, not on each write
+                        self._condition.notify_all()
+        except BaseException as ex:
+            with self._condition:
+                self._failure = ex
+                self._pending.clear()
+                self._pending_size = 0
+                self._draining = False
+                self._condition.notify_all()
+            if not isinstance(ex, Exception):
+                # Cancelled
+                raise
 
     def _empty_body(self) -> bool:
         """
@@ -450,15 +694,38 @@ class _SyncHTTPServletResponse(http.AbstractHTTPServletResponse):
 
         # The loop thread waits for the executor threads when the server stops:
         # don't wait for a coroutine it would never run once the request is over
+        deadline = self._deadline()
         while not concurrent.futures.wait((future,), self._WAIT_STEP).done:
             if self._ended.is_set():
                 future.cancel()
                 raise OSError("The request handling has ended")
+            if deadline is not None and time.monotonic() >= deadline:
+                # The first block is written as the headers are sent: the client
+                # can stop reading there already
+                future.cancel()
+                self._time_out()
 
         try:
             future.result()
         except concurrent.futures.CancelledError as ex:
             raise OSError("The response has been cancelled") from ex
+
+
+def _run_sync_servlet(
+    handler: Callable[[_SyncHTTPServletRequest, _SyncHTTPServletResponse], Any],
+    request: _SyncHTTPServletRequest,
+    response: _SyncHTTPServletResponse,
+) -> None:
+    """
+    Runs a synchronous servlet method, in an executor thread
+
+    :param handler: The servlet method
+    :param request: The request helper
+    :param response: The response helper
+    """
+    handler(request, response)
+    # aiohttp ends the response once the handler returns: the queued writes go first
+    response.wait_sent()
 
 
 # ------------------------------------------------------------------------------
@@ -572,7 +839,7 @@ class _AioHttpWriter(http.AbstractAsyncWriter):
     Wrapper for aiohttp StreamResponse
     """
 
-    def __init__(self, response: aiohttp.web.StreamResponse) -> None:
+    def __init__(self, response: "_AsyncHTTPServletResponse") -> None:
         self._response = response
 
     async def write(self, raw: bytes) -> int:
@@ -588,16 +855,20 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
     HTTP Servlet response helper
     """
 
-    def __init__(self, request: aiohttp.web.Request) -> None:
+    def __init__(self, request: aiohttp.web.Request, timeout: float | None = None) -> None:
         """
         Sets up the response helper
 
         :param request: The aiohttp Request object
+        :param timeout: Seconds a write can wait for the client to read before
+                        its connection is cut, None to wait forever
         """
         self._request = request
+        self._timeout = timeout
         self._headers_set: bool = False
         self._sse_set: bool = False
         self._response = aiohttp.web.StreamResponse()
+        self._writer: AbstractStreamWriter | None = None
 
     def to_aiohttp_response(self) -> aiohttp.web.StreamResponse:
         """
@@ -618,6 +889,9 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         """
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change the response code")
+        if message is not None:
+            # Else refused by aiohttp once the servlet returned, dropping the connection
+            http._check_header_value(message)
 
         self._response.set_status(code, message)
 
@@ -629,22 +903,24 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         :param name: Header name
         :param value: Header value
         """
+        http._check_header_name(name)
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 
         if value is None:
             self._response.headers.popall(name, None)
         else:
-            self._response.headers[name] = str(value)
+            self._response.headers[name] = http._check_header_value(value)
 
     def add_header(self, name: str, value: Any) -> None:
         """
         See :meth:`pelix.http.AbstractHTTPServletResponse.add_header`
         """
+        http._check_header_name(name)
         if self._headers_set:
             raise OSError("Headers have already been set, cannot change them")
 
-        self._response.headers.add(name, str(value))
+        self._response.headers.add(name, http._check_header_value(value))
 
     def is_header_set(self, name: str) -> bool:
         """
@@ -683,7 +959,7 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
         Ends the headers part
         """
         self._headers_set = True
-        await self._response.prepare(self._request)
+        self._writer = await self._response.prepare(self._request)
 
     def get_wfile(self) -> http.AbstractAsyncWriter:
         """
@@ -692,7 +968,7 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
 
         :return: A writer for the output stream
         """
-        return _AioHttpWriter(self._response)
+        return _AioHttpWriter(self)
 
     async def write(self, data: bytes) -> None:
         """
@@ -702,7 +978,91 @@ class _AsyncHTTPServletResponse(http.AbstractAsyncHTTPServletResponse):
 
         :param data: Data to be written
         """
-        await self._response.write(data)
+        await self._send(self._response.write(data))
+
+    async def drain(self) -> None:
+        """
+        Waits for the client to have read enough of the written data
+        """
+        await self._send(self._response.drain())
+
+    async def _send(self, write: Coroutine[Any, Any, _T]) -> _T:
+        """
+        Awaits a write under the socket timeout: aiohttp waits for the client to
+        read without a deadline (StreamResponse.drain())
+
+        :param write: The write coroutine
+        :return: Its result
+        :raise TimeoutError: The client did not read in time, its connection is cut
+        """
+        deadline = asyncio.timeout(self._timeout)
+        try:
+            async with deadline:
+                return await write
+        except TimeoutError:
+            if not deadline.expired():
+                # Raised by the write itself
+                raise
+            _cut_connection(self._request)
+            raise _WriteTimeoutError(
+                f"The client did not read the response for {self._timeout} seconds"
+            ) from None
+
+    async def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
+        """
+        Sends a part of a file with the sendfile system call, when the
+        connection allows it: see
+        :meth:`pelix.http.AbstractAsyncHTTPServletResponse.send_file`
+        """
+        if not self._headers_set:
+            await self.end_headers()
+
+        status = self._response.status
+        writer = self._writer
+        if writer is None or self._request.method == "HEAD" or status < 200 or status in (204, 304):
+            # Ended response, or a response without a body (RFC 9110, 6.4.1)
+            return 0
+
+        if self._response.compression or aiohttp.hdrs.TRANSFER_ENCODING in self._response.headers:
+            # The body must go through aiohttp, which encodes it
+            return await super().send_file(file, offset, count)
+
+        if writer.length is not None:
+            # As aiohttp does for writes: nothing beyond the announced length
+            count = min(count, writer.length)
+        if count <= 0:
+            # sendfile() refuses to send nothing
+            return 0
+
+        sent = 0
+        try:
+            while sent < count:
+                transport = self._request.transport
+                if transport is None or transport.is_closing():
+                    raise ConnectionResetError("Connection lost")
+
+                # Like FileResponse: asyncio waits for the headers to be sent first,
+                # and falls back to writes from an executor when the transport
+                # can't use sendfile (TLS)
+                size = min(count - sent, _SENDFILE_BLOCK_SIZE)
+                part = await self._send(
+                    asyncio.get_running_loop().sendfile(transport, file, offset + sent, size)
+                )
+                sent += part
+                if writer.length is not None:
+                    writer.length -= part
+                if part < size:
+                    # End of the file
+                    break
+        except NotImplementedError:
+            # Event loop without sendfile (uvloop): the writes count down the length
+            sent += await super().send_file(file, offset + sent, count - sent)
+
+        if sent < count and writer.length:
+            # The file is shorter than announced: the client would wait for the
+            # rest on the kept-alive connection, aiohttp closes it after this response
+            self._response.force_close()
+        return sent
 
     async def send_sse(
         self, event: str | None = None, data: str | None = None, id: str | None = None
@@ -856,10 +1216,15 @@ class WSSession(http.WebSocketSession):
 @Requires("_error_handler", http.ErrorHandler, optional=True)
 @Requires("_cors_handler", http.CorsHandler, optional=True)
 @Requires("_http_authenticators", http.HttpAuthenticator, aggregate=True, optional=True)
+@Property("_executor_size", http.HTTP_EXECUTOR_SIZE, _DEFAULT_EXECUTOR_SIZE)
+@Property("_write_queue_size", http.HTTP_WRITE_QUEUE_SIZE, http.DEFAULT_WRITE_QUEUE_SIZE)
 class AsyncHttpServiceImpl(AbstractHttpService):
     """
     Asynchronous HTTP service component
     """
+
+    # The executor is created when the server starts
+    _restart_fields: ClassVar[dict[str, str]] = {**_RESTART_FIELDS, http.HTTP_EXECUTOR_SIZE: "_executor_size"}
 
     def __init__(self) -> None:
         super().__init__()
@@ -877,6 +1242,14 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         self._app: aiohttp.web.Application | None = None
         self._thread: threading.Thread | None = None
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        # Its own threads: servlets waiting for slow clients mustn't hold the logins back
+        self._auth_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._executor_size: int = _DEFAULT_EXECUTOR_SIZE
+        # Streamed synchronous responses, see validate()
+        self._streams = threading.BoundedSemaphore(_DEFAULT_EXECUTOR_SIZE - 1)
+        self._write_queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE
+        # Normalized size read by the requests, see _normalize_live_configuration
+        self._live_write_queue_size: int = http.DEFAULT_WRITE_QUEUE_SIZE
         # Open WebSockets, closed at stop: aiohttp waits for the end of a handler
         # which never ends by itself
         self._ws_responses: set[aiohttp.web.WebSocketResponse] = set()
@@ -885,6 +1258,22 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         self._stop_event: asyncio.Event = asyncio.Event()
         self._stop_done_event: threading.Event = threading.Event()
 
+    def _normalize_live_configuration(self, previous: _LiveConfiguration | None = None) -> None:
+        """
+        Also normalizes the size of the write queue, read by each synchronous servlet
+        """
+        super()._normalize_live_configuration(previous)
+        try:
+            size = int(self._write_queue_size)
+        except (TypeError, ValueError, OverflowError):
+            size = 0
+        if size <= 0:
+            self.log(
+                logging.WARNING, "Invalid write queue size: using %d bytes", http.DEFAULT_WRITE_QUEUE_SIZE
+            )
+            size = http.DEFAULT_WRITE_QUEUE_SIZE
+        self._write_queue_size = self._live_write_queue_size = size
+
     @Validate
     def validate(self, context: "BundleContext") -> None:
         """
@@ -892,6 +1281,17 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         """
         self._normalize_configuration()
         self._setup_logger()
+
+        try:
+            self._executor_size = int(self._executor_size)
+        except (TypeError, ValueError):
+            self._executor_size = 0
+        if self._executor_size <= 0:
+            self.log(logging.WARNING, "Invalid executor size: using %d threads", _DEFAULT_EXECUTOR_SIZE)
+            self._executor_size = _DEFAULT_EXECUTOR_SIZE
+        # A streamed response holds its thread as long as its client reads:
+        # keep one for the other requests, unless there is only one
+        self._streams = threading.BoundedSemaphore(max(1, self._executor_size - 1))
 
         self.log(
             logging.INFO,
@@ -1054,8 +1454,11 @@ class AsyncHttpServiceImpl(AbstractHttpService):
             # Create the site
             site = aiohttp.web.TCPSite(runner, host, self._port, ssl_context=ssl_context)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-                self._executor = executor
+            with (
+                concurrent.futures.ThreadPoolExecutor(max_workers=self._executor_size) as executor,
+                concurrent.futures.ThreadPoolExecutor(max_workers=self._executor_size) as auth_executor,
+            ):
+                self._executor, self._auth_executor = executor, auth_executor
 
                 # Start the site
                 await site.start()
@@ -1171,7 +1574,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         if self.needs_authentication(routing) or (sessions is not None and sessions.cookie_value):
             # Checking a password is slow by design: keep it out of the event loop
             auth_decision = await self._loop.run_in_executor(
-                self._executor,
+                self._auth_executor,
                 self.resolve_authentication,
                 routing,
                 request.headers,
@@ -1210,14 +1613,20 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                             servlet_request = _AsyncHTTPServletRequest(
                                 request, path, prefix, max_body_size, remote, sessions
                             )
-                            servlet_response = _AsyncHTTPServletResponse(request)
+                            servlet_response = _AsyncHTTPServletResponse(request, self.get_socket_timeout())
 
                             # Handle the request
                             handler_method = getattr(servlet, async_name)
-                            await handler_method(servlet_request, servlet_response)
+                            try:
+                                await handler_method(servlet_request, servlet_response)
+                            except Exception as ex:
+                                if not servlet_response.to_aiohttp_response().prepared:
+                                    raise
+                                self.__response_started(request, path, ex)
                             return servlet_response.to_aiohttp_response()
 
-                        case http.ServletType.SYNC if hasattr(servlet, sync_name):
+                        # Also the methods an asynchronous servlet only has in synchronous form
+                        case http.ServletType.SYNC | http.ServletType.ASYNC if hasattr(servlet, sync_name):
                             # Read the request content
                             # FIXME: find a better way to handle the content, wrapping the request
                             #        in a file-like object
@@ -1232,7 +1641,13 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                             servlet_request = _SyncHTTPServletRequest(
                                 request, path, prefix, content, remote, sessions
                             )
-                            servlet_response = _SyncHTTPServletResponse(request, self._loop)
+                            servlet_response = _SyncHTTPServletResponse(
+                                request,
+                                self._loop,
+                                self._live_write_queue_size,
+                                self.get_socket_timeout(),
+                                self._streams,
+                            )
 
                             # Copy the context here: unlike asyncio.to_thread, run_in_executor does not carry it
                             handler_method = getattr(servlet, sync_name)
@@ -1241,18 +1656,35 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                                 await self._loop.run_in_executor(
                                     self._executor,
                                     functools.partial(
-                                        context.run, handler_method, servlet_request, servlet_response
+                                        context.run,
+                                        _run_sync_servlet,
+                                        handler_method,
+                                        servlet_request,
+                                        servlet_response,
                                     ),
                                 )
                             except Exception as ex:
-                                if servlet_response.streamed:
-                                    raise _ResponseStartedError(
-                                        f"Error handling {request.method} request to {path} "
-                                        "after its response started"
-                                    ) from ex
-                                raise
+                                if servlet_response.refused:
+                                    # Answered below, even if the servlet caught the refusal
+                                    pass
+                                elif not servlet_response.streamed:
+                                    raise
+                                else:
+                                    self.__response_started(request, path, ex)
                             finally:
                                 servlet_response.end()
+                            if servlet_response.refused:
+                                self.log(
+                                    logging.WARNING,
+                                    "Refused a streamed response on %s: too many are already streamed",
+                                    path,
+                                )
+                                return aiohttp.web.Response(
+                                    status=503,
+                                    text="<html><body><h1>Service Unavailable</h1></body></html>",
+                                    content_type="text/html",
+                                    headers={aiohttp.hdrs.RETRY_AFTER: _STREAM_RETRY_AFTER},
+                                )
                             return servlet_response.to_aiohttp_response()
 
                         case http.ServletType.WEBSOCKET if isinstance(servlet, http.WebSocketHandler):
@@ -1361,6 +1793,26 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         # Return the super implementation if needed
         return aiohttp.web.Response(status=404, text=self.make_not_found_page(path), content_type="text/html")
 
+    def __response_started(self, request: aiohttp.web.Request, path: str, ex: Exception) -> None:
+        """
+        Handles a servlet failing after its response started: a second response
+        would be written in its body, its connection is cut instead
+
+        :param request: The request being answered
+        :param path: The request path
+        :param ex: The error of the servlet
+        :raise _ResponseStartedError: The servlet failed
+        """
+        if not isinstance(ex, ConnectionError):
+            raise _ResponseStartedError(
+                f"Error handling {request.method} request to {path} after its response started"
+            ) from ex
+
+        # Usually the client left: not an error of the servlet. aiohttp then
+        # ignores the end of the response, as for a client leaving by itself
+        self._logger.debug("Connection lost answering %s request to %s: %s", request.method, path, ex)
+        request.protocol.force_close()
+
     @staticmethod
     async def __prepare_response(request: aiohttp.web.Request, response: aiohttp.web.StreamResponse) -> None:
         """
@@ -1442,8 +1894,10 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         """
         spec = cast(list[str], service_reference.get_property(fw_constants.OBJECTCLASS))
         if http.HTTP_SERVLET in spec:
-            # Servlet bound
+            # Servlet bound: when it also provides the asynchronous specification,
+            # its coroutines run in the event loop, sparing a thread per request
             sync_servlet = service
+            sync_type = http.ServletType.ASYNC if http.HTTP_SERVLET_ASYNC in spec else http.ServletType.SYNC
             paths = service_reference.get_property(http.HTTP_SERVLET_PATH)
             if utilities.is_string(paths):
                 # Register the servlet to a single path
@@ -1451,7 +1905,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                     paths,
                     sync_servlet,
                     self._get_servlet_parameters(service_reference),
-                    http.ServletType.SYNC,
+                    sync_type,
                 )
             elif isinstance(paths, (list, tuple)):
                 # Register the servlet to multiple paths
@@ -1460,7 +1914,7 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                         path,
                         sync_servlet,
                         self._get_servlet_parameters(service_reference),
-                        http.ServletType.SYNC,
+                        sync_type,
                     )
 
         # No else here: a service could implement both specifications

@@ -30,20 +30,24 @@ Python library.
 
 import io
 import logging
+import os
+import re
 import select
 import socket
 import ssl
+import stat
 import sys
 import threading
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer, ThreadingMixIn
-from typing import IO, TYPE_CHECKING, Any, cast
+from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
 import pelix.ipv6utils
 from pelix import http, utilities
 from pelix.http._base import (
+    _RESTART_FIELDS,
     DEFAULT_BIND_ADDRESS,
     DEFAULT_REQUEST_QUEUE_SIZE,
     HTTP_SERVICE_EXTRA,
@@ -59,6 +63,7 @@ from pelix.ipopo.decorators import (
     BindField,
     ComponentFactory,
     Invalidate,
+    Property,
     Provides,
     Requires,
     UnbindField,
@@ -94,6 +99,16 @@ _STOP_GRACE = 5.0
 # https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-select
 # The handlers then also wait on a socket the stop of the server writes to
 _WAKE_IDLE = sys.platform == "win32"
+
+# socket.sendfile() only avoids the copy through Python with os.sendfile()
+_HAS_SENDFILE = hasattr(os, "sendfile")
+
+_SERVLET_METHOD = re.compile(r"do_[A-Z][A-Z-]*")
+"""
+Name of the servlet method handling a request: an HTTP method is case-sensitive
+(RFC 9110, 9.1) and the registered ones are upper-case. The method is a token,
+which could also name another do_* attribute of the servlet (do_async_GET)
+"""
 
 # ------------------------------------------------------------------------------
 
@@ -207,6 +222,16 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         self._handler = request_handler
         self._headers: dict[str, list[str]] = {}
         self._sent = False
+        # Set when writing to the client failed: it went away, the servlet did not fail
+        self.client_gone = False
+
+    @property
+    def started(self) -> bool:
+        """
+        Flag indicating if the headers have been sent: an error page would be
+        written in the body
+        """
+        return self._sent
 
     def set_response(self, code: int, message: str | None = None) -> None:
         """
@@ -215,7 +240,10 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
 
         :param code: HTTP result code
         :param message: Associated message
+        :raise ValueError: The message holds a control character
         """
+        if message is not None:
+            http._check_header_value(message)
         self._handler.send_response(code, message)
 
     def set_header(self, name: str, value: Any) -> None:
@@ -226,7 +254,8 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         :param name: Header name
         :param value: Header value
         """
-        text = None if value is None else self._check_header(value)
+        http._check_header_name(name)
+        text = None if value is None else http._check_header_value(value)
         if self._sent:
             # Too late: ignored, as it always was
             return
@@ -239,20 +268,10 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
         """
         See :meth:`pelix.http.AbstractHTTPServletResponse.add_header`
         """
-        text = self._check_header(value)
+        http._check_header_name(name)
+        text = http._check_header_value(value)
         if not self._sent:
             self._headers.setdefault(name.lower(), []).append(text)
-
-    @staticmethod
-    def _check_header(value: Any) -> str:
-        """
-        Refuses a value which would split the response: ``send_header()`` doesn't
-
-        :raise ValueError: The value holds a line break
-        """
-        if "\r" in (text := str(value)) or "\n" in text:
-            raise ValueError("A header value can't hold a line break")
-        return text
 
     def is_header_set(self, name: str) -> bool:
         """
@@ -286,7 +305,11 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
             for value in values:
                 self._handler.send_header(name, value)
 
-        self._handler.end_headers()
+        try:
+            self._handler.end_headers()
+        except OSError:
+            self._connection_lost()
+            raise
 
     def get_wfile(self) -> IO[bytes]:
         """
@@ -306,9 +329,62 @@ class _HTTPServletResponse(http.AbstractHTTPServletResponse):
 
         :param data: Data to be written
         """
-        if self._handler.command != "HEAD":
+        if self._handler.command == "HEAD":
             # Same as the asynchronous server: no body in an answer to HEAD (RFC 9110, 9.3.2)
+            return
+        try:
             self._handler.wfile.write(data)
+        except OSError:
+            self._connection_lost()
+            raise
+
+    def _connection_lost(self) -> None:
+        """
+        Writing to the client failed (reset, timeout, TLS error): the servlet did
+        not fail, and the connection can't be reused, part of the response is lost
+        """
+        self.client_gone = True
+        self._handler.close_connection = True
+
+    def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
+        """
+        See :meth:`pelix.http.AbstractHTTPServletResponse.send_file`: sent with
+        ``socket.sendfile()`` on a plain connection. Like ``write()``, it sends
+        what is asked, even beyond the announced ``Content-Length``
+        """
+        if self._handler.command == "HEAD":
+            # Same as write() and the asynchronous server: no body in an answer to HEAD (RFC 9110, 9.3.2)
+            return 0
+
+        connection = self._handler.connection
+        # On TLS, Windows or a non-regular file, socket.sendfile() would copy by
+        # blocks of 8 KiB: the default implementation copies bigger ones
+        if count <= 0 or not _HAS_SENDFILE or isinstance(connection, ssl.SSLSocket) or not _is_regular(file):
+            sent = super().send_file(file, offset, count)
+        else:
+            try:
+                # A buffered writer must have sent the headers before
+                self._handler.wfile.flush()
+                sent = connection.sendfile(file, offset, count)
+            except OSError:
+                self._connection_lost()
+                raise
+
+        if sent < count and "content-length" in self._headers:
+            # The file is shorter than announced: the client would wait for the rest
+            self._handler.close_connection = True
+        return sent
+
+
+def _is_regular(file: IO[bytes]) -> bool:
+    """
+    Tells if a file object is backed by a regular file, which the kernel can send
+    """
+    try:
+        return stat.S_ISREG(os.fstat(file.fileno()).st_mode)
+    except (AttributeError, OSError):
+        # No descriptor (io.UnsupportedOperation is an OSError)
+        return False
 
 
 # ------------------------------------------------------------------------------
@@ -489,8 +565,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
         :return: The found attribute
         :raise AttributeError: Attribute not found
         """
-        if not name.startswith("do_"):
-            # Not a request handling
+        if not _SERVLET_METHOD.fullmatch(name):
+            # Not a request handling, or not a method a client can call: answered 501
+            # by BaseHTTPRequestHandler.handle_one_request(), as do_async_GET must not be
             return object.__getattribute__(self, name)
 
         # Keep-alive connections reuse the handler: forget the previous request
@@ -537,18 +614,33 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     return
 
                 try:
-                    # Handle the request as the authenticated subject
-                    with run_as(subject):
-                        getattr(servlet, name)(request, response)
+                    try:
+                        # Handle the request as the authenticated subject
+                        with run_as(subject):
+                            getattr(servlet, name)(request, response)
+                    except Exception as ex:
+                        if not response.started or response.client_gone:
+                            # Answered with an error page below
+                            raise
+                        self._response_started(routing.path, ex)
+                        return
                 except http.BodyTooLargeError as ex:
                     # The client announced a body we refuse to read
                     self.send_too_large_response(response, ex)
                 except http.MultipartError:
                     # A malformed upload form: same page as a refused path
                     self.send_bad_path_response()
-                except TimeoutError:
-                    # The client didn't send the body it announced in time
-                    self.send_timeout_response(response)
+                except OSError as ex:
+                    if response.client_gone:
+                        # Nobody to send an error page to, and the connection is closed. Not
+                        # raised: the request handler logs a timeout as an error
+                        self._service.log(logging.DEBUG, "Client %s went away: %s", self.client_address, ex)
+                        return
+                    if isinstance(ex, TimeoutError):
+                        # The client didn't send the body it announced in time
+                        self.send_timeout_response(response)
+                    else:
+                        self.send_exception(response)
                 except (AuthenticationRequired, AuthenticationFailed):
                     # The servlet requires an identity: the client can retry with credentials
                     self.send_auth_error(response, 401, routing)
@@ -579,6 +671,29 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self.send_no_servlet_response(routing.path)
 
         return not_found
+
+    def _response_started(self, path: str, ex: Exception) -> None:
+        """
+        Handles a servlet failing after sending its headers: an error page
+        would be written in its body, its connection is closed instead
+
+        :param path: The request path
+        :param ex: The error of the servlet
+        """
+        self.close_connection = True
+        if isinstance(ex, ConnectionError):
+            # Usually the client left: not an error of the servlet
+            self._service.log(
+                logging.DEBUG, "Connection lost answering %s request to %s: %s", self.command, path, ex
+            )
+        else:
+            self._service.log(
+                logging.ERROR,
+                "Error handling %s request to %s after its response started",
+                self.command,
+                path,
+                exc_info=ex,
+            )
 
     def _authenticate(self, routing: RequestRouting) -> Subject | None:
         """
@@ -801,6 +916,7 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
 
         # Set the queue size
         self.request_queue_size = request_queue_size
+        self._logger = logger or logging.getLogger(__name__)
 
         # Set up the server, socket, ... but do not bind immediately
         HTTPServer.__init__(self, server_address, request_handler_class, False)
@@ -934,6 +1050,17 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         threading.current_thread().name = f"HttpService-{self.server_port}-Client-{client_address}"
         super().process_request_thread(request, client_address)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """
+        Logs a client which went away with a single debug line, instead of the
+        traceback ``BaseServer.handle_error()`` prints for any error
+        """
+        error = sys.exception()
+        if isinstance(error, ConnectionError):
+            self._logger.debug("Client %s went away: %s", client_address, error)
+        else:
+            super().handle_error(request, client_address)
+
 
 # ------------------------------------------------------------------------------
 
@@ -944,10 +1071,17 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
 @Requires("_error_handler", http.ErrorHandler, optional=True)
 @Requires("_cors_handler", http.CorsHandler, optional=True)
 @Requires("_http_authenticators", http.HttpAuthenticator, aggregate=True, optional=True)
+@Property("_request_queue_size", "pelix.http.request_queue_size", DEFAULT_REQUEST_QUEUE_SIZE)
 class HttpServiceImpl(AbstractHttpService):
     """
     Basic HTTP service component
     """
+
+    # The listen backlog is given to the socket when the server starts
+    _restart_fields: ClassVar[dict[str, str]] = {
+        **_RESTART_FIELDS,
+        "pelix.http.request_queue_size": "_request_queue_size",
+    }
 
     def __init__(self) -> None:
         super().__init__()
