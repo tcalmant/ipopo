@@ -188,6 +188,18 @@ added, and a server without TLS refuses to listen on another address than a
 loopback one.
 :::
 
+#### Remote shell restart on Windows
+
+On Windows, the remote shell reserves its port with `SO_EXCLUSIVEADDRUSE`, as the
+HTTP service does. Restarting it on the same port fails with `WSAEADDRINUSE`
+while a connection it accepted is still active, that is until the peer
+acknowledges the end of the connection: Microsoft gives no duration. When it
+stops, the shell closes the sessions gracefully, waiting for the clients to end
+their side, up to 1 second from the start of the stop. At its start, it tries its
+bind up to 5 times, 0.5 second apart, each time on a new socket, before failing
+with the last error. See {ref}`http_windows_rebind` for the details and the
+sources.
+
 #### Remote shell Unix socket
 
 Instead of a TCP address and port, the remote shell can listen on a Unix

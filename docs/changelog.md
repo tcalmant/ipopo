@@ -17,6 +17,9 @@ Unreleased
 
 ### Framework
 
+* Fixed several issues in the queue and the workers of `ThreadPool`
+* Added `ThreadPool.offer()`, which queues a task only if the queue has room,
+  and `ThreadPool.backlog`, the number of tasks waiting for a thread
 * The LDAP filters match a `pelix.security.Secret` as they would match its
   value (equality, substrings, approximate and ordering operators), without
   raising its audit event. A filter given by a remote caller must be parsed
@@ -278,9 +281,17 @@ Unreleased
 
 ### HTTP service
 
+* The HTTP service and the remote shell reserve their port with
+  `SO_EXCLUSIVEADDRUSE` on Windows (`pelix.utilities.set_reuse_address()`)
+* Restart on the same port on Windows: graceful close at stop and retried
+  bind, see the HTTP and Shell reference cards
+* Fixed several issues in the live configuration updates of the HTTP services
+* An update of `pelix.http.case_sensitive_paths` or `pelix.https` is applied
+  when the HTTP service starts again, like the port
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform
+* Fixed several issues in the start and stop of the HTTP services
 * HTTP sessions and login, for browsers: with `pelix.http.session.enabled`, a
   servlet gets the `HttpSession` of its request with `get_session(create)`, and
   calls `login(user, password)` and `logout()`. The password goes through
@@ -347,7 +358,8 @@ Unreleased
   headers of RFC 9110. Compressed files are sent with their `Content-Encoding`,
   the charset of the text files and the MIME types (files in the `mime.types`
   format of Apache, or a table) can be configured, as extra headers. Hidden
-  files, symbolic links (unless followed) and folder listings are refused.
+  files, symbolic links (unless followed), FIFOs and devices (never opened)
+  and folder listings are refused.
   With `pelix.http.static.precompressed`, a file is sent as its precompressed
   variant (`app.js.br`, `app.js.gz`, `app.js.zst`) when the client accepts its
   coding and the variant is not older than the file
@@ -360,6 +372,32 @@ Unreleased
   address of its host name, like the basic one. It listened on each address of
   the name (`::1` and `127.0.0.1` for `localhost`), on a different port each,
   and only announced one of them
+* The basic HTTP service answers 503 to the requests received while it stops,
+  waits up to 5 seconds for the running ones, and can be stopped by a servlet
+* Async HTTP service: the writes of the synchronous servlets are queued for the
+  event loop (`pelix.http.write_queue_size`), see the async HTTP reference card
+* New `pelix.http.executor_size` property of the async HTTP service
+* `send_file()` on the servlet responses, synchronous and asynchronous, using
+  `sendfile` when possible
+* The basic HTTP service applies `pelix.http.request_queue_size` again
+* **WARNING:** on the async HTTP service, a servlet providing both servlet
+  specifications is asynchronous on all its paths, its coroutines first: see
+  the async HTTP reference card
+* The static files servlet is also an asynchronous servlet, sending its files
+  from the event loop of the async HTTP service
+* Async HTTP service: `pelix.http.socket_timeout` also applies to the answers
+  of the servlets, see the async HTTP reference card
+* Async HTTP service: the passwords are checked in their own threads
+* The HTTP services close the connection of a servlet failing after sending
+  its headers, and log a client leaving as a debug line
+* `set_header()` and `add_header()` raise a `ValueError` for an invalid header
+  name or value, and `set_response()` for a message with a control character
+* Stricter validation of the HTTP properties, also in live updates: an invalid
+  value gives the default or keeps the previous one, with a warning
+* The basic HTTP service only dispatches the upper-case request methods, and
+  answers 501 to the others
+* Async HTTP service: at most `pelix.http.executor_size` minus one synchronous
+  servlets stream at once, the next one gets a 503 error with `Retry-After`
 
 ### Services
 
@@ -698,6 +736,8 @@ Unreleased
   when its container is invalidated
 * A `pelix.remote.import.max_ranking` framework property of `0` caps the ranking
   of the imported services to `0`
+* Fixed the etcd3 discovery: each instance now generates its own default
+  session id
 
 ### Misc
 

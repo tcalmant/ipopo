@@ -8,11 +8,17 @@ Pelix basic HTTP service test module.
 
 import http.client as httplib
 import logging
+import os
 import shutil
 import socket
+import ssl
 import sys
+import tempfile
+import threading
 import unittest
+import unittest.mock
 from typing import Any
+from unittest import mock
 
 from pelix import http
 from pelix.framework import Framework, FrameworkFactory
@@ -45,14 +51,14 @@ PASSWORD = "test_password"
 # ------------------------------------------------------------------------------
 
 
-def get_https_code(
+def get_https_page(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     uri: str = "/",
     method: str = "GET",
     headers: dict[str, Any] | None = None,
     content: Any = None,
-) -> int:
+) -> tuple[int, bytes]:
     """
     Retrieves the result of an HTTP request
 
@@ -62,8 +68,7 @@ def get_https_code(
     :param method: Request HTTP method (GET, POST, ...)
     :param headers: Request headers
     :param content: POST request content
-    :param content: POST request content
-    :return: A status code
+    :return: The status code and the body of the answer
     """
     # Setup the certificate authority
     ctx = create_default_context()
@@ -76,9 +81,16 @@ def get_https_code(
     conn.connect()
     conn.request(method, uri, content, headers or {})
     result = conn.getresponse()
-    result.read()
+    body = result.read()
     conn.close()
-    return result.status
+    return result.status, body
+
+
+def get_https_code(*args: Any, **kwargs: Any) -> int:
+    """
+    Retrieves the status code of an HTTP request: see get_https_page()
+    """
+    return get_https_page(*args, **kwargs)[0]
 
 
 # ------------------------------------------------------------------------------
@@ -124,7 +136,7 @@ class BasicHTTPSTest(unittest.TestCase):
         self.ipopo = install_ipopo(self.framework)
 
         # Install HTTP service
-        install_bundle(self.framework, self.http_bundle)
+        self.http_module = install_bundle(self.framework, self.http_bundle)
 
         # Install test bundle
         self.servlets = install_bundle(self.framework, "tests.http.servlets_bundle")
@@ -188,6 +200,107 @@ class BasicHTTPSTest(unittest.TestCase):
         port = srv.get_access()[1]
         with socket.create_connection((DEFAULT_HOST, port)):
             self.assertEqual(get_https_code(port=port), 404, "Received something other than a 404")
+
+    def testIdleClientDoesNotDelayStop(self) -> None:
+        """
+        A client which never starts the TLS handshake does not delay the stop
+        """
+        if self.http_factory != http.FACTORY_HTTP_BASIC:
+            self.skipTest("Only the basic HTTP service cuts the idle connections")
+
+        # The wake-up socket used on Windows is also tested on the other platforms
+        for wake in {self.http_module._WAKE_IDLE, True}:
+            with self.subTest(wake=wake), mock.patch.object(self.http_module, "_WAKE_IDLE", wake):
+                self.check_idle_client_stop()
+
+    def check_idle_client_stop(self) -> None:
+        """
+        Stops the server while a client which never starts the TLS handshake
+        is connected
+        """
+        srv = self.instantiate_server(cert_file="server.crt", key_file="server.key")
+        port = srv.get_access()[1]
+        stopper = threading.Thread(target=self.kill_server)
+        with socket.create_connection((DEFAULT_HOST, port)) as idle:
+            self.assertEqual(get_https_code(port=port), 404, "Received something other than a 404")
+            # The cut must not go through SSLSocket.shutdown, which drops the
+            # TLS object a handshaking thread would then fail on
+            tls_shutdowns: list[int] = []
+            original = ssl.SSLSocket.shutdown
+
+            def spy(sock: ssl.SSLSocket, how: int) -> None:
+                # The server also uses SHUT_WR itself, once a request is served
+                if how == socket.SHUT_RDWR:
+                    tls_shutdowns.append(how)
+
+                original(sock, how)
+
+            with (
+                mock.patch.object(self.http_module, "_STOP_GRACE", 30, create=True),
+                mock.patch.object(ssl.SSLSocket, "shutdown", spy),
+            ):
+                stopper.start()
+                stopper.join(10)
+
+            self.assertEqual([], tls_shutdowns)
+            self.assertFalse(stopper.is_alive(), "The server did not stop")
+            self.assertEqual(b"", idle.recv(1))
+
+    def testMissingCertificate(self) -> None:
+        """
+        A validation failing after the bind must neither hang nor keep the port
+        """
+        with socket.create_server((DEFAULT_HOST, 0)) as probe:
+            port = probe.getsockname()[1]
+
+        # Run in a thread: before the fix, the invalidation blocked forever
+        thread = threading.Thread(
+            target=self.instantiate_server,
+            kwargs={"cert_file": "missing.crt", "key_file": "missing.key", "port": port},
+            daemon=True,
+        )
+        thread.start()
+        thread.join(10)
+        if thread.is_alive():
+            # Run the serve loop shutdown() waits for, else the framework can't stop
+            server = self.ipopo.get_instance(self.instance_name)._server
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.fail("The failed validation did not return")
+
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection((DEFAULT_HOST, port), timeout=10).close()
+
+    def testStaticFile(self) -> None:
+        """
+        Files are copied by blocks over TLS: the kernel can't encrypt them
+        """
+        srv = self.instantiate_server(cert_file="server.crt", key_file="server.key")
+        port = srv.get_access()[1]
+        install_bundle(self.framework, "pelix.http.static")
+        data = os.urandom(200 * 1024 + 7)
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "big.bin"), "wb") as file:
+                file.write(data)
+            self.ipopo.instantiate(
+                http.FACTORY_HTTP_STATIC,
+                "test-https-static",
+                {http.HTTP_SERVLET_PATH: "/static", http.HTTP_STATIC_ROOT: root},
+            )
+
+            cases = [(None, 200, data), ("bytes=65530-131080", 206, data[65530:131081])]
+            with (
+                unittest.mock.patch.object(socket.socket, "sendfile") as sendfile,
+                unittest.mock.patch.object(ssl.SSLSocket, "sendfile") as ssl_sendfile,
+            ):
+                for range_header, status, content in cases:
+                    with self.subTest(range=range_header):
+                        headers = {"Range": range_header} if range_header else None
+                        self.assertEqual(
+                            get_https_page(port=port, uri="/static/big.bin", headers=headers),
+                            (status, content),
+                        )
+            sendfile.assert_not_called()
+            ssl_sendfile.assert_not_called()
 
 
 # ------------------------------------------------------------------------------

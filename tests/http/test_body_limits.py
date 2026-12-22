@@ -543,8 +543,8 @@ class PerServletLimitsTest(unittest.TestCase):
 
     def test_invalid_servlet_limit(self) -> None:
         """
-        An unusable value given by a servlet removes the limit, like it does
-        for the HTTP service
+        An unusable value given by a servlet gives the limit of the HTTP service:
+        a typo must not remove it
         """
         servlet = EchoServlet()
         self.context.register_service(
@@ -554,8 +554,8 @@ class PerServletLimitsTest(unittest.TestCase):
         )
 
         status, _ = self.post("/invalid", 1000)
-        self.assertIn(b"200", status)
-        self.assertEqual([len(body) for body in servlet.bodies], [1000])
+        self.assertIn(b"413", status)
+        self.assertEqual(servlet.bodies, [])
 
 
 @unittest.skipIf(importlib.util.find_spec("aiohttp") is None, "aiohttp library not available")
@@ -666,9 +666,9 @@ class RequestThreadsTest(unittest.TestCase):
 
     def test_threads_are_tracked(self) -> None:
         """
-        The server must use the bookkeeping of ThreadingMixIn, else
-        server_close() can neither wait for nor account for the requests being
-        handled
+        The server must use the bookkeeping of ThreadingMixIn: the request
+        threads are accounted for there, even if server_close() does not join
+        them (see wait_handlers())
         """
         port = self.service.get_access()[1]
         server = cast(Any, self.service)._server
@@ -719,8 +719,8 @@ class RequestThreadsTest(unittest.TestCase):
         # The flag of the server is applied, whatever its value...
         self.assertIs(thread.daemon, server.daemon_threads)
 
-        # ... and its value is the one which lets server_close() wait for the
-        # requests being handled
+        # ... and its value keeps the interpreter alive until the requests
+        # being handled end
         self.assertFalse(thread.daemon, "The request threads must not be daemons")
 
     def test_no_thread_left_after_shutdown(self) -> None:
@@ -735,6 +735,12 @@ class RequestThreadsTest(unittest.TestCase):
                 self.assertTrue(sock.recv(4096), "No answer from the server")
 
         self.ipopo.kill("test-http-threads")
+
+        # The stop returns once the handlers are untracked, just before their
+        # threads end: join, with a limit
+        for thread in threading.enumerate():
+            if thread.name.startswith(THREAD_NAME_PREFIX):
+                thread.join(10)
 
         self.assertListEqual(list_request_threads(), [], "A request thread is still alive")
 

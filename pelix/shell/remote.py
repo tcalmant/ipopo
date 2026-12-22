@@ -717,6 +717,9 @@ class _ClientLimitMixin(socketserver.ThreadingMixIn):
     # Provided by the socketserver classes this is mixed with
     server_address: Any
 
+    # Set when the server stops: until then, connections are closed as socketserver does
+    graceful_deadline: float | None = None
+
     def _init_limits(self, max_clients: int | None) -> None:
         """
         Prepares the client counter
@@ -821,6 +824,16 @@ class _ClientLimitMixin(socketserver.ThreadingMixIn):
             self._release_client()
             raise
 
+    def shutdown_request(self, request: Any) -> None:
+        """
+        While the server stops, lets the client end its session before closing it, so
+        that the port can be bound again on Windows (see utilities.close_gracefully())
+        """
+        if self.graceful_deadline is not None:
+            utilities.close_gracefully(request, self.graceful_deadline - time.monotonic())
+        # The socketserver class this is mixed with does the actual close
+        cast(socketserver.BaseServer, super()).shutdown_request(request)
+
     def _release_client(self) -> None:
         """
         Frees the slot of a client which is gone
@@ -879,6 +892,13 @@ class ThreadingTCPServerFamily(_ClientLimitMixin, socketserver.ThreadingTCPServe
 
         # Call the super constructor
         socketserver.ThreadingTCPServer.__init__(self, server_address, request_handler_class, False)
+        self._setup_socket()
+
+    def _setup_socket(self) -> None:
+        """
+        Sets the options of the server socket which must be set before its bind
+        """
+        utilities.set_reuse_address(self.socket)
         if self.address_family == socket.AF_INET6:
             # Explicitly ask to be accessible both by IPv4 and IPv6
             try:
@@ -887,6 +907,20 @@ class ThreadingTCPServerFamily(_ClientLimitMixin, socketserver.ThreadingTCPServe
                 _logger.exception("System lacks IPv6 constant")
             except OSError:
                 _logger.exception("Error setting up IPv6 double stack")
+
+    def _renew_socket(self) -> None:
+        """
+        Replaces the server socket which failed to bind by a new one
+        """
+        self.socket.close()
+        self.socket = socket.socket(self.address_family, self.socket_type)
+        self._setup_socket()
+
+    def server_bind(self) -> None:
+        """
+        Binds the server socket, on a new socket for each try (see utilities.retry_bind())
+        """
+        utilities.retry_bind(super().server_bind, self._renew_socket)
 
     def __make_ssl_context(self) -> "ssl.SSLContext | None":
         """
@@ -1223,8 +1257,6 @@ def _create_server(
             max_clients,
             client_auth,
         )
-        # Reuse the address of a server just stopped
-        server.allow_reuse_address = True
         name = f"RemoteShell-{port}"
 
     server.daemon_threads = True
@@ -1554,6 +1586,10 @@ class IPopoRemoteShell(pelix.shell.RemoteShell):
         """
         # Stop the clients loops
         if self._server is not None:
+            # The sessions ending from now on are closed gracefully, all within this delay
+            cast(_ClientLimitMixin, self._server).graceful_deadline = (
+                time.monotonic() + utilities.GRACEFUL_CLOSE_TIMEOUT
+            )
             self._server_flag.set_value(False)
 
             # Shutdown the server

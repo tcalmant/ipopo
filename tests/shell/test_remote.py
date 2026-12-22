@@ -19,7 +19,9 @@ import unittest
 from collections.abc import Callable
 from io import StringIO
 from typing import Any
+from unittest import mock
 
+from pelix import utilities
 from pelix.framework import BundleContext, Framework, FrameworkFactory, create_framework
 from pelix.ipopo.constants import use_ipopo
 from pelix.security import FACTORY_HTPASSWD, FACTORY_POLICY_FILE, PROP_HTPASSWD_FILE, PROP_POLICY_FILE
@@ -472,6 +474,66 @@ class RemoteShellTest(unittest.TestCase):
                 # Check that the address has been selected anyway
                 self.assertTrue(remote.get_access()[0])
                 ipopo.kill("remoteShell_test")
+
+    def testGracefulClose(self) -> None:
+        """
+        At the stop of the shell, the server reads until the client ends its session,
+        instead of resetting the connection on what the client sends meanwhile. A
+        session ended by the client is closed as before.
+        """
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                if stop:
+                    # The previous sub-test killed the component
+                    with use_ipopo(self.framework.get_bundle_context()) as ipopo:
+                        self.remote = ipopo.instantiate(
+                            FACTORY_REMOTE_SHELL,
+                            "remoteShell",
+                            {"pelix.shell.address": "127.0.0.1", "pelix.shell.port": 0},
+                        )
+
+                client = ShellClient(self.remote.get_banner(), self.remote.get_ps1(), self.fail)
+                killer = threading.Thread(target=self._kill_remote)
+                with mock.patch.object(
+                    utilities, "close_gracefully", wraps=utilities.close_gracefully
+                ) as spy:
+                    try:
+                        client.connect(self.remote.get_access())
+                        client.wait_prompt()
+                        sock = client._socket
+                        assert sock is not None
+                        if stop:
+                            killer.start()
+                        else:
+                            sock.sendall(b"exit\n")
+
+                        # Up to the end of the session
+                        while sock.recv(4096):
+                            pass
+
+                        if stop:
+                            # Closed at once, the server would answer this with a reset, failing
+                            # the next send
+                            sock.sendall(b"late\n")
+                            time.sleep(0.2)
+                            sock.sendall(b"more")
+                            sock.shutdown(socket.SHUT_WR)
+                            self.assertEqual(sock.recv(4096), b"")
+                    finally:
+                        client.close()
+                        if stop:
+                            killer.join(10)
+                        else:
+                            self._kill_remote()
+
+                    self.assertEqual(spy.call_count, 1 if stop else 0)
+
+    def _kill_remote(self) -> None:
+        """
+        Kills the remote shell component
+        """
+        with use_ipopo(self.framework.get_bundle_context()) as ipopo:
+            ipopo.kill("remoteShell")
 
     def testClientDisconnect(self) -> None:
         """

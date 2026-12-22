@@ -54,6 +54,7 @@ __version__ = ".".join(str(x) for x in __version_info__)
 __docformat__ = "restructuredtext en"
 
 __all__ = [
+    "DEFAULT_WRITE_QUEUE_SIZE",
     "FACTORY_HTTP_ASYNC",
     "FACTORY_HTTP_AUTH_BASIC",
     "FACTORY_HTTP_BASIC",
@@ -77,6 +78,7 @@ __all__ = [
     "HTTP_CORS_ORIGINS",
     "HTTP_DEBUG_ERRORS",
     "HTTP_ERROR_PAGES",
+    "HTTP_EXECUTOR_SIZE",
     "HTTP_MAX_BODY_SIZE",
     "HTTP_PROXY_TRUSTED",
     "HTTP_SERVICE",
@@ -103,6 +105,7 @@ __all__ = [
     "HTTP_USES_SSL",
     "HTTP_WEBSOCKET_HANDLER",
     "HTTP_WEBSOCKET_PATH",
+    "HTTP_WRITE_QUEUE_SIZE",
     "JSON_CONTENT_TYPES",
     "PARAM_ADDRESS",
     "PARAM_ASYNC",
@@ -234,6 +237,32 @@ URI paths are case-sensitive (RFC 3986), so ``/Admin`` and ``/admin`` are two
 different resources. Setting this property to False restores the folding of
 earlier versions, in which they were the same one: it is provided only to give
 an existing deployment time to spell its paths as it registers them.
+"""
+
+# ... bytes a synchronous servlet streaming on the asynchronous server can write ahead
+HTTP_WRITE_QUEUE_SIZE = "pelix.http.write_queue_size"
+"""
+Bytes a synchronous servlet streaming its response on the asynchronous HTTP
+service can write ahead of the event loop before waiting for it (integer,
+256 KiB by default).
+
+A round trip between the servlet thread and the event loop per write costs
+more than the write itself: the queue spares it, and its size bounds the
+memory held for a slow client.
+"""
+
+DEFAULT_WRITE_QUEUE_SIZE = 256 * 1024
+""" Default value of :data:`HTTP_WRITE_QUEUE_SIZE` """
+
+# ... threads of the asynchronous server running the synchronous servlets
+HTTP_EXECUTOR_SIZE = "pelix.http.executor_size"
+"""
+Number of threads of the asynchronous HTTP service running the synchronous
+servlets and the checks of passwords (integer, 5 by default).
+
+It bounds the number of synchronous servlets handling a request at the same
+time. An invalid or non-positive value is replaced by the default one, with a
+warning. The basic HTTP service ignores it.
 """
 
 # HTTP servlet constants
@@ -586,10 +615,45 @@ class BodyTooLargeError(Exception):
         self.max_size = max_size
 
 
-_COOKIE_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# A token (RFC 9110, 5.6.2): the name of a header or of a cookie
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")
 _BOUNDARY = re.compile(r"[0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-]")
 _COOKIE_PATH = re.compile(r"[\x20-\x3a\x3c-\x7e]*")
+# Same set as aiohttp (http_writer._FORBIDDEN_HEADER_CHARS_RE)
+_HEADER_VALUE_FORBIDDEN = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+
+def _check_header_name(name: str) -> None:
+    """
+    Refuses a header name which is not a token (RFC 9110, 5.6.2): a line break
+    would add a header, a trailing space or tab ("Content-Length ") would hide
+    it from the checks of the server but not from every client or proxy
+
+    :param name: Header name
+    :raise ValueError: Invalid header name
+    """
+    if not _TOKEN.fullmatch(name):
+        raise ValueError(f"Invalid header name: {name!r}")
+
+
+def _check_header_value(value: Any) -> str:
+    """
+    Refuses a header value with a control character other than tab (RFC 9110,
+    5.5): a line break would split the response, and aiohttp refuses the
+    others once the handler returned, dropping the connection
+
+    :param value: Header value
+    :return: The value as a string
+    :raise ValueError: The value holds a control character
+    """
+    if _HEADER_VALUE_FORBIDDEN.search(text := str(value)):
+        raise ValueError("A header value can't hold a control character")
+    return text
+
+
+# Size of the blocks of a file copied by send_file() when it can't be sent by the kernel
+_FILE_BLOCK_SIZE = 64 * 1024
 
 
 def parse_cookies(header: str | None) -> dict[str, str]:
@@ -630,7 +694,7 @@ def format_cookie(
     :param same_site: ``Strict``, ``Lax`` or ``None`` (the latter needs ``secure``)
     :raise ValueError: A part isn't valid: it could split the header
     """
-    if not _COOKIE_NAME.fullmatch(name) or not _COOKIE_VALUE.fullmatch(value):
+    if not _TOKEN.fullmatch(name) or not _COOKIE_VALUE.fullmatch(value):
         raise ValueError("Invalid cookie name or value")
     if not _COOKIE_PATH.fullmatch(path) or same_site not in ("Strict", "Lax", "None"):
         raise ValueError("Invalid cookie path or SameSite attribute")
@@ -1222,6 +1286,32 @@ class AbstractHTTPServletResponse(_ResponseMixin):
         """
         ...
 
+    def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
+        """
+        Writes a part of a file, like ``write()``: the headers, including the
+        ``Content-Length``, are left to the caller.
+        The HTTP service may have the kernel send it, without copying it
+        through Python (``sendfile``); this default implementation reads and
+        writes it by blocks. As with ``write()``, sending no more than the
+        announced ``Content-Length`` is the job of the caller.
+
+        :param file: A seekable file opened in binary mode
+        :param offset: Position of the first byte to send
+        :param count: Number of bytes to send
+        :return: Number of bytes sent: less than ``count`` if the file ended
+                 before. The position of the file afterwards is unspecified.
+        :raise OSError: Error reading the file or writing to the client
+        """
+        file.seek(offset)
+        sent = 0
+        while sent < count:
+            block = file.read(min(_FILE_BLOCK_SIZE, count - sent))
+            if not block:
+                break
+            self.write(block)
+            sent += len(block)
+        return sent
+
     def send_content(
         self,
         http_code: int,
@@ -1514,6 +1604,29 @@ class AbstractAsyncHTTPServletResponse(_ResponseMixin):
         :param id: The event ID (optional)
         """
         raise NotImplementedError
+
+    async def send_file(self, file: IO[bytes], offset: int, count: int) -> int:
+        """
+        Sends a part of a file as the body, or part of it.
+        ``end_headers()`` should have been called before.
+
+        This implementation reads the file by blocks, out of the event loop,
+        and writes them: an HTTP service can send it without copying it.
+
+        :param file: Seekable file opened in binary mode, left open
+        :param offset: Position in the file of the first byte to send
+        :param count: Number of bytes to send
+        :return: The number of bytes sent, lesser than ``count`` if the file is shorter
+        """
+        await asyncio.to_thread(file.seek, offset)
+        sent = 0
+        while sent < count:
+            block = await asyncio.to_thread(file.read, min(count - sent, _FILE_BLOCK_SIZE))
+            if not block:
+                break
+            await self.write(block)
+            sent += len(block)
+        return sent
 
     async def send_content(
         self,
