@@ -136,7 +136,7 @@ class EventAdmin(pelix.services.EventAdmin):
                     handlers.append((svc_id, ordered))
                 else:
                     for handled_topic in cast(Iterable[str], to_iterable(topics, False)):
-                        if fnmatch.fnmatch(topic, handled_topic):
+                        if fnmatch.fnmatchcase(topic, handled_topic):
                             # Full match, keep the service ID
                             handlers.append((svc_id, ordered))
                             break
