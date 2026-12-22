@@ -1476,6 +1476,10 @@ class AsyncHttpServiceImpl(AbstractHttpService):
 
                 # Clean up the server: no new connection, then end the sessions
                 await site.stop()
+
+                # Before Python 3.12, aiohttp starts the handler of a new connection in the
+                # next turn of the loop, and only closes the idle connections already started
+                await asyncio.sleep(0)
                 await self._close_websockets()
                 await runner.shutdown()
                 await runner.cleanup()

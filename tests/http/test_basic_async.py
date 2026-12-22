@@ -1010,7 +1010,7 @@ class DefaultExecutorStopTest(unittest.TestCase):
         """
         A stop right after a connection was accepted lets the loop build its
         transport before closing the server: else the half-built transport
-        fails when it is collected
+        fails when it is collected. It doesn't wait for this idle connection
         """
         framework = FrameworkFactory.get_framework()
         framework.start()
@@ -1024,7 +1024,10 @@ class DefaultExecutorStopTest(unittest.TestCase):
             for _ in range(20):
                 svc = instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-accept", "127.0.0.1", 0)
                 client = socket.create_connection(("127.0.0.1", svc.get_access()[1]), timeout=5)
+                start = time.monotonic()
                 kill_server(ipopo, "test-async-accept")
+                # The stop gives up waiting for the server thread after 5 seconds
+                self.assertLess(time.monotonic() - start, 4)
                 client.close()
                 gc.collect()
 
