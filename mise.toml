@@ -1,0 +1,3 @@
+[tools]
+# Needed to build pycares (xmpp extra) when no wheel matches the Python version
+cmake = "4.5.1"
