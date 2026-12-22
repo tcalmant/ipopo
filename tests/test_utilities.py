@@ -19,6 +19,7 @@ import io
 import logging
 import random
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -761,6 +762,11 @@ class MiscUtilitiesTest(unittest.TestCase):
                 calls: list[Any] = []
 
                 def bind(sock: socket.socket, address: Any, calls: list[Any] = calls) -> None:
+                    if sys._getframe(1).f_globals.get("__name__") == "socket":
+                        # socket.socketpair() binds too on Windows, for the wake-up sockets
+                        real_bind(sock, address)
+                        return
+
                     calls.append(sock)
                     if len(calls) == 1:
                         # As Windows does while a connection of the previous server is active
