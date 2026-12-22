@@ -155,13 +155,18 @@ class BestDependency(requires.SimpleDependency):
                     # Unbind (new binding will be done afterwards)
                     self._ipopo_instance.unbind(self, old_value, old_ref)
             else:
-                # No ranking yet: inject the service
+                # No ranking yet: inject the service (get it first: it can be gone already)
+                self._value = requires._get_service(self._context, svc_ref)
                 self.reference = svc_ref
-                self._value = self._context.get_service(svc_ref)
                 self._current_ranking = new_ranking
                 self._pending_ref = None
 
-                self._ipopo_instance.bind(self, self._value, self.reference)
+                if not self._ipopo_instance.bind(self, self._value, self.reference):
+                    # Refused by the component (error logged): forget the service, never received
+                    self._value = None
+                    self.reference = None
+                    self._current_ranking = None
+                    self._context.unget_service(svc_ref)
 
     def on_service_departure(self, svc_ref: ServiceReference[Any]) -> None:
         """

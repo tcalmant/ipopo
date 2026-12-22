@@ -6,12 +6,31 @@ Tests the component requirements behavior
 :author: Thomas Calmant
 """
 
+import contextlib
+import threading
+import time
 import unittest
+from unittest import mock
 
+from pelix.constants import SERVICE_RANKING, BundleException
 from pelix.framework import Bundle, FrameworkFactory
+from pelix.internals.events import ServiceEvent
+from pelix.internals.registry import ServiceRegistration
 from pelix.ipopo import constants
 from pelix.ipopo.constants import IPopoEvent
-from pelix.ipopo.decorators import ComponentFactory, Requires, RequiresCondition
+from pelix.ipopo.decorators import (
+    Bind,
+    ComponentFactory,
+    Property,
+    Requires,
+    RequiresBest,
+    RequiresBroadcast,
+    RequiresCondition,
+    RequiresMap,
+    RequiresVarFilter,
+    Temporal,
+    Unbind,
+)
 from pelix.ipopo.instance import StoredInstance
 from pelix.services.condition import CONDITION_ID, INSTANCE, SERVICE_CONDITION
 from tests import log_off, log_on
@@ -748,6 +767,388 @@ class RequirementTest(unittest.TestCase):
         ):
             with self.subTest(args=args), self.assertRaises(error):
                 RequiresCondition(*args)  # type: ignore
+
+    def testLateServiceEvent(self):
+        """
+        Tests the service events handled after the component has been killed,
+        or after the service has been unregistered: they are ignored without
+        error logs
+        """
+        context = self.framework.get_bundle_context()
+        spec = "test.late"
+        original = StoredInstance.check_event
+        original_init = ServiceRegistration.__init__
+        registrations: list[ServiceRegistration] = []
+
+        def init(registration, *args, **kwargs):
+            # The registration is needed before register_service() returns
+            registrations.append(registration)
+            original_init(registration, *args, **kwargs)
+
+        for idx, requirement in enumerate(
+            (
+                Requires("_svc", spec, optional=True),
+                Requires("_svc", spec, aggregate=True, optional=True),
+                RequiresBest("_svc", spec, optional=True),
+                RequiresMap("_svc", spec, "key", optional=True),
+                RequiresMap("_svc", spec, "key", aggregate=True, optional=True),
+                RequiresBroadcast("_svc", spec),
+            )
+        ):
+
+            @ComponentFactory(f"late-event-{idx}")
+            @requirement
+            class Consumer:
+                pass
+
+            self.ipopo.register_factory(context, Consumer)
+            for change in ("kill", "unregister"):
+                with self.subTest(requirement=type(requirement).__name__, idx=idx, change=change):
+                    name = f"late-{idx}-{change}"
+                    self.ipopo.instantiate(f"late-event-{idx}", name)
+                    armed = [True]
+                    killer = threading.Thread(target=self.ipopo.kill, args=(name,))
+                    registrations.clear()
+
+                    def check_event(instance, event, armed=armed, change=change, killer=killer):
+                        # Changes the component or the service once the event is accepted
+                        result = original(instance, event)
+                        if armed and result and event.get_kind() == ServiceEvent.REGISTERED:
+                            armed.clear()
+                            if change == "kill":
+                                # Waits for the kill, unless the component lock is held
+                                killer.start()
+                                killer.join(0.2)
+                            else:
+                                registrations[0].unregister()
+                        return result
+
+                    try:
+                        with (
+                            mock.patch.object(StoredInstance, "check_event", check_event),
+                            mock.patch.object(ServiceRegistration, "__init__", init),
+                            self.assertNoLogs(level="ERROR"),
+                        ):
+                            context.register_service(spec, object(), {"key": 1})
+
+                        if change == "kill":
+                            killer.join(5)
+                            self.assertFalse(self.ipopo.is_registered_instance(name))
+                        else:
+                            self.assertEqual(
+                                self.ipopo.get_instance_details(name)["dependencies"]["_svc"]["bindings"], []
+                            )
+                    finally:
+                        # Leave nothing to the next sub-tests, even after a failure
+                        if killer.ident is not None:
+                            killer.join(5)
+                        for registration in registrations:
+                            with contextlib.suppress(BundleException):
+                                registration.unregister()
+                        if self.ipopo.is_registered_instance(name):
+                            self.ipopo.kill(name)
+
+        # Better-ranked service gone before it replaces the bound one: the bound one stays
+        @ComponentFactory("late-event-best")
+        @RequiresBest("_svc", spec)
+        class BestConsumer:
+            pass
+
+        self.ipopo.register_factory(context, BestConsumer)
+        low_svc = object()
+        low = context.register_service(spec, low_svc, {})
+        try:
+            consumer = self.ipopo.instantiate("late-event-best", "late-best")
+            armed = [True]
+            registrations.clear()
+
+            def check_best(instance, event):
+                result = original(instance, event)
+                if armed and result and event.get_kind() == ServiceEvent.REGISTERED:
+                    armed.clear()
+                    registrations[0].unregister()
+                return result
+
+            with (
+                mock.patch.object(StoredInstance, "check_event", check_best),
+                mock.patch.object(ServiceRegistration, "__init__", init),
+                self.assertNoLogs(level="ERROR"),
+            ):
+                context.register_service(spec, object(), {SERVICE_RANKING: 10})
+
+            self.assertIs(consumer._svc, low_svc)
+            details = self.ipopo.get_instance_details("late-best")
+            self.assertEqual(details["dependencies"]["_svc"]["bindings"], [low.get_reference()])
+            self.assertEqual(details["state"], StoredInstance.VALID)
+        finally:
+            low.unregister()
+
+    def testInjectionBundleException(self):
+        """
+        Tests a component refusing the injection of a service, found by an
+        event or by a scan of the registry: the error is logged once and the
+        handler forgets the service, as the component never received it
+        """
+        context = self.framework.get_bundle_context()
+        spec = "test.inject.error"
+        # Provided by another bundle: the framework ignores the services a bundle uses from itself
+        provider_bundle = context.install_bundle("tests.framework.simple_bundle")
+        provider_bundle.start()
+        provider = provider_bundle.get_bundle_context()
+        for idx, requirement in enumerate(
+            (
+                Requires("_svc", spec),
+                Requires("_svc", spec, aggregate=True),
+                RequiresBest("_svc", spec),
+                RequiresMap("_svc", spec, "key"),
+                RequiresMap("_svc", spec, "key", aggregate=True),
+                RequiresBroadcast("_svc", spec, optional=False),
+                RequiresVarFilter("_svc", spec, spec_filter="(key=*)"),
+                RequiresVarFilter("_svc", spec, aggregate=True, spec_filter="(key=*)"),
+                Temporal("_svc", spec),
+            )
+        ):
+
+            @ComponentFactory(f"inject-error-{idx}")
+            @requirement
+            @Property("_key", "key", 1)
+            class Consumer:
+                armed = False
+
+                def __init__(self):
+                    self.calls = []
+
+                def __setattr__(self, name, value):
+                    # The requirement decorator replaces a property: fail in __setattr__.
+                    # RequiresMap injects an empty dictionary at start, and the field
+                    # is reset after @Unbind (the Temporal proxy is kept): only fail
+                    # injections
+                    if name == "_svc" and value and self.armed and not self.__dict__.pop("unbound", False):
+                        raise BundleException("injection failure")
+                    super().__setattr__(name, value)
+
+                @Bind
+                def bind(self, svc, ref):
+                    self.calls.append(("bind", ref))
+
+                @Unbind
+                def unbind(self, svc, ref):
+                    self.calls.append(("unbind", ref))
+                    self.unbound = True
+
+            self.ipopo.register_factory(context, Consumer)
+            paths = ["event", "scan"]
+            if isinstance(requirement, RequiresMap):
+                paths.append("modify")
+            elif isinstance(requirement, Temporal):
+                paths.append("grace")
+
+            for path in paths:
+                with self.subTest(requirement=type(requirement).__name__, idx=idx, path=path):
+                    name = f"inject-error-{idx}-{path}"
+                    registrations: list[ServiceRegistration] = []
+                    services = [object(), object()]
+                    try:
+                        if path == "modify":
+                            # Bound under a key, then refused under the new one
+                            consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
+                            registrations.append(provider.register_service(spec, services[0], {"key": 1}))
+                            Consumer.armed = True
+                            with self.assertLogs(level="ERROR") as logs:
+                                registrations[0].set_properties({"key": 2})
+                        elif path == "grace":
+                            # Refused during the grace period of a previous service, which it ends
+                            consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
+                            previous = provider.register_service(spec, object(), {"key": 1})
+                            previous_ref = previous.get_reference()
+                            previous.unregister()
+                            Consumer.armed = True
+                            with self.assertLogs(level="ERROR") as logs:
+                                registrations.append(provider.register_service(spec, object(), {"key": 1}))
+                        else:
+                            Consumer.armed = True
+                            with self.assertLogs(level="ERROR") as logs:
+                                if path == "event":
+                                    consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
+                                    registrations.append(
+                                        provider.register_service(spec, object(), {"key": 1})
+                                    )
+                                else:
+                                    registrations.append(
+                                        provider.register_service(spec, object(), {"key": 1})
+                                    )
+                                    consumer = self.ipopo.instantiate(f"inject-error-{idx}", name)
+
+                        self.assertEqual(
+                            [str(record.exc_info[1]) for record in logs.records if record.exc_info],
+                            ["injection failure"],
+                        )
+                        first = registrations[0].get_reference()
+                        details = self.ipopo.get_instance_details(name)
+                        if path == "modify":
+                            # Still bound under its previous key, which the next service doesn't take
+                            Consumer.armed = False
+                            registrations.append(provider.register_service(spec, services[1], {"key": 2}))
+                            second = registrations[1].get_reference()
+                            expected = {1: services[0], 2: services[1]}
+                            if requirement._requirement.aggregate:
+                                expected = {key: [svc] for key, svc in expected.items()}
+                            self.assertEqual(consumer._svc, expected)
+                            self.assertEqual(consumer.calls, [("bind", first), ("bind", second)])
+                            continue
+
+                        # Forgotten and released by the handler, component left invalid
+                        self.assertEqual(details["dependencies"]["_svc"]["bindings"], [])
+                        self.assertEqual(details["state"], StoredInstance.INVALID)
+                        self.assertEqual(first.get_using_bundles(), [])
+                        if path == "grace":
+                            self.assertEqual(
+                                consumer.calls, [("bind", previous_ref), ("unbind", previous_ref)]
+                            )
+                            continue
+                        self.assertEqual(consumer.calls, [])
+
+                        # The next service is injected as usual, and only it is unbound
+                        Consumer.armed = False
+                        registrations.append(provider.register_service(spec, object(), {"key": 1}))
+                        second = registrations[1].get_reference()
+                        self.assertEqual(self.ipopo.get_instance_details(name)["state"], StoredInstance.VALID)
+                        self.ipopo.kill(name)
+                        self.assertEqual(consumer.calls, [("bind", second), ("unbind", second)])
+                        self.assertEqual(first.get_using_bundles(), [])
+                        self.assertEqual(second.get_using_bundles(), [])
+                    finally:
+                        Consumer.armed = False
+                        for registration in registrations:
+                            registration.unregister()
+                        if self.ipopo.is_registered_instance(name):
+                            self.ipopo.kill(name)
+
+    def testUnbindingRefused(self):
+        """
+        Tests a component refusing the reset of its field after an unbind: the
+        error is logged once and the service is released anyway
+        """
+        context = self.framework.get_bundle_context()
+        spec = "test.unbind.error"
+        # Provided by another bundle: the framework ignores the services a bundle uses from itself
+        provider_bundle = context.install_bundle("tests.framework.simple_bundle")
+        provider_bundle.start()
+        provider = provider_bundle.get_bundle_context()
+        for idx, requirement in enumerate(
+            (
+                Requires("_svc", spec),
+                Requires("_svc", spec, aggregate=True),
+                RequiresBest("_svc", spec),
+                RequiresMap("_svc", spec, "key"),
+                RequiresMap("_svc", spec, "key", aggregate=True),
+                RequiresBroadcast("_svc", spec, optional=False),
+                RequiresVarFilter("_svc", spec, spec_filter="(key=*)"),
+                RequiresVarFilter("_svc", spec, aggregate=True, spec_filter="(key=*)"),
+                Temporal("_svc", spec, timeout=0.1),
+            )
+        ):
+
+            @ComponentFactory(f"unbind-error-{idx}")
+            @requirement
+            @Property("_key", "key", 1)
+            class Consumer:
+                refuse = False
+
+                def __init__(self):
+                    self.calls = []
+
+                def __setattr__(self, name, value):
+                    # The requirement decorator replaces a property: fail in __setattr__
+                    if name == "_svc" and self.refuse:
+                        raise BundleException("unbinding failure")
+                    super().__setattr__(name, value)
+
+                @Bind
+                def bind(self, svc, ref):
+                    self.calls.append(("bind", ref))
+
+                @Unbind
+                def unbind(self, svc, ref):
+                    self.calls.append(("unbind", ref))
+
+            self.ipopo.register_factory(context, Consumer)
+            for path in ("departure", "kill"):
+                with self.subTest(requirement=type(requirement).__name__, idx=idx, path=path):
+                    name = f"unbind-error-{idx}-{path}"
+                    registrations: list[ServiceRegistration] = []
+                    try:
+                        consumer = self.ipopo.instantiate(f"unbind-error-{idx}", name)
+                        registrations.append(provider.register_service(spec, object(), {"key": 1}))
+                        first = registrations[0].get_reference()
+                        Consumer.refuse = True
+                        with self.assertLogs(level="ERROR") as logs:
+                            if path == "kill":
+                                self.ipopo.kill(name)
+                            else:
+                                registrations.pop().unregister()
+                                # Temporal unbinds once its grace period is over
+                                deadline = time.time() + 5
+                                while len(consumer.calls) < 2 and time.time() < deadline:
+                                    time.sleep(0.01)
+
+                        self.assertEqual(
+                            [str(record.exc_info[1]) for record in logs.records if record.exc_info],
+                            ["unbinding failure"],
+                        )
+                        self.assertEqual(consumer.calls, [("bind", first), ("unbind", first)])
+                        self.assertEqual(first.get_using_bundles(), [])
+                        if path == "kill":
+                            self.assertFalse(self.ipopo.is_registered_instance(name))
+                            continue
+
+                        # Forgotten by the handler, component invalid until the next service
+                        details = self.ipopo.get_instance_details(name)
+                        self.assertEqual(details["dependencies"]["_svc"]["bindings"], [])
+                        self.assertEqual(details["state"], StoredInstance.INVALID)
+                        Consumer.refuse = False
+                        registrations.append(provider.register_service(spec, object(), {"key": 1}))
+                        second = registrations[0].get_reference()
+                        self.assertEqual(self.ipopo.get_instance_details(name)["state"], StoredInstance.VALID)
+                        self.assertEqual(consumer.calls[-1], ("bind", second))
+                    finally:
+                        Consumer.refuse = False
+                        for registration in registrations:
+                            registration.unregister()
+                        if self.ipopo.is_registered_instance(name):
+                            self.ipopo.kill(name)
+
+    def testLateModifiedEvent(self):
+        """
+        Tests a MODIFIED event carrying a key older than the one the service is
+        bound under: the service stays bound under its current key
+        """
+        context = self.framework.get_bundle_context()
+        for idx, aggregate in enumerate((False, True)):
+            with self.subTest(aggregate=aggregate):
+                spec = f"test.late.modified.{idx}"
+
+                @ComponentFactory(f"late-modified-{idx}")
+                @RequiresMap("_svc", spec, "key", aggregate=aggregate)
+                class Consumer:
+                    pass
+
+                self.ipopo.register_factory(context, Consumer)
+                svc = object()
+                reg = context.register_service(spec, svc, {"key": 1})
+                try:
+                    consumer = self.ipopo.instantiate(f"late-modified-{idx}", f"late-modified-{idx}")
+                    reg.set_properties({"key": 2})
+                    with self.assertNoLogs(level="ERROR"):
+                        # Late copy of the event of the change above
+                        self.framework._dispatcher.fire_service_event(
+                            ServiceEvent(ServiceEvent.MODIFIED, reg.get_reference(), {"key": 1})
+                        )
+                    self.assertEqual(consumer._svc, {2: [svc] if aggregate else svc})
+                finally:
+                    if self.ipopo.is_registered_instance(f"late-modified-{idx}"):
+                        self.ipopo.kill(f"late-modified-{idx}")
+                    reg.unregister()
 
 
 # ------------------------------------------------------------------------------

@@ -38,7 +38,7 @@ from pelix.framework import BundleContext
 from pelix.internals.events import ServiceEvent
 from pelix.internals.registry import ServiceListener, ServiceReference, ServiceRegistration
 from pelix.ipopo.contexts import ComponentContext, Requirement
-from pelix.ipopo.handlers import constants
+from pelix.ipopo.handlers import constants, requires
 from pelix.ipopo.instance import StoredInstance
 
 CONFIG = tuple[Requirement, str, bool]
@@ -52,6 +52,8 @@ __version__ = ".".join(str(x) for x in __version_info__)
 
 # Documentation strings format
 __docformat__ = "restructuredtext en"
+
+_logger = logging.getLogger(__name__)
 
 __all__ = ["CONFIG", "AggregateDependency", "SimpleDependency"]
 
@@ -206,6 +208,9 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
         # Reference -> Service
         self.services: dict[ServiceReference[Any], Any] = {}
 
+        # Reference -> Key it is stored under (events can carry older properties)
+        self._keys: dict[ServiceReference[Any], Any] = {}
+
         # Future injected dictionary
         self._future_value: dict[str | None, Any] = {}
 
@@ -237,6 +242,7 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
         been called
         """
         self.services.clear()
+        self._keys.clear()
         self._future_value.clear()
         self._ipopo_instance = None
         self._context = None
@@ -313,30 +319,37 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
         """
         Called by the framework when a service event occurs
         """
-        if self._ipopo_instance is None or not self._ipopo_instance.check_event(event):
-            # stop() and clean() may have been called after we have been put
-            # inside a listener list copy...
-            # or we've been told to ignore this event
-            return
+        # kill() clears the handler under the component lock: test and handle the event under it too
+        with self._lock:
+            if self._ipopo_instance is None or not self._ipopo_instance.check_event(event):
+                # stop() and clean() may have been called after we have been put
+                # inside a listener list copy...
+                # or we've been told to ignore this event
+                return
 
-        # Call sub-methods
-        kind = event.get_kind()
-        svc_ref = event.get_service_reference()
+            # Call sub-methods
+            kind = event.get_kind()
+            svc_ref = event.get_service_reference()
 
-        if kind == ServiceEvent.REGISTERED:
-            # Service coming
-            self.on_service_arrival(svc_ref)
+            if kind in (
+                ServiceEvent.UNREGISTERING,
+                ServiceEvent.MODIFIED_ENDMATCH,
+            ):
+                # Service gone or not matching anymore
+                self.on_service_departure(svc_ref)
+                return
 
-        elif kind in (
-            ServiceEvent.UNREGISTERING,
-            ServiceEvent.MODIFIED_ENDMATCH,
-        ):
-            # Service gone or not matching anymore
-            self.on_service_departure(svc_ref)
-
-        elif kind == ServiceEvent.MODIFIED:
-            # Modified properties (can be a new injection)
-            self.on_service_modify(svc_ref, event.get_previous_properties() or {})
+            try:
+                if kind == ServiceEvent.REGISTERED:
+                    # Service coming
+                    self.on_service_arrival(svc_ref)
+                elif kind == ServiceEvent.MODIFIED:
+                    # Modified properties (can be a new injection)
+                    self.on_service_modify(svc_ref, event.get_previous_properties() or {})
+            except constants._ServiceGone as ex:
+                # Late event: the service has been unregistered since. Other errors, from
+                # the injection itself, are left to the dispatcher, which logs them
+                _logger.debug("Ignoring the event of a service already gone: %s", ex)
 
     def start(self) -> None:
         """
@@ -394,7 +407,7 @@ class _RuntimeDependency(constants.DependencyHandler, ServiceListener):
                     added = self.on_service_arrival(reference)
                     if added:
                         results.append(reference)
-            except BundleException as ex:
+            except constants._ServiceGone as ex:
                 # Get the logger for this instance
                 logger = logging.getLogger(f"{self._ipopo_instance.name}-RequiresMap-Runtime")
                 logger.debug("Error binding multiple references: %s", ex)
@@ -430,14 +443,21 @@ class SimpleDependency(_RuntimeDependency):
                 prop_value = svc_ref.get_property(self._key)
                 if prop_value not in self._future_value and (prop_value is not None or self._allow_none):
                     # Matching new property value
-                    service = self._context.get_service(svc_ref)
+                    service = requires._get_service(self._context, svc_ref)
 
                     # Store the information
                     self._future_value[prop_value] = service
                     self.services[svc_ref] = service
+                    self._keys[svc_ref] = prop_value
 
                     # Call back iPOPO
-                    self._ipopo_instance.bind(self, service, svc_ref)
+                    if not self._ipopo_instance.bind(self, service, svc_ref):
+                        # Refused by the component (error logged): forget the service, never received
+                        del self._future_value[prop_value]
+                        del self.services[svc_ref]
+                        del self._keys[svc_ref]
+                        self._context.unget_service(svc_ref)
+                        return False
                     return True
 
             return None
@@ -456,8 +476,8 @@ class SimpleDependency(_RuntimeDependency):
                 # Get the service instance
                 service = self.services.pop(svc_ref)
 
-                # Get the key property
-                prop_value = svc_ref.get_property(self._key)
+                # Get the key the service is stored under
+                prop_value = self._keys.pop(svc_ref)
 
                 # Remove the injected service
                 del self._future_value[prop_value]
@@ -484,7 +504,7 @@ class SimpleDependency(_RuntimeDependency):
                     raise ValueError("Requirement not set up")
 
                 # Get the property values
-                old_value = old_properties.get(self._key)
+                old_value = self._keys[svc_ref]
                 prop_value = svc_ref.get_property(self._key)
                 service = self.services[svc_ref]
 
@@ -493,13 +513,19 @@ class SimpleDependency(_RuntimeDependency):
                         # New property accepted and not yet in use
                         del self._future_value[old_value]
                         self._future_value[prop_value] = service
+                        self._keys[svc_ref] = prop_value
 
                         # Notify the property modification, with a value change
-                        self._ipopo_instance.update(self, service, svc_ref, old_properties, True)
+                        if not self._ipopo_instance.update(self, service, svc_ref, old_properties, True):
+                            # Refused by the component (error logged): it still has the previous key
+                            del self._future_value[prop_value]
+                            self._future_value[old_value] = service
+                            self._keys[svc_ref] = old_value
                     else:
                         # Consider the service as gone
                         del self._future_value[old_value]
                         del self.services[svc_ref]
+                        del self._keys[svc_ref]
                         self._ipopo_instance.unbind(self, service, svc_ref)
                 else:
                     # Notify the property modification
@@ -572,13 +598,20 @@ class AggregateDependency(_RuntimeDependency):
                 prop_value = svc_ref.get_property(self._key)
                 if prop_value is not None or self._allow_none:
                     # Get the new service
-                    service = self._context.get_service(svc_ref)
+                    service = requires._get_service(self._context, svc_ref)
 
                     # Store the information
                     self.__store_service(prop_value, service)
                     self.services[svc_ref] = service
+                    self._keys[svc_ref] = prop_value
 
-                    self._ipopo_instance.bind(self, service, svc_ref)
+                    if not self._ipopo_instance.bind(self, service, svc_ref):
+                        # Refused by the component (error logged): forget the service, never received
+                        self.__remove_service(prop_value, service)
+                        del self.services[svc_ref]
+                        del self._keys[svc_ref]
+                        self._context.unget_service(svc_ref)
+                        return False
                     return True
 
             return None
@@ -598,8 +631,8 @@ class AggregateDependency(_RuntimeDependency):
                 # Get the service instance
                 service = self.services.pop(svc_ref)
 
-                # Get the key property
-                prop_value = svc_ref.get_property(self._key)
+                # Get the key the service is stored under
+                prop_value = self._keys.pop(svc_ref)
 
                 # Remove the injected service
                 self.__remove_service(prop_value, service)
@@ -628,7 +661,7 @@ class AggregateDependency(_RuntimeDependency):
 
                 # Get the property values
                 service = self.services[svc_ref]
-                old_value = old_properties.get(self._key)
+                old_value = self._keys[svc_ref]
                 prop_value = svc_ref.get_property(self._key)
 
                 if old_value != prop_value:
@@ -639,13 +672,20 @@ class AggregateDependency(_RuntimeDependency):
                             self.__remove_service(old_value, service)
 
                         self.__store_service(prop_value, service)
+                        self._keys[svc_ref] = prop_value
 
                         # Notify the property modification, with a value change
-                        self._ipopo_instance.update(self, service, svc_ref, old_properties, True)
+                        if not self._ipopo_instance.update(self, service, svc_ref, old_properties, True):
+                            # Refused by the component (error logged): it still has the previous key
+                            self.__remove_service(prop_value, service)
+                            if old_value is not None or self._allow_none:
+                                self.__store_service(old_value, service)
+                            self._keys[svc_ref] = old_value
                     else:
                         # Consider the service as gone
                         self.__remove_service(old_value, service)
                         del self.services[svc_ref]
+                        del self._keys[svc_ref]
                         self._ipopo_instance.unbind(self, service, svc_ref)
                 else:
                     # Simple property update

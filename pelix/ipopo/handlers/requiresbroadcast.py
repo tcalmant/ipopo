@@ -313,11 +313,16 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
                 raise ValueError("Requirement not set up")
 
             # Keep track of the service
-            svc = self._services[svc_ref] = self._context.get_service(svc_ref)
+            svc = self._services[svc_ref] = requires._get_service(self._context, svc_ref)
             self._future_len += 1
 
             # Bind it
-            self._ipopo_instance.bind(self, svc, svc_ref)
+            if not self._ipopo_instance.bind(self, svc, svc_ref):
+                # Refused by the component (error logged): forget the service, never received
+                del self._services[svc_ref]
+                self._future_len -= 1
+                self._context.unget_service(svc_ref)
+                return False
             return True
 
     def on_service_departure(self, svc_ref: ServiceReference[Any]) -> bool:
@@ -355,26 +360,34 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
         """
         Called by the framework when a service event occurs
         """
-        if self._ipopo_instance is None or not self._ipopo_instance.check_event(event):
-            # stop() and clean() may have been called after we have been put
-            # inside a listener list copy...
-            # or we've been told to ignore this event
-            return
+        # kill() clears the handler under the component lock: test and handle the event under it too
+        with self._lock:
+            if self._ipopo_instance is None or not self._ipopo_instance.check_event(event):
+                # stop() and clean() may have been called after we have been put
+                # inside a listener list copy...
+                # or we've been told to ignore this event
+                return
 
-        # Call sub-methods
-        kind = event.get_kind()
-        svc_ref = event.get_service_reference()
+            # Call sub-methods
+            kind = event.get_kind()
+            svc_ref = event.get_service_reference()
 
-        if kind == ServiceEvent.REGISTERED:
-            # Service coming
-            self.on_service_arrival(svc_ref)
+            if kind in (
+                ServiceEvent.UNREGISTERING,
+                ServiceEvent.MODIFIED_ENDMATCH,
+            ):
+                # Service gone or not matching anymore
+                self.on_service_departure(svc_ref)
+                return
 
-        elif kind in (
-            ServiceEvent.UNREGISTERING,
-            ServiceEvent.MODIFIED_ENDMATCH,
-        ):
-            # Service gone or not matching anymore
-            self.on_service_departure(svc_ref)
+            try:
+                if kind == ServiceEvent.REGISTERED:
+                    # Service coming
+                    self.on_service_arrival(svc_ref)
+            except constants._ServiceGone as ex:
+                # Late event: the service has been unregistered since. Other errors, from
+                # the injection itself, are left to the dispatcher, which logs them
+                self._logger.debug("Ignoring the event of a service already gone: %s", ex)
 
     def start(self) -> None:
         """
@@ -432,7 +445,7 @@ class BroadcastDependency(constants.DependencyHandler, ServiceListener):
                     added = self.on_service_arrival(reference)
                     if added:
                         results.append(reference)
-            except BundleException as ex:
+            except constants._ServiceGone as ex:
                 self._logger.debug("Error binding multiple references: %s", ex)
 
                 # Undo what has just been done, ignoring errors

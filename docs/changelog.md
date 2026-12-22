@@ -77,8 +77,10 @@ Unreleased
   integers, lists of strings such as `objectClass`) are tested without the
   generic type checks
 * Parsing LDAP filters is faster (#15): the removal of the duplicated criteria
-  is no longer quadratic for the criteria of a filter (it still is for its
-  nested sub-filters). A filter with 200 criteria is parsed about 5 times faster
+  and sub-filters is no longer quadratic. A filter with 200 criteria is parsed
+  about 5 times faster
+* The LDAP filter parser refuses a filter nesting more than 100 operators,
+  with a `ValueError`
 * `BundleContext.install_bundle()` raises a `BundleException` instead of a
   `ValueError` for an invalid module name
 * Fixed a deadlock between a thread logging while the `pelix.misc.log` bundle
@@ -87,6 +89,9 @@ Unreleased
   registry, held while the module is imported. A bundle being installed by
   another thread is not found (`None`) until its installation ends, instead of
   being waited for
+* `Bundle.stop()` stops a bundle once, even when called concurrently
+* `Bundle.start()` and `Bundle.update()` raise a `BundleException` on an
+  uninstalled bundle, as in OSGi
 
 ### Security
 
@@ -624,6 +629,11 @@ Unreleased
   component making that handler factory leave while it starts was lost, neither running nor
   waiting. A component now leaves the waiting list when it starts, not once all of them are
   started
+* `reconfigure()` adds a new property even when its value is `None`
+* Fixed several issues in the handling of service events by the dependency
+  handlers
+* The dependency handlers log once the error of a component refusing an
+  injected value or its reset, and release the service
 
 ### Shell
 
