@@ -281,6 +281,10 @@ Unreleased
 
 ### HTTP service
 
+* The HTTP service and the remote shell reserve their port with
+  `SO_EXCLUSIVEADDRUSE` on Windows (`pelix.utilities.set_reuse_address()`)
+* Restart on the same port on Windows: graceful close at stop and retried
+  bind, see the HTTP and Shell reference cards
 * Fixed several issues in the live configuration updates of the HTTP services
 * An update of `pelix.http.case_sensitive_paths` or `pelix.https` is applied
   when the HTTP service starts again, like the port
@@ -718,6 +722,8 @@ Unreleased
 * Fixed the mDNS discovery between frameworks of a Windows host: the browsers
   ask for multicast answers there, as Windows gives a unicast answer to a single
   one of the sockets sharing the mDNS port
+* Fixed the etcd3 discovery: each instance now generates its own default
+  session id
 
 ### Misc
 

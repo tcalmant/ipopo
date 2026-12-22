@@ -136,9 +136,9 @@ ETCD_GRPCOPTIONS_DEFAULT = None
 ETCD_GRPCCOMPRESSION_PROP = f"{ETCD_NAME_PREFIX}.grpc_compression"
 ETCD_GRPCCOMPRESSION_DEFAULT = None
 # etcd.session_id prop; type: str; Default: value returned from call to create_uuid()
-# upon __init_
+# upon validation, unique to each instance
 ETCD_SESSIONID_PROP = f"{ETCD_NAME_PREFIX}.session_id"
-ETCD_SESSIONID_DEFAULT = create_uuid()
+ETCD_SESSIONID_DEFAULT = None
 # etcd.session_id prop; type: str; Default: None
 ETCD_CONNECTED_CALLBACK_PROP = f"{ETCD_NAME_PREFIX}.connected_callback"
 ETCD_CONNECTED_CALLBACK_DEFAULT = None
@@ -295,6 +295,11 @@ class Etcd3EndpointDiscovery(EndpointAdvertiser, EndpointSubscriber):
     # entry point method
     @ValidateComponent()
     def _validate_component(self) -> None:
+        if not self._session_id:
+            # Computed here, not at import time: each framework, even in the same process
+            # or a fork of it, must have its own session
+            self._session_id = create_uuid()
+
         # setup service name and service_props
         servicename = f"osgirsvc_{self._session_id}"
         self._service_props = {

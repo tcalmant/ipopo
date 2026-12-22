@@ -9,12 +9,15 @@ Tests the RSA discovery provider
 import importlib.util
 import json
 import unittest
+import uuid
 from typing import Any, TypeVar, cast
+from unittest import mock
 
 if importlib.util.find_spec("grpc") is None:
     raise unittest.SkipTest("grpc library not available")
 
 from pelix.internals.registry import ServiceReference
+from pelix.rsa.providers.discovery import etcd3
 from pelix.rsa.providers.discovery.etcd3 import Etcd3EndpointDiscovery
 from pelix.utilities import EventData
 
@@ -45,10 +48,11 @@ from tests.utilities import WrappedProcess, is_server_reachable
 TEST_ETCD_HOSTNAME = "localhost"
 TEST_ETCD_PORT = 2379
 
-if not is_server_reachable(TEST_ETCD_HOSTNAME, TEST_ETCD_PORT):
-    raise unittest.SkipTest(
-        f"No etcd server on {TEST_ETCD_HOSTNAME}:{TEST_ETCD_PORT}: can't test etcd3 discovery"
-    )
+# Only the integration tests need the server
+skip_without_etcd = unittest.skipUnless(
+    is_server_reachable(TEST_ETCD_HOSTNAME, TEST_ETCD_PORT),
+    f"No etcd server on {TEST_ETCD_HOSTNAME}:{TEST_ETCD_PORT}: can't test etcd3 discovery",
+)
 
 TEST_ETCD_TOPPATH = (
     "org.eclipse.ecf.provider.etcd3.container.Etcd3DiscoveryContainer"  # "/etcd3discovery.tests"
@@ -142,6 +146,37 @@ def start_framework_for_advertise(state_queue: Queue, order_queue: Queue):
         state_queue.put(f"Error: {ex}")
 
 
+class EtcdSessionIdTest(unittest.TestCase):
+    """
+    Tests the session ID of the etcd3 discovery, without a server
+    """
+
+    def test_session_id_per_instance(self) -> None:
+        """
+        Each instance gets its own session ID at validation, unless one is given
+        """
+        session_ids = []
+        default = etcd3.ETCD_SESSIONID_DEFAULT
+        for given in (default, default, "given-id"):
+            discovery = Etcd3EndpointDiscovery()
+            discovery._session_id = given  # type: ignore[invalid-assignment]
+            discovery._hostip = "127.0.0.1"
+            # Don't start the connection thread: there is no server
+            with mock.patch.object(etcd3.threading, "Thread"):
+                discovery._validate_component()
+            assert discovery._loop is not None
+            discovery._loop.close()
+            session_ids.append(discovery._session_id)
+            self.assertEqual(discovery._service_props["servicename"], f"osgirsvc_{discovery._session_id}")
+
+        # The generated ones keep the format the remote sessions are parsed with
+        for session_id in session_ids[:2]:
+            self.assertEqual(str(uuid.UUID(session_id, version=4)), session_id)
+        self.assertNotEqual(session_ids[0], session_ids[1])
+        self.assertEqual(session_ids[2], "given-id")
+
+
+@skip_without_etcd
 class EtcdDiscoveryListenerTest(unittest.TestCase):
     def setUp(self):
         """
@@ -295,6 +330,7 @@ class EtcdDiscoveryListenerTest(unittest.TestCase):
         self.assertTrue(test_done_event.wait(60))
 
 
+@skip_without_etcd
 class EtcdDiscoveryPublishTest(unittest.TestCase):
     def setUp(self):
         """

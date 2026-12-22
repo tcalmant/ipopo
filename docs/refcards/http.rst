@@ -181,6 +181,51 @@ The same update from the Pelix shell (``pelix.shell.configadmin`` bundle):
 
    $ config.update pelix.ipopo.component-3d5b0f6e-... pelix.http.allowed_hosts=server.example.com,localhost
 
+.. _http_windows_rebind:
+
+Restart on the same port, on Windows
+------------------------------------
+
+On Windows, the basic implementation reserves its port with
+``SO_EXCLUSIVEADDRUSE``, instead of the ``SO_REUSEADDR`` used elsewhere, which
+would let another socket bind the port in use. Microsoft documents the cost of
+that option for a server (`SO_EXCLUSIVEADDRUSE socket option`_): once its
+listening socket is closed, another exclusive socket can't bind the port
+(``WSAEADDRINUSE``) until the connections it accepted are no longer active.
+Closing a connection socket isn't enough: the system still sends the buffered
+data and the closing message, then waits for the closing message of the peer.
+Microsoft gives no duration: the connection stays active as long as its data is
+not acknowledged, and a peer announcing a zero-size window can keep it forever.
+
+Microsoft's advice is a graceful shutdown of each connection: ``shutdown`` of
+the sending side, then ``recv`` until zero bytes, which "avoids the problem
+associated with port reuse". The basic implementation does so when it stops
+(``pelix.utilities.close_gracefully()``), for the connections it closes from
+then on: all of them within 1 second from the start of the stop
+(``pelix.utilities.GRACEFUL_CLOSE_TIMEOUT``), after which a connection is
+closed anyway. While the server runs, its connections are closed as before,
+without waiting for the peer.
+
+For a connection still closing at the restart, the server tries its bind
+(``pelix.utilities.retry_bind()``) up to 5 times, 0.5 second apart
+(``pelix.utilities.BIND_ATTEMPTS`` and ``pelix.utilities.BIND_RETRY_DELAY``):
+it starts if the port is released within 2 seconds, otherwise it fails with the
+last error. Each try closes the socket which failed and binds a new one, with
+the same options: neither Microsoft nor Python documents a new bind of a socket
+after a failed one. Against a peer which never ends its side, only another
+port or a later restart help. The async implementation retries its bind the
+same way, but its connections are closed by ``aiohttp``, without the graceful
+shutdown.
+
+Microsoft doesn't list TIME_WAIT among the causes. ``TcpTimedWaitDelay`` (120
+seconds by default) is the time a socket *pair* can't be reused after its close
+(`TcpTimedWaitDelay`_), which goes for the side closing first, and the graceful
+shutdown it recommends has the server close first. On other platforms, the bind
+is done once, and ``SO_REUSEADDR`` binds over the connections in TIME_WAIT.
+
+.. _SO_EXCLUSIVEADDRUSE socket option: https://learn.microsoft.com/windows/win32/winsock/so-exclusiveaddruse
+.. _TcpTimedWaitDelay: https://learn.microsoft.com/biztalk/technical-guides/settings-that-can-be-modified-to-improve-network-performance
+
 Request paths
 -------------
 

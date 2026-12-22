@@ -38,6 +38,7 @@ import ssl
 import stat
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -433,16 +434,6 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if isinstance(self.server, _HttpServerFamily):
             self.server.track(self)
 
-    def finish(self) -> None:
-        """
-        Ends the handling of the connection
-        """
-        try:
-            super().finish()
-        finally:
-            if isinstance(self.server, _HttpServerFamily):
-                self.server.untrack(self)
-
     def handle_one_request(self) -> None:
         """
         Waits for a request line, then handles the request
@@ -460,6 +451,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
             return
 
         super().handle_one_request()
+        if self.close_connection:
+            # Not idle: cutting it would break its graceful close
+            return
 
         # Idle again before the flag is read, so that the stop either cuts
         # this connection or is seen here, never neither
@@ -467,6 +461,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if isinstance(self.server, _HttpServerFamily) and self.server.stopping:
             # No keep-alive while stopping, whatever the servlet asked for
             self.close_connection = True
+            self.idle = False
 
     def parse_request(self) -> bool:
         """
@@ -878,6 +873,12 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
     """
 
     daemon_threads = False
+    # HTTPServer sets SO_REUSEADDR: on Windows, it lets another socket bind the port in use,
+    # and which socket then gets the connections is undefined (see set_reuse_address())
+    allow_reuse_address = False
+
+    # Set when the server stops: until then, connections are closed as socketserver does
+    graceful_deadline: float | None = None
 
     def __init__(
         self,
@@ -897,8 +898,8 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         # Set when the server stops: a missing servlet is then a late request
         self.stopping = False
 
-        # The connections being handled, with the thread of each
-        self._handlers: dict[BaseHTTPRequestHandler, threading.Thread] = {}
+        # The connections being handled, by the thread of each
+        self._handlers: dict[threading.Thread, BaseHTTPRequestHandler] = {}
         self._handlers_changed = threading.Condition()
 
         # The stop writes to the second socket to wake the idle handlers
@@ -922,17 +923,7 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         HTTPServer.__init__(self, server_address, request_handler_class, False)
         self.server_name = server_address[0]
         self.server_port = server_address[1]
-
-        if self.address_family == socket.AF_INET6:
-            # Explicitly ask to be accessible both by IPv4 and IPv6
-            try:
-                pelix.ipv6utils.set_double_stack(self.socket)
-            except AttributeError:
-                if logger is not None:
-                    logger.exception("System misses IPv6 constant")
-            except OSError:
-                if logger is not None:
-                    logger.exception("Error setting up IPv6 double stack")
+        self._setup_socket()
 
         # Bind & accept, closing the socket on failure as TCPServer.__init__ does
         try:
@@ -942,13 +933,44 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
             self.server_close()
             raise
 
+    def _setup_socket(self) -> None:
+        """
+        Sets the options of the server socket which must be set before its bind
+        """
+        utilities.set_reuse_address(self.socket)
+        if self.address_family == socket.AF_INET6:
+            # Explicitly ask to be accessible both by IPv4 and IPv6
+            try:
+                pelix.ipv6utils.set_double_stack(self.socket)
+            except AttributeError:
+                self._logger.exception("System misses IPv6 constant")
+            except OSError:
+                self._logger.exception("Error setting up IPv6 double stack")
+
+    def _renew_socket(self) -> None:
+        """
+        Replaces the server socket which failed to bind by a new one
+        """
+        self.socket.close()
+        self.socket = socket.socket(self.address_family, self.socket_type)
+        self._setup_socket()
+
+    def shutdown_request(self, request: Any) -> None:
+        """
+        While the server stops, lets the client end its connection before closing it,
+        so that the port can be bound again on Windows (see utilities.close_gracefully())
+        """
+        if self.graceful_deadline is not None:
+            utilities.close_gracefully(request, self.graceful_deadline - time.monotonic())
+        super().shutdown_request(request)
+
     def server_bind(self) -> None:
         """
         Override server_bind to store the server name, even in IronPython.
 
         See https://ironpython.codeplex.com/workitem/29477
         """
-        TCPServer.server_bind(self)
+        utilities.retry_bind(lambda: TCPServer.server_bind(self), self._renew_socket)
         host, port = self.socket.getsockname()[:2]
         self.server_port = port
         try:
@@ -973,14 +995,15 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         Registers a connection, from the thread which handles it
         """
         with self._handlers_changed:
-            self._handlers[handler] = threading.current_thread()
+            self._handlers[threading.current_thread()] = handler
 
-    def untrack(self, handler: BaseHTTPRequestHandler) -> None:
+    def untrack(self) -> None:
         """
-        Forgets a connection which has ended
+        Forgets the connection handled by the current thread, once it is closed:
+        the stop also waits for its graceful close
         """
         with self._handlers_changed:
-            self._handlers.pop(handler, None)
+            self._handlers.pop(threading.current_thread(), None)
             self._handlers_changed.notify_all()
 
     def _other_handlers(self) -> list[BaseHTTPRequestHandler]:
@@ -990,7 +1013,7 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         """
         with self._handlers_changed:
             me = threading.current_thread()
-            return [handler for handler, thread in self._handlers.items() if thread is not me]
+            return [handler for thread, handler in self._handlers.items() if thread is not me]
 
     @staticmethod
     def _cut(handler: BaseHTTPRequestHandler) -> None:
@@ -1048,7 +1071,10 @@ class _HttpServerFamily(ThreadingMixIn, HTTPServer):
         bookkeeping.
         """
         threading.current_thread().name = f"HttpService-{self.server_port}-Client-{client_address}"
-        super().process_request_thread(request, client_address)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.untrack()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         """
@@ -1261,6 +1287,9 @@ class HttpServiceImpl(AbstractHttpService):
         )
 
         if server is not None:
+            # The connections ending from now on are closed gracefully, all within this delay
+            server.graceful_deadline = time.monotonic() + utilities.GRACEFUL_CLOSE_TIMEOUT
+
             # After a failed validation, serve_forever() never ran: shutdown()
             # would wait forever for it, and the socket would stay bound
             if self._thread is not None and self._thread.is_alive():

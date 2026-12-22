@@ -26,7 +26,7 @@ from typing import Any, cast
 from unittest import mock
 
 import tests.http.test_basic as basic_tests
-from pelix import http
+from pelix import http, utilities
 from pelix.framework import FrameworkFactory
 from tests.http.utils import (
     ASYNC_SERVLET_FACTORY,
@@ -1029,6 +1029,51 @@ class DefaultExecutorStopTest(unittest.TestCase):
                 gc.collect()
 
         self.assertEqual([], [str(entry.exc_value) for entry in unraisable])
+
+
+class RetryBindTest(unittest.TestCase):
+    """
+    Tests that the async service retries a bind refused by Windows
+    """
+
+    def tearDown(self) -> None:
+        """
+        Stops the framework
+        """
+        FrameworkFactory.delete_framework()
+
+    def test_retry_bind(self) -> None:
+        """
+        Tests that the service starts when the first bind fails with WSAEADDRINUSE
+        """
+        framework = FrameworkFactory.get_framework()
+        framework.start()
+        ipopo = install_ipopo(framework)
+        framework.install_bundle("pelix.http.basic_async").start()
+
+        calls: list[Any] = []
+        real_bind = socket.socket.bind
+
+        def bind(sock: socket.socket, address: Any) -> None:
+            if sys._getframe(1).f_globals.get("__name__") == "socket":
+                # socket.socketpair() binds too on Windows, for the self-pipe of the loop
+                real_bind(sock, address)
+                return
+
+            calls.append(address)
+            if len(calls) == 1:
+                # As Windows does while a connection of the previous server is active
+                raise OSError(10048, "WSAEADDRINUSE")
+            real_bind(sock, address)
+
+        with (
+            mock.patch.object(socket.socket, "bind", bind),
+            mock.patch.object(utilities, "BIND_RETRY_DELAY", 0),
+        ):
+            svc = instantiate_server(ipopo, http.FACTORY_HTTP_ASYNC, "test-async-retry", DEFAULT_HOST, 0)
+
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(svc.get_access()[1], 0)
 
 
 # ------------------------------------------------------------------------------

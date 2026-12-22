@@ -736,9 +736,8 @@ class RequestThreadsTest(unittest.TestCase):
 
         self.ipopo.kill("test-http-threads")
 
-        # The stop returns once the handlers are untracked, which is before
-        # the thread ends (socketserver.process_request_thread calls
-        # shutdown_request() after finish_request()): join, with a limit
+        # The stop returns once the handlers are untracked, just before their
+        # threads end: join, with a limit
         for thread in threading.enumerate():
             if thread.name.startswith(THREAD_NAME_PREFIX):
                 thread.join(10)

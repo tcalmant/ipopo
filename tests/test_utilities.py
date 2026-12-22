@@ -18,10 +18,14 @@ __docformat__ = "restructuredtext en"
 import io
 import logging
 import random
+import socket
+import sys
 import threading
 import time
 import unittest
-from typing import Any
+from http.server import BaseHTTPRequestHandler
+from typing import Any, cast
+from unittest import mock
 
 import pelix.constants
 import pelix.framework
@@ -622,6 +626,165 @@ class MiscUtilitiesTest(unittest.TestCase):
 
         with self.assertNoLogs(__name__, "WARNING"):
             self.assertEqual(old_method(2), 4)
+
+    def testSetReuseAddressPlatform(self) -> None:
+        """
+        Tests the options set by set_reuse_address() on each platform
+        """
+        # SO_EXCLUSIVEADDRUSE only exists on Windows: -5 is its value there
+        with mock.patch("socket.SO_EXCLUSIVEADDRUSE", -5, create=True):
+            for platform, option in (
+                ("linux", socket.SO_REUSEADDR),
+                ("darwin", socket.SO_REUSEADDR),
+                ("win32", -5),
+            ):
+                with self.subTest(platform=platform), mock.patch("sys.platform", platform):
+                    sock = mock.Mock()
+                    utilities.set_reuse_address(sock)
+                    sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, option, 1)
+
+    def testSetReuseAddressBind(self) -> None:
+        """
+        Tests that no other socket can bind the port of a server, even with SO_REUSEADDR
+        """
+        # Imported here: those modules are much heavier than the utilities
+        from pelix.http.basic import _HttpServerFamily
+        from pelix.shell.remote import _create_server
+
+        def plain() -> tuple[socket.socket, Any]:
+            sock = socket.socket()
+            utilities.set_reuse_address(sock)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            return sock, sock.close
+
+        def http_server() -> tuple[socket.socket, Any]:
+            server = _HttpServerFamily(("127.0.0.1", 0), BaseHTTPRequestHandler)
+            return server.socket, server.server_close
+
+        def remote_shell() -> tuple[socket.socket, Any]:
+            _, server, _ = _create_server(cast(Any, None), "127.0.0.1", 0)
+
+            def close() -> None:
+                server.shutdown()
+                server.server_close()
+
+            return server.socket, close
+
+        for name, start in (("socket", plain), ("HTTP", http_server), ("remote shell", remote_shell)):
+            with self.subTest(server=name):
+                server_sock, close = start()
+                try:
+                    with socket.socket() as other:
+                        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        with self.assertRaises(OSError):
+                            other.bind(server_sock.getsockname())
+                finally:
+                    close()
+
+    def testRetryBind(self) -> None:
+        """
+        Tests that retry_bind() tries again on WSAEADDRINUSE only, a bounded number of times,
+        renewing the socket before each new try
+        """
+        in_use = OSError(10048, "WSAEADDRINUSE")
+        # Linux value: errno.EADDRINUSE is WSAEADDRINUSE on Windows
+        posix_in_use = OSError(98, "EADDRINUSE")
+        attempts = utilities.BIND_ATTEMPTS
+        for name, errors, calls, raised in (
+            ("first try", [], 1, None),
+            ("released", [in_use] * (attempts - 1), attempts, None),
+            ("still in use", [in_use] * attempts, attempts, in_use),
+            ("POSIX", [posix_in_use], 1, posix_in_use),
+        ):
+            with self.subTest(name), mock.patch.object(utilities, "BIND_RETRY_DELAY", 0):
+                bind = mock.Mock(side_effect=[*errors, None])
+                renew = mock.Mock()
+                if raised is None:
+                    utilities.retry_bind(bind, renew)
+                else:
+                    with self.assertRaises(OSError) as ctx:
+                        utilities.retry_bind(bind, renew)
+                    self.assertIs(ctx.exception, raised)
+                self.assertEqual(bind.call_count, calls)
+                self.assertEqual(renew.call_count, calls - 1)
+
+    def testCloseGracefully(self) -> None:
+        """
+        Tests that close_gracefully() ends the sending side, drops what the peer still
+        sends, and waits for the peer no longer than its timeout
+        """
+        for name, peer_closes in (("peer closes", True), ("peer silent", False)):
+            with self.subTest(name):
+                server, peer = socket.socketpair()
+                with server, peer:
+                    peer.settimeout(2)
+                    peer.sendall(b"late data")
+                    if peer_closes:
+                        peer.shutdown(socket.SHUT_WR)
+
+                    start = time.monotonic()
+                    utilities.close_gracefully(server, 0.5)
+                    elapsed = time.monotonic() - start
+
+                    # The peer sees the end of the stream
+                    self.assertEqual(peer.recv(4096), b"")
+                    if peer_closes:
+                        self.assertLess(elapsed, 0.4)
+                    else:
+                        self.assertGreaterEqual(elapsed, 0.4)
+
+    def testRetryBindServers(self) -> None:
+        """
+        Tests that the HTTP service and the remote shell retry a bind refused by Windows,
+        on a new socket
+        """
+        # Imported here: those modules are much heavier than the utilities
+        from pelix.http.basic import _HttpServerFamily
+        from pelix.shell.remote import _create_server
+
+        def http_server() -> tuple[socket.socket, Any]:
+            server = _HttpServerFamily(("127.0.0.1", 0), BaseHTTPRequestHandler)
+            return server.socket, server.server_close
+
+        def remote_shell() -> tuple[socket.socket, Any]:
+            _, server, _ = _create_server(cast(Any, None), "127.0.0.1", 0)
+
+            def close() -> None:
+                server.shutdown()
+                server.server_close()
+
+            return server.socket, close
+
+        real_bind = socket.socket.bind
+        for name, start in (("HTTP", http_server), ("remote shell", remote_shell)):
+            with self.subTest(server=name):
+                calls: list[Any] = []
+
+                def bind(sock: socket.socket, address: Any, calls: list[Any] = calls) -> None:
+                    if sys._getframe(1).f_globals.get("__name__") == "socket":
+                        # socket.socketpair() binds too on Windows, for the wake-up sockets
+                        real_bind(sock, address)
+                        return
+
+                    calls.append(sock)
+                    if len(calls) == 1:
+                        # As Windows does while a connection of the previous server is active
+                        raise OSError(10048, "WSAEADDRINUSE")
+                    real_bind(sock, address)
+
+                with (
+                    mock.patch.object(socket.socket, "bind", bind),
+                    mock.patch.object(utilities, "BIND_RETRY_DELAY", 0),
+                ):
+                    server_sock, close = start()
+                close()
+                self.assertEqual(len(calls), 2)
+
+                # The socket which failed is closed, and the server uses a new one
+                self.assertIsNot(calls[0], calls[1])
+                self.assertEqual(calls[0].fileno(), -1)
+                self.assertIs(server_sock, calls[1])
 
 
 # ------------------------------------------------------------------------------
