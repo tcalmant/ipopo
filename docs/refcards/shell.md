@@ -457,7 +457,8 @@ In a session which is not trusted:
   which may hold secrets;
 * the error of a command only shows its details with the `pelix.shell.debug`
   permission; otherwise the client gets an error ID, which the log associates with the
-  stack trace.
+  stack trace. Likewise, `ipopo.instance` only shows the error and the stack trace of
+  an erroneous component with that permission.
 
 A command provider declares the permission of a command with the
 `pelix.shell.CommandPermission` decorator, on the command method:

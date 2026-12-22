@@ -34,6 +34,7 @@ import logging
 import shlex
 import string
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Generator
 from typing import TYPE_CHECKING, Any
@@ -202,7 +203,10 @@ class Shell:
         :param framework: The Pelix Framework instance
         :param logname: Custom name for the shell logger
         """
+        # Copied on write, under the lock: the sessions read it from their own threads,
+        # while the providers come and go
         self._commands: dict[str, dict[str, ShellCommandMethod]] = {}
+        self._commands_lock = threading.Lock()
         self._framework = framework
         self._logger = logging.getLogger(logname or __name__)
 
@@ -260,16 +264,13 @@ class Shell:
             self._logger.error("No command name given")
             return False
 
-        if namespace not in self._commands:
-            space = self._commands[namespace] = {}
-        else:
-            space = self._commands[namespace]
+        with self._commands_lock:
+            space = self._commands.get(namespace, {})
+            if command in space:
+                self._logger.error("Command already registered: %s.%s", namespace, command)
+                return False
 
-        if command in space:
-            self._logger.error("Command already registered: %s.%s", namespace, command)
-            return False
-
-        space[command] = method
+            self._commands = {**self._commands, namespace: {**space, command: method}}
         return True
 
     def get_command_completers(self, namespace: str, command: str) -> CompletionInfo | None:
@@ -300,26 +301,30 @@ class Shell:
             namespace = DEFAULT_NAMESPACE
 
         namespace = namespace.strip().lower()
-        if namespace not in self._commands:
-            self._logger.warning("Unknown name space: %s", namespace)
-            return False
-
-        if command is not None:
-            # Remove the command
-            command = command.strip().lower()
-            if command not in self._commands[namespace]:
-                self._logger.warning("Unknown command: %s.%s", namespace, command)
+        with self._commands_lock:
+            commands = dict(self._commands)
+            if namespace not in commands:
+                self._logger.warning("Unknown name space: %s", namespace)
                 return False
 
-            del self._commands[namespace][command]
+            if command is not None:
+                # Remove the command
+                command = command.strip().lower()
+                space = dict(commands[namespace])
+                if space.pop(command, None) is None:
+                    self._logger.warning("Unknown command: %s.%s", namespace, command)
+                    return False
 
-            # Remove the name space if necessary
-            if not self._commands[namespace]:
-                del self._commands[namespace]
-        else:
-            # Remove the whole name space
-            del self._commands[namespace]
+                # Remove the name space if necessary
+                if space:
+                    commands[namespace] = space
+                else:
+                    del commands[namespace]
+            else:
+                # Remove the whole name space
+                del commands[namespace]
 
+            self._commands = commands
         return True
 
     def __find_command_ns(self, command: str) -> list[str]:
@@ -525,7 +530,7 @@ class Shell:
                 session.write_line(f"Invalid method call: {ex}")
             else:
                 session.write_line("Invalid method call")
-            self.__print_namespace_help(session, namespace, command)
+            self.__print_namespace_help(session, namespace, space, command)
             return False
         except SecurityError as ex:
             # Refused by a security decorator: what the user needs to know, and no more
@@ -610,15 +615,15 @@ class Shell:
             permission != PERMISSION_ADMIN and self.__is_permitted(PERMISSION_ADMIN, subject)
         )
 
-    def __can_run_any(self, session: beans.ShellSession, namespace: str) -> bool:
+    def __can_run_any(self, session: beans.ShellSession, space: dict[str, ShellCommandMethod]) -> bool:
         """
         Tells whether the session can run at least one command of a name space
 
         :param session: The shell session
-        :param namespace: A known name space
+        :param space: The commands of the name space
         :return: True if one of its commands can be run
         """
-        return any(self._can_run(session, method) for method in self._commands[namespace].values())
+        return any(self._can_run(session, method) for method in space.values())
 
     def __authorize(
         self, session: beans.ShellSession, method: ShellCommandMethod, name: str
@@ -721,16 +726,18 @@ class Shell:
         doc = inspect.getdoc(method) or "(Documentation missing)"
         return " ".join(args), " ".join(doc.split())
 
-    def __print_command_help(self, session: beans.ShellSession, namespace: str, cmd_name: str) -> None:
+    def __print_command_help(
+        self, session: beans.ShellSession, cmd_name: str, method: ShellCommandMethod
+    ) -> None:
         """
         Prints the documentation of the given command
 
         :param session: Session handler
-        :param namespace: Name space of the command
         :param cmd_name: Name of the command
+        :param method: The command method
         """
         # Extract documentation
-        args, doc = self.__extract_help(self._commands[namespace][cmd_name])
+        args, doc = self.__extract_help(method)
 
         # Print the command name, and its arguments
         if args:
@@ -742,7 +749,11 @@ class Shell:
         session.write_line("\t\t{0}", doc)
 
     def __print_namespace_help(
-        self, session: beans.ShellSession, namespace: str, cmd_name: str | None = None
+        self,
+        session: beans.ShellSession,
+        namespace: str,
+        space: dict[str, ShellCommandMethod],
+        cmd_name: str | None = None,
     ) -> None:
         """
         Prints the documentation of all the commands in the given name space,
@@ -750,15 +761,14 @@ class Shell:
 
         :param session: Session Handler
         :param namespace: Name space of the command
+        :param space: The commands of the name space
         :param cmd_name: Name of the command to show, None to show them all
         """
         session.write_line(f"=== Name space '{namespace}' ===")
 
         # Get all commands in this name space
         if cmd_name is None:
-            names = sorted(
-                name for name, method in self._commands[namespace].items() if self._can_run(session, method)
-            )
+            names = sorted(name for name, method in space.items() if self._can_run(session, method))
         else:
             names = [cmd_name]
 
@@ -768,7 +778,7 @@ class Shell:
                 # Print an empty line
                 session.write_line("\n")
 
-            self.__print_command_help(session, namespace, command)
+            self.__print_command_help(session, command, space[command])
             first_cmd = False
 
     @CommandPermission(PERMISSION_READ)
@@ -777,11 +787,13 @@ class Shell:
         Prints the available methods and their documentation, or the
         documentation of the given command.
         """
+        # A single state of the commands, whatever the providers do meanwhile
+        commands = self._commands
         if command:
             # Single command mode
-            if command in self._commands and self.__can_run_any(session, command):
+            if command in commands and self.__can_run_any(session, commands[command]):
                 # Argument is a name space
-                self.__print_namespace_help(session, command)
+                self.__print_namespace_help(session, command, commands[command])
                 was_namespace = True
             else:
                 was_namespace = False
@@ -792,7 +804,8 @@ class Shell:
                 possibilities = [
                     (namespace, cmd_name)
                     for namespace, cmd_name in self.get_ns_commands(command)
-                    if self._can_run(session, self._commands[namespace][cmd_name])
+                    if cmd_name in commands.get(namespace, {})
+                    and self._can_run(session, commands[namespace][cmd_name])
                 ]
                 if not possibilities:
                     raise ValueError(f"Unknown command {command}")
@@ -809,13 +822,13 @@ class Shell:
                     session.write_line("\n\n")
 
                 for namespace, cmd_name in possibilities:
-                    self.__print_namespace_help(session, namespace, cmd_name)
+                    self.__print_namespace_help(session, namespace, commands[namespace], cmd_name)
         else:
             # Get all name spaces with a command the session can run
             namespaces = sorted(
                 namespace
-                for namespace in self._commands
-                if namespace != DEFAULT_NAMESPACE and self.__can_run_any(session, namespace)
+                for namespace in commands
+                if namespace != DEFAULT_NAMESPACE and self.__can_run_any(session, commands[namespace])
             )
             namespaces.insert(0, DEFAULT_NAMESPACE)
 
@@ -826,7 +839,7 @@ class Shell:
                     session.write_line("\n\n")
 
                 # Print the help of all commands
-                self.__print_namespace_help(session, namespace)
+                self.__print_namespace_help(session, namespace, commands.get(namespace, {}))
                 first_ns = False
 
         return None
