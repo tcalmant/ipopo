@@ -42,6 +42,7 @@ import base64
 import hashlib
 import hmac
 import re
+from collections.abc import Iterable
 from enum import Enum
 from typing import assert_never
 
@@ -59,6 +60,7 @@ __docformat__ = "restructuredtext en"
 
 __all__ = [
     "DUMMY_PASSWORD",
+    "MAX_PASSWORD_LENGTH",
     "MAX_ROUNDS",
     "WEAK_SCHEMES",
     "Scheme",
@@ -66,6 +68,7 @@ __all__ = [
     "apr1",
     "classify",
     "dummy_hash",
+    "dummy_like",
     "sha_crypt",
     "verify",
 ]
@@ -108,6 +111,14 @@ The format allows up to 999999999, which a password file can turn into a self-in
 denial of service: one login would burn minutes of CPU.
 """
 
+MAX_PASSWORD_LENGTH = 511
+"""
+Longest accepted candidate password, in UTF-8 bytes.
+
+The cost of SHA-crypt grows with the password length, and the candidate comes from an
+unauthenticated caller: a longer one is refused before any hashing.
+"""
+
 # Alphabet of the crypt base64 variant, in its own order: neither RFC 4648 nor the
 # Apache one uses this
 _ITOA64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -117,6 +128,25 @@ _DES_CRYPT = re.compile(rf"^[{re.escape(_ITOA64)}]{{13}}$")
 
 # Matches the optional "rounds=" parameter of a SHA-crypt salt
 _ROUNDS = re.compile(r"^rounds=(\d+)$")
+
+# Matches a complete bcrypt hash: cost, then 22 characters of salt and 31 of checksum
+_BCRYPT = re.compile(r"\$2[aby]\$(\d{2})\$[./A-Za-z0-9]{53}", re.ASCII)
+
+# Bytes of the password the bcrypt algorithm reads
+_BCRYPT_MAX_BYTES = 72
+
+# SHA-crypt rounds when the hash doesn't say
+_DEFAULT_ROUNDS = 5000
+
+# Salt of the dummy hashes
+_DUMMY_SALT = "pelix.dummy.slt"
+
+# Highest cost of a bcrypt dummy: each unit doubles the time of the hash computed at
+# reload, and cost 31 takes hours
+_MAX_DUMMY_BCRYPT_COST = 14
+
+# Schemes by increasing usual cost, to pick the dummy hash of a file
+_COST_ORDER = (Scheme.PLAINTEXT, Scheme.SHA1, Scheme.APR1, Scheme.SHA256, Scheme.SHA512, Scheme.BCRYPT)
 
 # SHA-crypt parameters, per digest
 _SHA_CRYPT = {
@@ -235,6 +265,8 @@ def verify(password: str, stored: str) -> bool:
     :raise UnsupportedHash: The format cannot be verified by this build
     """
     scheme = classify(stored)
+    if len(password.encode("utf-8")) > MAX_PASSWORD_LENGTH:
+        return False
 
     match scheme:
         case Scheme.BCRYPT:
@@ -243,21 +275,28 @@ def verify(password: str, stored: str) -> bool:
                 # is unreachable through it. It is also what says the attribute below exists
                 raise UnsupportedHash("bcrypt is not installed")
 
-            return bcrypt.checkpw(password.encode("utf-8"), stored.encode("utf-8"))
+            # The algorithm reads 72 bytes at most, and so does Apache: bcrypt 5 refuses
+            # a longer password instead of truncating it, as older versions did
+            candidate = password.encode("utf-8")[:_BCRYPT_MAX_BYTES]
+            try:
+                return bcrypt.checkpw(candidate, stored.encode("utf-8"))
+            except ValueError:
+                # Malformed stored hash
+                return False
 
         case Scheme.PLAINTEXT:
-            return hmac.compare_digest(password, stored)
+            return _equals(password, stored)
 
         case Scheme.SHA1:
             digest = base64.b64encode(hashlib.sha1(password.encode("utf-8")).digest()).decode("ascii")
-            return hmac.compare_digest(f"{{SHA}}{digest}", stored)
+            return _equals(f"{{SHA}}{digest}", stored)
 
         case Scheme.APR1:
             salt = stored[len("$apr1$") :].split("$", 1)[0]
-            return hmac.compare_digest(apr1(password, salt), stored)
+            return _equals(apr1(password, salt), stored)
 
         case Scheme.SHA256 | Scheme.SHA512:
-            return hmac.compare_digest(sha_crypt(password, stored, scheme), stored)
+            return _equals(sha_crypt(password, stored, scheme), stored)
 
         case _:
             # The type checker reports a scheme added to the enumeration but not here
@@ -276,6 +315,99 @@ def dummy_hash(scheme: Scheme) -> str:
     :return: A stored hash of that scheme
     """
     return _DUMMY_HASHES[scheme]
+
+
+def dummy_like(hashes: Iterable[str]) -> str:
+    """
+    Returns a hash over the dummy password costing what the most expensive of the given
+    hashes costs: same scheme, same rounds or cost factor.
+
+    The schemes are ranked by their usual cost, bcrypt first, then by their work factor.
+    The cost of a bcrypt dummy is capped at 14, as it is computed at each reload.
+
+    :param hashes: The stored hashes of a file
+    :return: A stored hash, the SHA-512 dummy if none of the hashes can be verified
+    """
+    best: tuple[int, int] | None = None
+    best_scheme = Scheme.SHA512
+    for stored in hashes:
+        try:
+            scheme = classify(stored)
+        except UnsupportedHash:
+            continue
+
+        factor = _work_factor(stored, scheme)
+        if factor is None:
+            # Refused at verification, so it costs nothing
+            continue
+
+        rank = (_COST_ORDER.index(scheme), factor)
+        if best is None or rank > best:
+            best, best_scheme = rank, scheme
+
+    if best is None:
+        return _DUMMY_HASHES[Scheme.SHA512]
+
+    factor = best[1]
+    match best_scheme:
+        case Scheme.BCRYPT if bcrypt is not None:
+            salt = bcrypt.gensalt(min(factor, _MAX_DUMMY_BCRYPT_COST))
+            return bcrypt.hashpw(DUMMY_PASSWORD.encode("utf-8"), salt).decode("ascii")
+
+        case Scheme.SHA256 | Scheme.SHA512 if factor != _DEFAULT_ROUNDS:
+            prefix = "$5$" if best_scheme == Scheme.SHA256 else "$6$"
+            return sha_crypt(DUMMY_PASSWORD, f"{prefix}rounds={factor}${_DUMMY_SALT}$", best_scheme)
+
+        case _:
+            return _DUMMY_HASHES[best_scheme]
+
+
+# ------------------------------------------------------------------------------
+
+
+def _equals(computed: str, stored: str) -> bool:
+    """
+    Compares two hashes in constant time.
+
+    :func:`hmac.compare_digest` refuses a ``str`` holding a non-ASCII character, which
+    a plaintext entry or a malformed salt can hold: bytes are compared instead.
+
+    :param computed: The hash computed over the candidate password
+    :param stored: The hash as it appears in the file
+    :return: True if both are equal
+    """
+    return hmac.compare_digest(computed.encode("utf-8"), stored.encode("utf-8"))
+
+
+def _work_factor(stored: str, scheme: Scheme) -> int | None:
+    """
+    Reads the work factor of a stored hash: SHA-crypt rounds or bcrypt cost.
+
+    :param stored: The hash as it appears in the file
+    :param scheme: Its scheme
+    :return: The work factor, 0 for schemes without one, None if verifying it is refused
+    """
+    match scheme:
+        case Scheme.SHA256 | Scheme.SHA512:
+            match = _ROUNDS.match(stored[3:].split("$", 1)[0])
+            if match is None:
+                return _DEFAULT_ROUNDS
+
+            rounds = int(match.group(1))
+            return max(rounds, 1000) if rounds <= MAX_ROUNDS else None
+
+        case Scheme.BCRYPT:
+            # A malformed entry is refused at once by bcrypt: it must not set the cost
+            match = _BCRYPT.fullmatch(stored)
+            if match is None:
+                return None
+
+            # The range bcrypt accepts
+            cost = int(match.group(1))
+            return cost if 4 <= cost <= 31 else None
+
+        case _:
+            return 0
 
 
 # ------------------------------------------------------------------------------
@@ -384,7 +516,7 @@ def sha_crypt(password: str, stored: str, scheme: Scheme) -> str:
     prefix = "$5$" if scheme == Scheme.SHA256 else "$6$"
 
     fields = stored[len(prefix) :].split("$")
-    rounds = 5000
+    rounds = _DEFAULT_ROUNDS
     explicit_rounds = False
     match = _ROUNDS.match(fields[0]) if fields else None
     if match is not None:
@@ -421,7 +553,12 @@ def sha_crypt(password: str, stored: str, scheme: Scheme) -> str:
     result = context.digest()
 
     # Sequences P and S: the password and the salt, stretched to their own lengths
-    digest_p = digest_factory(raw_password * len(raw_password)).digest()
+    # Fed piecewise: the repeated password would take the square of its length in memory
+    context_p = digest_factory()
+    for _ in range(len(raw_password)):
+        context_p.update(raw_password)
+
+    digest_p = context_p.digest()
     sequence_p = (digest_p * (len(raw_password) // size + 1))[: len(raw_password)]
 
     digest_s = digest_factory(raw_salt * (16 + result[0])).digest()

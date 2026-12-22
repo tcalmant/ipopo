@@ -247,9 +247,8 @@ class HtpasswdStore(Authenticator, MembershipProvider, services.FileInstallListe
         self._users: dict[str, str] = {}
         # user name -> group names
         self._groups_of: dict[str, set[str]] = {}
-        # Scheme of the hash an unknown user is checked against, so that it costs what a
-        # known one costs
-        self._dummy_scheme: _crypt.Scheme = _crypt.Scheme.SHA512
+        # Hash an unknown user is checked against, so that it costs what a known one costs
+        self._dummy_hash: str = _crypt.dummy_hash(_crypt.Scheme.SHA512)
 
     @Validate
     def _validate(self, _: "BundleContext") -> None:
@@ -294,7 +293,9 @@ class HtpasswdStore(Authenticator, MembershipProvider, services.FileInstallListe
             users, skipped = parse_htpasswd(lines, self._users_path, self._allow_plaintext)
             if users:
                 self._users = users
-                self._dummy_scheme = self.__pick_dummy_scheme(users)
+                # The most expensive entry, so that the fake check is not visibly
+                # cheaper than a real one
+                self._dummy_hash = _crypt.dummy_like(users.values())
                 _logger.info(
                     "Loaded %d users from %s, skipped %d unsupported entries",
                     len(users),
@@ -312,32 +313,6 @@ class HtpasswdStore(Authenticator, MembershipProvider, services.FileInstallListe
                 self._groups_of = parse_htgroup(group_lines, self._groups_path)
                 _logger.info("Loaded the groups of %d users from %s", len(self._groups_of), self._groups_path)
 
-    @staticmethod
-    def __pick_dummy_scheme(users: dict[str, str]) -> _crypt.Scheme:
-        """
-        Picks the scheme an unknown user is checked against: the most expensive one the
-        file actually uses, so that the fake check is not visibly cheaper than a real
-        one.
-
-        :param users: The loaded users
-        :return: The scheme, as a :class:`_crypt.Scheme` member
-        """
-        seen: set[_crypt.Scheme] = set()
-        for stored in users.values():
-            with contextlib.suppress(_crypt.UnsupportedHash):
-                seen.add(_crypt.classify(stored))
-
-        for scheme in (
-            _crypt.Scheme.SHA512,
-            _crypt.Scheme.SHA256,
-            _crypt.Scheme.APR1,
-            _crypt.Scheme.SHA1,
-        ):
-            if scheme in seen:
-                return scheme
-
-        return _crypt.Scheme.SHA512
-
     # ------------------------------------------------------------------------
 
     def authenticate(self, credentials: Credentials) -> Subject | None:
@@ -353,7 +328,7 @@ class HtpasswdStore(Authenticator, MembershipProvider, services.FileInstallListe
             # An unknown user must not answer instantly while a known one burns
             # thousands of rounds: the difference alone enumerates the file
             with contextlib.suppress(_crypt.UnsupportedHash):
-                _crypt.verify(credentials.password, _crypt.dummy_hash(self._dummy_scheme))
+                _crypt.verify(credentials.password, self._dummy_hash)
 
             # Abstain rather than fail: this store has never heard of that name, and
             # raising would stop the loop and make every lower-ranked store unreachable
