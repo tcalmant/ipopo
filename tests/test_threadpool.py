@@ -9,9 +9,11 @@ Cached thread pool tests
 # ------------------------------------------------------------------------------
 
 import contextvars
+import queue
 import threading
 import time
 import unittest
+import unittest.mock
 from typing import Any, TypeVar
 
 from pelix import threadpool
@@ -514,6 +516,100 @@ class ThreadPoolTest(unittest.TestCase):
 
         # Really join
         self.pool.join()
+
+    def testPendingCount(self) -> None:
+        """
+        Checks that the count of pending tasks returns to zero, whether the
+        tasks were queued before the start or dropped by clear()
+        """
+        for clear in (False, True):
+            with self.subTest(clear=clear):
+                self.pool = threadpool.ThreadPool(2)
+                for _ in range(3):
+                    self.pool.enqueue(_slow_call, 0, None)
+                if clear:
+                    self.pool.clear()
+                self.pool.start()
+                self.pool.join()
+                time.sleep(0.1)
+                self.assertEqual(self.pool._ThreadPool__nb_pending_task, 0)  # type: ignore
+                self.pool.stop()
+
+    def testFullQueueWaitsForRoom(self) -> None:
+        """
+        Checks that enqueueing in a full queue returns once a worker frees room,
+        not after the whole timeout
+        """
+        self.pool = threadpool.ThreadPool(1, queue_size=1, timeout=3)
+        self.pool.start()
+
+        # One task running, one waiting: the queue is full
+        self.pool.enqueue(_slow_call, 0.4, None)
+        time.sleep(0.1)
+        self.pool.enqueue(_slow_call, 0.4, None)
+
+        start = time.monotonic()
+        self.pool.enqueue(_slow_call, 0, None)
+        self.assertLess(time.monotonic() - start, 2)
+        self.pool.join()
+
+    def testFailedPutUncounted(self) -> None:
+        """
+        Checks that a task which could not be queued (full queue, interrupted
+        wait) is not counted as pending
+        """
+        for error in (queue.Full, KeyboardInterrupt):
+            with self.subTest(error=error.__name__):
+                self.pool = threadpool.ThreadPool(1)
+                with unittest.mock.patch.object(self.pool._queue, "put", side_effect=error):
+                    self.assertRaises(error, self.pool.enqueue, _slow_call, 0, None)
+                self.assertEqual(self.pool._ThreadPool__nb_pending_task, 0)  # type: ignore
+
+    def testOffer(self) -> None:
+        """
+        Checks that offer() queues while the queue has room, and returns None
+        at once when it is full, without counting the refused task
+        """
+        self.pool = threadpool.ThreadPool(1, queue_size=1, timeout=3)
+        self.pool.start()
+        event = EventData[Any]()
+
+        # One task running, one waiting: the queue is full
+        running = self.pool.offer(_slow_call, 10, None, event)
+        self.assertIsNotNone(running)
+        time.sleep(0.1)
+        waiting = self.pool.offer(_slow_call, 0, 42)
+        self.assertIsNotNone(waiting)
+        self.assertEqual(self.pool.backlog, 1)
+
+        start = time.monotonic()
+        self.assertIsNone(self.pool.offer(_slow_call, 0, None))
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(self.pool.backlog, 1)
+
+        event.set()
+        self.assertEqual(waiting.result(2), 42)  # type: ignore
+        self.pool.join()
+        self.assertEqual(self.pool.backlog, 0)
+        self.assertRaises(ValueError, self.pool.offer, "not callable")
+
+    def testCountedTaskKeepsWorker(self) -> None:
+        """
+        Checks that a task counted but not yet in the queue keeps the idle
+        worker which will run it
+        """
+        self.pool = threadpool.ThreadPool(1, min_threads=0, timeout=0.1)
+        self.pool.start()
+        put = self.pool._queue.put
+
+        def late_put(*args: Any, **kwargs: Any) -> None:
+            # The new worker finds the queue empty before the task is put
+            time.sleep(0.3)
+            put(*args, **kwargs)
+
+        with unittest.mock.patch.object(self.pool._queue, "put", side_effect=late_put):
+            future = self.pool.enqueue(_slow_call, 0, 42)
+        self.assertEqual(future.result(2), 42)
 
     def testMaxThread(self) -> None:
         """

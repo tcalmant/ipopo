@@ -13,6 +13,8 @@ import logging
 import pathlib
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 import urllib.parse
 from email.message import Message
@@ -703,6 +705,39 @@ class AsyncAuthTest(_AuthServerTests, unittest.TestCase):
     http_bundle = "pelix.http.basic_async"
     http_factory = http.FACTORY_HTTP_ASYNC
     async_servlet = True
+
+    def test_busy_executor(self) -> None:
+        """
+        Passwords are still checked while the synchronous servlets take all the
+        threads of the executor
+        """
+        self.start_server(properties={http.HTTP_EXECUTOR_SIZE: 1})
+        release = threading.Event()
+
+        class Blocking:
+            def do_GET(
+                self, request: http.AbstractHTTPServletRequest, response: http.AbstractHTTPServletResponse
+            ) -> None:
+                release.wait(10)
+                response.send_content(200, "released", "text/plain")
+
+        self.framework.get_bundle_context().register_service(
+            http.HTTP_SERVLET, Blocking(), {http.HTTP_SERVLET_PATH: "/block"}
+        )
+        blocked = threading.Thread(target=self.request, args=("GET", "/block"))
+        blocked.start()
+        # Cleanups run in reverse order: release the servlet before waiting for it
+        self.addCleanup(blocked.join)
+        self.addCleanup(release.set)
+        time.sleep(0.5)
+
+        conn = httplib.HTTPConnection(DEFAULT_HOST, self.port, timeout=3)
+        try:
+            conn.request("GET", "/test", headers=basic("alice", "abc"))
+            response = conn.getresponse()
+            self.assertEqual((response.status, response.read()), (200, b"alice|basic|http"))
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

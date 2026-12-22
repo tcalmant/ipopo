@@ -40,7 +40,8 @@ pelix.http.max_body_size        1048576   Maximum size, in bytes, of the body of
                                           request. A request with a bigger body is
                                           answered with a 413 error code. A value
                                           lesser than or equal to 0 removes the
-                                          limit
+                                          limit, an invalid one gives the default
+                                          (the previous limit in an update)
 pelix.http.socket_timeout       60        Timeout, in seconds, of the sockets
                                           handling the requests. A client which
                                           takes longer to send its request gets a
@@ -141,10 +142,14 @@ Steps to migrate from 3.2:
 ``pelix.http.socket_timeout`` and the ``pelix.http.auth.*`` properties apply to
 the running server when the component is reconfigured, for example by
 :ref:`ipopo_configadmin` with the default ``reconfigure`` update policy: the
-next requests use them, without restarting the server. The address, the port,
+next requests use them, without restarting the server. An invalid host or proxy
+list or body size in such an update keeps the previous one, with a warning: the
+other properties of the update still apply. The address, the port,
 the TLS and the session properties are only read when the server starts: the
 running server keeps its previous values, with a warning, unless the
-configuration uses the ``restart`` update policy.
+configuration uses the ``restart`` update policy. The warning is given once per
+new value, and the properties of the component show the values in use, not the
+configured ones.
 
 Here is an HTTP service managed by ConfigurationAdmin (with the
 ``pelix.services.configadmin`` and ``pelix.ipopo.configadmin`` bundles), whose
@@ -378,6 +383,9 @@ component is validated.
 Property                        Default    Description
 =============================== ========== ======================================
 pelix.http.path                 (none)     Path of the servlet
+pelix.http.path.async           (none)     Path of the servlet as an asynchronous
+                                           servlet only: the synchronous HTTP
+                                           service ignores it
 pelix.http.static.root          (none)     Folder to serve. The component is not
                                            valid without it
 pelix.http.static.index         index.html File served for a request on a folder.
@@ -406,18 +414,21 @@ pelix.http.static.precompressed (none)     Content codings of the precompressed
 =============================== ========== ======================================
 
 Only the regular files inside the folder are served: a path with a hidden
-segment (starting with a dot) or a folder without its index file is answered
-with a 404 error code, and folders are never listed. A request on a folder
-without its trailing slash is redirected to it, so that the relative links of
-its index file work.
+segment (starting with a dot), a FIFO or a device (never opened) or a folder
+without its index file is answered with a 404 error code, and folders are never
+listed. A request on a folder without its trailing slash is redirected to it,
+so that the relative links of its index file work, unless there is no index
+file: it is then answered as a missing file.
 
 By default, a path holding a symbolic link (or a Windows junction) is answered
 with a 404 error code, wherever the link is in the path. When links are
 followed, their target must still be inside the folder, unless
 ``pelix.http.static.links_outside`` is set, and must not hold a hidden segment.
-On POSIX systems, each segment of the path is opened relatively to its parent,
-so a link can't be swapped in while the path is checked. Windows can't do
-that: the path is checked before and after the file is opened.
+On POSIX systems, each segment of the path (once resolved, when links are
+followed) is opened relatively to its parent without following a link, so a
+link can't be swapped in while the path is checked. Windows can't do that: the
+path is checked before and after the file is opened, which doesn't see a link
+swapped in and out meanwhile.
 
 The MIME type and the content encoding come from the extension of the file,
 with the table of the :mod:`mimetypes` module of Python (not the files of the
@@ -438,7 +449,22 @@ variants is never served stale. The answers then carry a
 ``Vary: Accept-Encoding`` header, and each variant has its own entity tag.
 The servlet never compresses a file itself.
 
-Files are sent by blocks, as they are stored. The responses carry a strong
+The component is both a synchronous and an asynchronous servlet, so
+``pelix.http.path`` is enough on both HTTP services. On the asynchronous one,
+it opens the file in the event loop, then lets the loop send it with the
+``sendfile`` system call
+(:meth:`~pelix.http.AbstractAsyncHTTPServletResponse.send_file`), without
+copying it and without holding a thread of the service. On the synchronous one,
+the file is sent the same way from the thread of the request
+(:meth:`~pelix.http.AbstractHTTPServletResponse.send_file`). Both fall back to
+blocks copied by Python when ``sendfile`` can't be used, as over TLS.
+
+.. warning:: Opening the files in the event loop stalls the whole asynchronous
+   HTTP service while a file system is slow to open them: every request and
+   WebSocket waits for a network mount which hangs. Serve such a folder from
+   the basic HTTP service, or copy it on a local disk.
+
+The responses carry a strong
 ``ETag``, built from the modification time in nanoseconds and the size of the
 file, and the ``Last-Modified`` header. The conditional headers
 ``If-Match``, ``If-None-Match``, ``If-Modified-Since`` and
@@ -614,7 +640,8 @@ the requests it will be given, with the following entries:
   request handled by this servlet. It overrides the property of the same name
   of the HTTP service, in both directions: a servlet can accept bodies bigger
   than the other ones, which is useful to carry RPC payloads, or restrict
-  itself to smaller ones. A value lesser than or equal to 0 removes the limit.
+  itself to smaller ones. A value lesser than or equal to 0 removes the limit,
+  an invalid one gives the limit of the HTTP service.
 * ``pelix.http.cors.origins`` and the other ``pelix.http.cors.*`` entries: the
   CORS policy of the servlet, which replaces the one of the CORS handler
   service (see :ref:`http_cors`).

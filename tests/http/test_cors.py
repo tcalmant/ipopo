@@ -767,8 +767,14 @@ class _CorsServerTests:
         self.assertEqual(self.request(headers={"Origin": OTHER_ORIGIN})[0], 200)
 
         # The server keeps its port, and the component says so
-        with self.assertLogs(SERVER_NAME, "WARNING"):
-            self.ipopo.reconfigure(SERVER_NAME, {http.HTTP_SERVICE_PORT: port + 1})
+        for properties in (
+            {http.HTTP_SERVICE_PORT: port + 1},
+            {http.HTTPS_CERT_FILE: "cert.pem", http.HTTP_USES_SSL: True},
+            # The keys of the registered servlets depend on it
+            {http.HTTP_CASE_SENSITIVE_PATHS: "false"},
+        ):
+            with self.subTest(properties=properties), self.assertLogs(SERVER_NAME, "WARNING"):
+                self.ipopo.reconfigure(SERVER_NAME, properties)
         details = self.ipopo.get_instance_details(SERVER_NAME)
         self.assertEqual(str(details["properties"][http.HTTP_SERVICE_PORT]), str(port))
         self.assertEqual(self.request()[0], 200)

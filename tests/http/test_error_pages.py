@@ -10,9 +10,14 @@ the service has been explicitly configured to do so.
 """
 
 import importlib.util
+import io
 import logging
 import re
+import socket
+import struct
+import time
 import unittest
+import unittest.mock
 from typing import Any
 
 from pelix import http
@@ -47,6 +52,41 @@ class RaisingServlet:
         Always fails
         """
         raise ValueError(f"Error while handling token {SECRET}")
+
+
+class StreamingServlet:
+    """
+    Servlet streaming a body until the client goes away
+    """
+
+    def do_GET(self, request: Any, response: Any) -> None:
+        response.set_response(200)
+        response.set_header("Content-Length", 1 << 40)
+        response.end_headers()
+        block = bytes(65536)
+        while True:
+            response.write(block)
+
+
+class WriteTimeoutServlet:
+    """
+    Servlet whose write times out, as when its client stops reading
+    """
+
+    def do_GET(self, request: Any, response: Any) -> None:
+        response.set_response(200)
+        response.end_headers()
+        with unittest.mock.patch.object(response.get_wfile(), "write", side_effect=TimeoutError("timed out")):
+            response.write(b"data")
+
+
+class BackendServlet:
+    """
+    Servlet failing to reach a backend
+    """
+
+    def do_GET(self, request: Any, response: Any) -> None:
+        raise ConnectionRefusedError("Backend down")
 
 
 class CustomErrorHandler:
@@ -180,6 +220,48 @@ class ErrorPageContentTest(unittest.TestCase):
         self.assertIn("Traceback", logged, "The stack trace is not logged")
         self.assertIn(SECRET, logged, "The error message is not logged")
 
+    def test_client_gone(self) -> None:
+        """
+        A client going away is logged with a single debug line, without a
+        traceback, while a servlet failing to reach a backend gets an error page
+        """
+        port = self.start_server()
+        context = self.framework.get_bundle_context()
+        context.register_service(http.HTTP_SERVLET, StreamingServlet(), {http.HTTP_SERVLET_PATH: "/stream"})
+        context.register_service(http.HTTP_SERVLET, BackendServlet(), {http.HTTP_SERVLET_PATH: "/backend"})
+        context.register_service(
+            http.HTTP_SERVLET, WriteTimeoutServlet(), {http.HTTP_SERVLET_PATH: "/timeout"}
+        )
+
+        with (
+            unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            self.assertLogs(INSTANCE_NAME, logging.DEBUG) as log_context,
+        ):
+            with socket.create_connection((DEFAULT_HOST, port)) as client:
+                client.sendall(f"GET /stream HTTP/1.0\r\nHost: {DEFAULT_HOST}\r\n\r\n".encode())
+                client.recv(65536)
+                # Reset the connection while the servlet writes
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+            # A write timing out: no "request timeout" page appended to the body
+            with socket.create_connection((DEFAULT_HOST, port), timeout=5) as client:
+                client.sendall(f"GET /timeout HTTP/1.0\r\nHost: {DEFAULT_HOST}\r\n\r\n".encode())
+                received = b""
+                while data := client.recv(65536):
+                    received += data
+            self.assertNotIn(b"408", received)
+
+            deadline = time.monotonic() + 5
+            while sum("went away" in line for line in log_context.output) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+        self.assertIn("went away", "\n".join(log_context.output))
+        self.assertEqual([record for record in log_context.records if record.levelno > logging.DEBUG], [])
+        self.assertEqual(stderr.getvalue(), "")
+
+        with self.assertLogs(INSTANCE_NAME, logging.ERROR):
+            self.assertEqual(get_http_page(port, uri="/backend")[0], 500)
+
     def test_not_found_page(self) -> None:
         """
         The 404 page must still be sent, and must escape the request path
@@ -265,6 +347,7 @@ class MakeExceptionPageTest(unittest.TestCase):
         for name, service in self.get_services():
             with self.subTest(service=name):
                 service._debug_errors = True
+                service._normalize_live_configuration()
                 page = service.make_exception_page("/path", f"Traceback: {SECRET}")
                 self.assertIn(SECRET, page)
 
@@ -290,6 +373,7 @@ class MakeExceptionPageTest(unittest.TestCase):
                 self.assertNotIn("<script>", page)
 
                 service._debug_errors = True
+                service._normalize_live_configuration()
                 page = service.make_not_found_page("/path")
                 self.assertIn("/secret/servlet", page)
                 service._debug_errors = False
@@ -319,6 +403,7 @@ class MakeExceptionPageTest(unittest.TestCase):
                 handler = CustomErrorHandler()
                 service._error_handler = handler
                 service._debug_errors = True
+                service._normalize_live_configuration()
 
                 page = service.make_exception_page("/path", f"Traceback: {SECRET}")
                 assert handler.stack is not None

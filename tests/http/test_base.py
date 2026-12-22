@@ -282,11 +282,47 @@ class HostTest(unittest.TestCase):
                     service._normalize_configuration()
                 self.assertEqual(service._allowed_hosts, expected)
 
+    def test_raw_update_not_seen(self) -> None:
+        """
+        iPOPO writes an updated property in its raw field before the component
+        normalizes it: the requests keep reading the last normalized values
+        """
+        service = HttpServiceImpl()
+        service._session_enabled = True
+        service._normalize_configuration()
+
+        def sessions() -> tuple[str, str]:
+            context = service.open_sessions(Message(), False)
+            assert context is not None
+            return context._name, context._same_site
+
+        for field, getter, raw in (
+            ("_max_body_size", service.get_max_body_size, "not a size"),
+            ("_socket_timeout", service.get_socket_timeout, "not a timeout"),
+            ("_debug_errors", lambda: "secret" in service.make_exception_page("/path", "secret"), "false"),
+            ("_uses_ssl", service.is_https, True),
+            ("_case_sensitive_paths", lambda: service._servlet_key("/A"), False),
+            ("_session_cookie", sessions, "other"),
+            ("_session_same_site", sessions, "Strict"),
+        ):
+            with self.subTest(field=field):
+                before = getter()
+                setattr(service, field, raw)
+                self.assertEqual(getter(), before)
+
+        # A boolean from the shell, once normalized
+        service._debug_errors = "false"  # type: ignore[assignment]
+        service._normalize_live_configuration()
+        self.assertNotIn("secret", service.make_exception_page("/path", "secret"))
+
     def test_socket_timeout(self) -> None:
         for value, expected in (
             (None, None),
             ("abc", 60.0),
             ([1], 60.0),
+            (10**400, 60.0),
+            (float("nan"), 60.0),
+            (float("inf"), 60.0),
             ("2.5", 2.5),
             (0, None),
             (-1, None),
@@ -301,6 +337,84 @@ class HostTest(unittest.TestCase):
                 else:
                     service._normalize_configuration()
                 self.assertEqual(service.get_socket_timeout(), expected)
+
+    def test_max_body_size(self) -> None:
+        default = 1024 * 1024
+        for value, expected in (
+            (None, None),
+            ("1Mo", default),
+            ("1e6", default),
+            ([1], default),
+            (float("inf"), default),
+            ("2048", 2048),
+            (0, None),
+            (-1, None),
+        ):
+            with self.subTest(value=value):
+                service = HttpServiceImpl()
+                service._max_body_size = value  # type: ignore[assignment]
+                if expected == default:
+                    # An invalid value must not remove the limit
+                    with self.assertLogs("pelix.http._base", "WARNING"):
+                        service._normalize_configuration()
+                else:
+                    service._normalize_configuration()
+                self.assertEqual(service.get_max_body_size(), expected)
+
+                # Nor the one of a servlet: the limit of the service applies
+                service._max_body_size = 100
+                service._normalize_live_configuration()
+                parameters = {http.HTTP_MAX_BODY_SIZE: value}
+                if expected == default:
+                    with self.assertLogs("pelix.http._base", "WARNING"):
+                        self.assertEqual(service.resolve_max_body_size(parameters), 100)
+                else:
+                    self.assertEqual(service.resolve_max_body_size(parameters), expected)
+
+    def test_invalid_live_update(self) -> None:
+        """
+        An invalid value updated while the server runs keeps the previous one,
+        and doesn't stop the other properties, nor the next updates, to apply
+        """
+        for field, name, value in (
+            ("_proxy_trusted", http.HTTP_PROXY_TRUSTED, "10.0.0.1, proxy.local"),
+            ("_allowed_hosts", http.HTTP_ALLOWED_HOSTS, 5),
+        ):
+            with self.subTest(name=name):
+                service = HttpServiceImpl()
+                service._proxy_trusted = "10.0.0.1"
+                service._normalize_configuration()
+                previous = getattr(service._live, field[1:])
+
+                setattr(service, field, value)
+                service._debug_errors = True
+                with self.assertLogs("pelix.http._base", "WARNING"):
+                    service._modified({name: value, http.HTTP_DEBUG_ERRORS: True}, {})
+                self.assertEqual(getattr(service._live, field[1:]), previous)
+                self.assertTrue(service._live.debug_errors)
+
+                service._auth_required = True  # type: ignore[assignment]
+                service._max_body_size = 10
+                service._modified({http.HTTP_AUTH_REQUIRED: True, http.HTTP_MAX_BODY_SIZE: 10}, {})
+                self.assertTrue(service._live.auth_required)
+                self.assertEqual(service._live.max_body_size, 10)
+
+                # Still refused when the service starts
+                setattr(service, field, value)
+                self.assertRaises((TypeError, ValueError), service._normalize_configuration)
+
+        # A typo must not loosen a stricter running limit: only the start gives the default
+        service = HttpServiceImpl()
+        service._max_body_size = 10
+        service._normalize_configuration()
+        for value in ("1Mo", float("inf")):
+            with self.subTest(name=http.HTTP_MAX_BODY_SIZE, value=value):
+                service._max_body_size = value  # type: ignore[assignment]
+                service._debug_errors = True
+                with self.assertLogs("pelix.http._base", "WARNING"):
+                    service._modified({http.HTTP_MAX_BODY_SIZE: value, http.HTTP_DEBUG_ERRORS: True}, {})
+                self.assertEqual(service._live.max_body_size, 10)
+                self.assertTrue(service._live.debug_errors)
 
 
 class ProxyTest(unittest.TestCase):
@@ -349,7 +463,9 @@ class ProxyTest(unittest.TestCase):
         for trusted, peer, values, uses_ssl, expected in cases:
             with self.subTest(trusted=trusted, peer=peer, headers=values, uses_ssl=uses_ssl):
                 service = types.SimpleNamespace(
-                    _uses_ssl=uses_ssl, _proxy_trusted=normalize_trusted_proxies(trusted)
+                    _live=types.SimpleNamespace(
+                        proxy_trusted=normalize_trusted_proxies(trusted), uses_ssl=uses_ssl
+                    ),
                 )
                 headers = Message()
                 for name, items in values.items():
@@ -841,6 +957,7 @@ class CaseSensitivityTest(unittest.TestCase):
         for name, service in get_services():
             with self.subTest(service=name):
                 service._case_sensitive_paths = False
+                service._normalize_live_configuration()
                 service.register_servlet("/Admin", servlet)
 
                 # Registered folded, reachable in any case

@@ -46,7 +46,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import pelix.remote
 from pelix import http, utilities
@@ -108,6 +108,10 @@ LOOPBACK_HOST_NAMES = ("localhost", "127.0.0.1", "[::1]")
 _RESTART_FIELDS = {
     http.HTTP_SERVICE_ADDRESS: "_address",
     http.HTTP_SERVICE_PORT: "_port",
+    # Derived from the certificate file
+    http.HTTP_USES_SSL: "_uses_ssl",
+    # The keys of the registered servlets depend on it
+    http.HTTP_CASE_SENSITIVE_PATHS: "_case_sensitive_paths",
     http.HTTPS_CERT_FILE: "_cert_file",
     http.HTTPS_KEY_FILE: "_key_file",
     http.HTTPS_KEY_PASSWORD: "_key_password",
@@ -159,13 +163,19 @@ def normalize_max_body_size(value: Any) -> int | None:
     """
     Normalizes the value of a ``pelix.http.max_body_size`` configuration
 
-    :param value: The raw value of the configuration
+    :param value: The raw value of the configuration, None if already
+                  normalized as "no limit"
     :return: A size in bytes, or None if there is no limit
+    :raise ValueError: The value is not a number
     """
+    if value is None:
+        return None
+
     try:
         size = int(value)
-    except (TypeError, ValueError):
-        return None
+    except (TypeError, ValueError, OverflowError) as ex:
+        # Fail closed: a typo must not remove the limit
+        raise ValueError(f"Invalid body size: {value!r}") from ex
 
     # A non-positive value removes the limit
     return size if size > 0 else None
@@ -562,6 +572,29 @@ class RequestChecks:
 # ------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _LiveConfiguration:
+    """
+    Normalized configuration read by each request. iPOPO writes the updated
+    properties one by one in the raw fields before the component normalizes
+    them: requests read this snapshot instead, replaced in one assignment.
+    """
+
+    max_body_size: int | None = 1024 * 1024
+    socket_timeout: float | None = 60.0
+    cors_enforce: bool = True
+    allowed_hosts: Any = None
+    proxy_trusted: Any = None
+    auth_required: bool = False
+    auth_realm: str = auth.DEFAULT_REALM
+    debug_errors: bool = False
+    # Only read when the server starts, but the raw fields still see each update
+    uses_ssl: bool = False
+    case_sensitive_paths: bool = True
+    session_cookie: str = "PELIXSESSIONID"
+    session_same_site: str = "Lax"
+
+
 @Property("_address", http.HTTP_SERVICE_ADDRESS, DEFAULT_BIND_ADDRESS)
 @Property("_port", http.HTTP_SERVICE_PORT, 8080)
 @Property("_debug_errors", http.HTTP_DEBUG_ERRORS, False)
@@ -590,6 +623,9 @@ class AbstractHttpService(http.HTTPService):
     Transport-independent part of the Pelix HTTP service implementations.
     """
 
+    _restart_fields: ClassVar[dict[str, str]] = _RESTART_FIELDS
+    """ Property -> field of the properties of the implementation only read when it starts """
+
     def __init__(self) -> None:
         # Properties
         self._address = DEFAULT_BIND_ADDRESS
@@ -609,6 +645,7 @@ class AbstractHttpService(http.HTTPService):
         self._session_manager: SessionManager | None = None
         self._auth_required: bool = False
         self._auth_realm: str = auth.DEFAULT_REALM
+        self._live = _LiveConfiguration()
         self._uses_ssl = False
         self._extra: dict[str, Any] | None = None
         self._instance_name: str | None = None
@@ -639,6 +676,8 @@ class AbstractHttpService(http.HTTPService):
 
         # Configuration issues already reported, to avoid flooding the logs
         self._auth_warnings: set[str] = set()
+        # Property -> value only applied when the service starts again, already reported
+        self._restart_pending: dict[str, Any] = {}
 
         # Servlet -> ServiceReference
         self._servlets_refs: dict[AnyServlet, ServiceReference[Any]] = {}
@@ -686,6 +725,7 @@ class AbstractHttpService(http.HTTPService):
         """
         # Check if we'll use an SSL connection
         self._uses_ssl = self._cert_file is not None
+        self._case_sensitive_paths = _to_bool(self._case_sensitive_paths)
 
         if not self._address:
             # No address given, use the localhost address
@@ -704,6 +744,9 @@ class AbstractHttpService(http.HTTPService):
         self._loopback_bind = self._address.lower() == "localhost" or (
             address is not None and address.is_loopback
         )
+
+        # The pending values of the previous run are now applied
+        self._restart_pending.clear()
 
         # Normalize the extra properties
         if not isinstance(self._extra, dict):
@@ -742,19 +785,40 @@ class AbstractHttpService(http.HTTPService):
                 self._address,
             )
 
-    def _normalize_live_configuration(self) -> None:
+    def _normalize_live_configuration(self, previous: _LiveConfiguration | None = None) -> None:
         """
         Normalizes the properties applied to each request: limits, header checks
         and authentication. They can change while the server runs.
+
+        :param previous: The configuration of the running server, whose values
+                         replace the invalid ones of an update
+        :raise TypeError: Invalid host or proxy list, at validation
+        :raise ValueError: Invalid host or proxy list, at validation
         """
         # Normalize the resource limits: a non-positive value removes the limit
-        self._max_body_size = normalize_max_body_size(self._max_body_size)
+        try:
+            self._max_body_size = normalize_max_body_size(self._max_body_size)
+        except ValueError:
+            # Fail closed: a typo must not remove nor loosen the running limit
+            if previous is None:
+                self.log(logging.WARNING, "Invalid maximum body size %r: using 1 MiB", self._max_body_size)
+                self._max_body_size = 1024 * 1024
+            else:
+                self.log(
+                    logging.WARNING,
+                    "Invalid %s %r: keeping the previous value",
+                    http.HTTP_MAX_BODY_SIZE,
+                    self._max_body_size,
+                )
+                self._max_body_size = previous.max_body_size
 
         # None: already normalized as "no timeout" by a previous validation
         if self._socket_timeout is not None:
             try:
                 self._socket_timeout = float(self._socket_timeout)
-            except (TypeError, ValueError):
+                if not math.isfinite(self._socket_timeout):
+                    raise ValueError("Not a finite timeout")
+            except (TypeError, ValueError, OverflowError):
                 # Fail closed: an invalid value must not remove the timeout
                 self.log(logging.WARNING, "Invalid socket timeout %r: using 60 seconds", self._socket_timeout)
                 self._socket_timeout = 60.0
@@ -767,13 +831,43 @@ class AbstractHttpService(http.HTTPService):
         if self._allowed_hosts is None and self._loopback_bind:
             # Only a local client can reach a loopback address: another name is DNS rebinding
             self._allowed_hosts = LOOPBACK_HOST_NAMES
-        self._allowed_hosts = normalize_allowed_hosts(self._allowed_hosts)
-        self._proxy_trusted = normalize_trusted_proxies(self._proxy_trusted)
+        for field, name, normalize in (
+            ("_allowed_hosts", http.HTTP_ALLOWED_HOSTS, normalize_allowed_hosts),
+            ("_proxy_trusted", http.HTTP_PROXY_TRUSTED, normalize_trusted_proxies),
+        ):
+            try:
+                setattr(self, field, normalize(getattr(self, field)))
+            except (TypeError, ValueError):
+                if previous is None:
+                    raise
+                # The other properties of the update must still apply
+                self.log(
+                    logging.WARNING, "Invalid %s %r: keeping the previous value", name, getattr(self, field)
+                )
+                setattr(self, field, getattr(previous, field[1:]))
 
         # Normalize the authentication configuration
         self._auth_required = _to_bool(self._auth_required)
         self._auth_realm = str(self._auth_realm or auth.DEFAULT_REALM)
         self._auth_warnings.clear()
+
+        # "false" from the shell must not show the stack traces to the clients
+        self._debug_errors = _to_bool(self._debug_errors)
+
+        self._live = _LiveConfiguration(
+            self._max_body_size,
+            self._socket_timeout,
+            self._cors_enforce,
+            self._allowed_hosts,
+            self._proxy_trusted,
+            self._auth_required,
+            self._auth_realm,
+            self._debug_errors,
+            self._uses_ssl,
+            self._case_sensitive_paths,
+            self._session_cookie,
+            self._session_same_site,
+        )
 
     @Modified
     def _modified(self, properties: dict[str, Any], old_properties: dict[str, Any]) -> None:
@@ -782,13 +876,19 @@ class AbstractHttpService(http.HTTPService):
         running server, except those only read when it starts
         """
         restart = []
-        for name in properties.keys() & _RESTART_FIELDS.keys():
+        for name in properties.keys() & self._restart_fields.keys():
             # Still served with the previous value: the component must not tell otherwise
-            setattr(self, _RESTART_FIELDS[name], old_properties.get(name))
+            setattr(self, self._restart_fields[name], old_properties.get(name))
             # A configuration from the shell gives "8080" for 8080, the text of a secret is a mask
             new, old = properties[name], old_properties.get(name)
             if new != old and (isinstance(new, Secret) or str(new) != str(old)):
-                restart.append(name)
+                # The value written back makes each update of the whole configuration
+                # (ConfigAdmin) give it again: warn once per pending value
+                if name not in self._restart_pending or self._restart_pending[name] != new:
+                    restart.append(name)
+                self._restart_pending[name] = new
+            else:
+                self._restart_pending.pop(name, None)
         if restart:
             self.log(
                 logging.WARNING,
@@ -796,7 +896,7 @@ class AbstractHttpService(http.HTTPService):
                 ", ".join(sorted(restart)),
             )
 
-        self._normalize_live_configuration()
+        self._normalize_live_configuration(self._live)
 
     def get_max_body_size(self) -> int | None:
         """
@@ -805,7 +905,7 @@ class AbstractHttpService(http.HTTPService):
 
         :return: A size in bytes or None
         """
-        return self._max_body_size
+        return self._live.max_body_size
 
     def resolve_max_body_size(self, parameters: dict[str, Any]) -> int | None:
         """
@@ -819,10 +919,21 @@ class AbstractHttpService(http.HTTPService):
         :return: A size in bytes or None
         """
         try:
-            return normalize_max_body_size(parameters[http.HTTP_MAX_BODY_SIZE])
+            value = parameters[http.HTTP_MAX_BODY_SIZE]
         except KeyError:
             # The servlet doesn't override the configuration of the service
-            return self._max_body_size
+            return self._live.max_body_size
+
+        try:
+            return normalize_max_body_size(value)
+        except ValueError:
+            # Fail closed: the limit of the service applies
+            self._warn_once(
+                f"{http.HTTP_MAX_BODY_SIZE}={value!r}",
+                "Invalid maximum body size %r of a servlet: using the one of the service",
+                value,
+            )
+            return self._live.max_body_size
 
     def resolve_cors(
         self,
@@ -890,7 +1001,7 @@ class AbstractHttpService(http.HTTPService):
         :param host: The value of the ``Host`` header, if any
         :return: True if the request must be refused
         """
-        allowed = self._allowed_hosts
+        allowed = self._live.allowed_hosts
         if allowed is None:
             # Not configured: nothing is checked
             return False
@@ -914,8 +1025,8 @@ class AbstractHttpService(http.HTTPService):
         :return: The (host, port) of the client (port 0 if it comes from a header),
                  and True if it used HTTPS
         """
-        secure = self._uses_ssl
-        trusted = self._proxy_trusted or ()
+        secure = self._live.uses_ssl
+        trusted = self._live.proxy_trusted or ()
         address = _parse_ip(peer[0])
         if address is None:
             return peer[:2], secure
@@ -952,9 +1063,10 @@ class AbstractHttpService(http.HTTPService):
         if self._session_manager is None:
             return None
 
-        cookie = http.parse_cookies(headers.get("Cookie")).get(self._session_cookie)
+        live = self._live
+        cookie = http.parse_cookies(headers.get("Cookie")).get(live.session_cookie)
         return SessionContext(
-            self._session_manager, self._session_cookie, cookie, secure, self._session_same_site
+            self._session_manager, live.session_cookie, cookie, secure, live.session_same_site
         )
 
     def is_origin_refused(
@@ -974,7 +1086,7 @@ class AbstractHttpService(http.HTTPService):
         :param secure: True if the client used HTTPS (see :meth:`resolve_client`)
         :return: True if the request must be refused
         """
-        if not self._cors_enforce or not origin:
+        if not self._live.cors_enforce or not origin:
             return False
 
         if decision is not None and (decision.preflight or decision.allowed):
@@ -995,7 +1107,7 @@ class AbstractHttpService(http.HTTPService):
             return _to_bool(routing.parameters[http.HTTP_AUTH_REQUIRED])
         except KeyError:
             # The servlet doesn't override the configuration of the service
-            return self._auth_required
+            return self._live.auth_required
 
     def get_auth_realm(self, routing: "RequestRouting") -> str:
         """
@@ -1004,7 +1116,9 @@ class AbstractHttpService(http.HTTPService):
         :param routing: The result of the routing of the request
         :return: The realm to give in the authentication challenges
         """
-        return str(routing.parameters.get(http.HTTP_AUTH_REALM) or self._auth_realm or auth.DEFAULT_REALM)
+        return str(
+            routing.parameters.get(http.HTTP_AUTH_REALM) or self._live.auth_realm or auth.DEFAULT_REALM
+        )
 
     def _warn_once(self, key: str, message: str, *args: Any) -> None:
         """
@@ -1084,7 +1198,7 @@ class AbstractHttpService(http.HTTPService):
             return auth.AuthDecision(ANONYMOUS, required)
 
         decision = auth.authenticate_request(authenticators, headers, required, source)
-        if decision.subject.authenticated and not self._uses_ssl:
+        if decision.subject.authenticated and not self._live.uses_ssl:
             self._warn_once(
                 "clear-text",
                 "Credentials are received over plain HTTP: they can be read by anyone on the network",
@@ -1127,7 +1241,7 @@ class AbstractHttpService(http.HTTPService):
 
         :return: A timeout in seconds or None
         """
-        return self._socket_timeout
+        return self._live.socket_timeout
 
     def _setup_logger(self) -> logging.Logger:
         """
@@ -1175,7 +1289,7 @@ class AbstractHttpService(http.HTTPService):
 
         :return: True if this server uses SSL
         """
-        return self._uses_ssl
+        return self._live.uses_ssl
 
     # --------------------------------------------------------------------------
     # Servlets registry
@@ -1187,7 +1301,9 @@ class AbstractHttpService(http.HTTPService):
 
         :return: The paths registered by servlets (sorted list)
         """
-        return sorted(self._servlets)
+        # Called by request threads (404 page) while servlets come and go
+        with self._lock:
+            return sorted(self._servlets)
 
     def _servlet_key(self, path: str) -> str:
         """
@@ -1196,7 +1312,7 @@ class AbstractHttpService(http.HTTPService):
         :param path: A servlet or request path
         :return: The path itself, unless the folding of paths has been re-enabled
         """
-        return path if self._case_sensitive_paths else path.lower()
+        return path if self._live.case_sensitive_paths else path.lower()
 
     def get_servlet(self, path: str | None) -> tuple[Any, dict[str, Any], str, http.ServletType] | None:
         """
@@ -1320,7 +1436,7 @@ class AbstractHttpService(http.HTTPService):
             # Add server information in parameters
             parameters[http.PARAM_ADDRESS] = self._address
             parameters[http.PARAM_PORT] = self._port
-            parameters[http.PARAM_HTTPS] = self._uses_ssl
+            parameters[http.PARAM_HTTPS] = self._live.uses_ssl
             parameters[http.PARAM_NAME] = self._instance_name
             parameters[http.PARAM_EXTRA] = self._extra.copy() if self._extra else None
             self._set_extra_parameters(parameters, servlet_type)
@@ -1420,7 +1536,7 @@ class AbstractHttpService(http.HTTPService):
 
         if not page:
             registered = ""
-            if self._debug_errors:
+            if self._live.debug_errors:
                 registered = f"""<h2>Registered paths:</h2>
 {http.make_html_list(self.get_registered_paths())}
 """
@@ -1457,7 +1573,7 @@ class AbstractHttpService(http.HTTPService):
         )
 
         # Only tell the client how to find the error in the logs
-        details = stack if self._debug_errors else f"Error ID: {error_id}"
+        details = stack if self._live.debug_errors else f"Error ID: {error_id}"
 
         page = None
         if self._error_handler is not None:
