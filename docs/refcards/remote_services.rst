@@ -289,6 +289,12 @@ not set                     other hosts                      the caller holds ``
 any other permission        anywhere                         the caller holds that permission
 =========================== ================================ ======================================================
 
+The XML-RPC provider of :doc:`rsa` applies this table, with the
+``endpoint.id`` of the export in place of the endpoint name, and the
+restriction to the members of a ``Protocol`` specification described below.
+The ``pelix.remote.allowed_clients`` and ``pelix.remote.auth.required``
+properties don't apply to it.
+
 A transport is *local* when its HTTP service is bound to a loopback address
 (the default ``127.0.0.1``), or when the MQTT broker is on the local host. A
 grant of ``pelix.remote.call`` without resource covers every exported service.
@@ -376,7 +382,9 @@ default value, a local service of the default ranking always wins over an
 imported one. The import filter applies to the ``objectClass`` (the exported
 specifications) and the other properties of the endpoint, for example
 ``(&(objectClass=sample.*)(endpoint.framework.uuid=...))``. An invalid filter
-refuses every endpoint.
+refuses every endpoint. The filter is checked again when an endpoint is
+updated: an imported endpoint whose new properties don't match it is removed.
+The discoveries import it again on a later update matching the filter.
 
 Signed announcements
 --------------------

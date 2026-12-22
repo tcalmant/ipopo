@@ -590,12 +590,12 @@ class ZeroconfDiscovery(pelix.remote.RemoteServiceExportEndpointListener, _ZeroC
             self.remove_service(zc, type_, name)
             self.add_service(zc, type_, name)
         elif type_ == self._rs_type:
-            # Remote service update
-            try:
-                # Get the stored endpoint UID, kept for the future removal
-                uid = self._imported_endpoints[name]
-            except KeyError:
-                # Unknown service: try to add it
+            # Remote service update: get the stored endpoint UID, kept for the future removal
+            uid = self._imported_endpoints.get(name)
+            if uid is None or not self._registry.contains(uid):
+                # Unknown service, or removed by the import filter on a previous update:
+                # try to add it
+                self._imported_endpoints.pop(name, None)
                 self.add_service(zc, type_, name)
             else:
                 # Get information about the known service

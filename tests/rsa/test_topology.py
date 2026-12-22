@@ -113,6 +113,48 @@ class TopologyManagerTest(unittest.TestCase):
             if export_ref.get_reference() is svc_ref:
                 self.fail("Service not automatically removed")
 
+    def test_import_filter(self):
+        """
+        Only the endpoints matching the import filter of the framework are imported,
+        on ADDED and on MODIFIED
+        """
+        from pelix.rsa.edef import EDEFReader, EDEFWriter
+        from pelix.rsa.endpointdescription import EndpointDescription
+        from pelix.rsa.providers.discovery import EndpointEvent
+        from pelix.rsa.topologymanagers import PROP_IMPORT_FILTER
+        from pelix.rsa.topologymanagers.basic import instantiate_basic_topology_manager
+
+        self.framework.add_property(PROP_IMPORT_FILTER, "(team=blue)")
+        context = self.framework.get_bundle_context()
+        context.install_bundle("pelix.rsa.topologymanagers.basic").start()
+        topology_manager = instantiate_basic_topology_manager(context)
+
+        svc_reg = context.register_service("test.svc", object(), {})
+        export_regs = self.rsa.export_service(
+            svc_reg.get_reference(),
+            {rsa.SERVICE_EXPORTED_INTERFACES: "*", rsa.SERVICE_EXPORTED_CONFIGS: "ecf.xmlrpc.server"},
+        )
+        self.assertIsNone(export_regs[0].get_exception())
+        parsed = EDEFReader().parse(EDEFWriter().to_string([export_regs[0].get_description()]))[0]
+
+        # event, team of the endpoint, imported after the event
+        for event_type, team, imported in (
+            (EndpointEvent.ADDED, "red", False),
+            (EndpointEvent.MODIFIED, "blue", True),
+            (EndpointEvent.MODIFIED, "red", False),
+            (EndpointEvent.ADDED, "blue", True),
+        ):
+            with self.subTest(event_type=event_type, team=team):
+                ed = EndpointDescription(properties={**parsed.get_properties(), "team": team})
+                topology_manager.endpoint_changed(EndpointEvent(event_type, ed), None)
+                self.assertEqual(
+                    imported,
+                    any(
+                        import_ref.get_description().get_id() == ed.get_id()  # type: ignore
+                        for import_ref in self.rsa.get_imported_endpoints()
+                    ),
+                )
+
     def test_endpoint_changed(self):
         """
         Tests the handling of discovery endpoint events (import side)
@@ -150,6 +192,28 @@ class TopologyManagerTest(unittest.TestCase):
 
         # MODIFIED event: the imported endpoint must be updated
         topology_manager.endpoint_changed(EndpointEvent(EndpointEvent.MODIFIED, parsed_endpoint), None)
+
+        # MODIFIED_ENDMATCH event: the endpoint left the scope, its import must be closed
+        topology_manager.endpoint_changed(
+            EndpointEvent(EndpointEvent.MODIFIED_ENDMATCH, parsed_endpoint), None
+        )
+        imported = [
+            import_ref
+            for import_ref in self.rsa.get_imported_endpoints()
+            if import_ref.get_description().get_id() == parsed_endpoint.get_id()  # type: ignore
+        ]
+        self.assertFalse(imported, "Endpoint still imported after MODIFIED_ENDMATCH event")
+
+        # ADDED event, as sent when the endpoint enters the scope again: imported again
+        topology_manager.endpoint_changed(EndpointEvent(EndpointEvent.ADDED, parsed_endpoint), None)
+        self.assertTrue(
+            [
+                import_ref
+                for import_ref in self.rsa.get_imported_endpoints()
+                if import_ref.get_description().get_id() == parsed_endpoint.get_id()  # type: ignore
+            ],
+            "Endpoint not imported again on ADDED event",
+        )
 
         # REMOVED event: the imported endpoint must be closed
         topology_manager.endpoint_changed(EndpointEvent(EndpointEvent.REMOVED, parsed_endpoint), None)

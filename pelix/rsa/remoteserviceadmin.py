@@ -54,9 +54,11 @@ from pelix.ipopo.decorators import (
     RequiresBest,
     Validate,
 )
+from pelix.remote.security import PROP_PERMISSION
 from pelix.rsa import (
     ECF_ENDPOINT_TIMESTAMP,
     ENDPOINT_FRAMEWORK_UUID,
+    ENDPOINT_ID,
     REMOTE_CONFIGS_SUPPORTED,
     SERVICE_EXPORTED_CONFIGS,
     SERVICE_EXPORTED_INTENTS,
@@ -363,7 +365,10 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
         # (if overriding_props set)
         export_props = service_ref.get_properties().copy()
         if overriding_props:
-            export_props.update(overriding_props)
+            # Calls are checked against the permission of the service only: don't announce another one
+            export_props.update(
+                {key: value for key, value in overriding_props.items() if key != PROP_PERMISSION}
+            )
 
         # Force the framework UID, as the one from error_props
         # was generated
@@ -391,7 +396,7 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
                 return []
         except:  # noqa: E722
             error_reg = ExportRegistrationImpl.fromexception(
-                sys.exc_info(), EndpointDescription(service_ref, error_props)
+                sys.exc_info(), EndpointDescription(service_ref, error_props), self
             )
             export_event = RemoteServiceAdminEvent.fromexportreg(bundle, error_reg)
             result_regs.append(error_reg)
@@ -427,6 +432,12 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
                             ed_props = exporter.prepare_endpoint_props(
                                 exported_intfs, service_ref, export_props
                             )
+                            # OSGi RSA 122.4.3: the endpoint.id must be unique
+                            endpoint_id = ed_props[ENDPOINT_ID]
+                            if endpoint_id in self._get_exported_endpoint_ids():
+                                raise RemoteServiceError(
+                                    f"{ENDPOINT_ID} {endpoint_id!r} is already used by another export"
+                                )
                             # export service and expect and EndpointDescription
                             # instance in response
                             export_ed = exporter.export_service(service_ref, ed_props)
@@ -440,8 +451,7 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
                                 raise RemoteServiceError("Service couldn't be exported")
                         except Exception:  # noqa: BLE001
                             export_reg = ExportRegistrationImpl.fromexception(
-                                sys.exc_info(),
-                                EndpointDescription.fromprops(ed_props),
+                                sys.exc_info(), EndpointDescription.fromprops(ed_props), self
                             )
                             export_event = RemoteServiceAdminEvent.fromexportreg(bundle, export_reg)
 
@@ -479,7 +489,7 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
             if not importer:
                 raise SelectImporterError(f"Could not find importer for endpoint={endpoint_description}")
         except Exception:  # noqa: BLE001
-            import_reg = ImportRegistrationImpl.fromexception(sys.exc_info(), endpoint_description)
+            import_reg = ImportRegistrationImpl.fromexception(sys.exc_info(), endpoint_description, self)
             import_event = RemoteServiceAdminEvent.fromimportreg(self._get_bundle(), import_reg)
         else:
             with self._imported_regs_lock:
@@ -493,7 +503,7 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
                     # if so then found_regs will be non-empty
                     ex = found_reg.get_exception()
                     if ex:
-                        new_reg = ImportRegistrationImpl.fromexception(ex, endpoint_description)
+                        new_reg = ImportRegistrationImpl.fromexception(ex, endpoint_description, self)
                     else:
                         new_reg = ImportRegistrationImpl.fromreg(found_reg)
                         new_reg.get_import_reference().update(endpoint_description)
@@ -512,7 +522,9 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
                     )
                     import_event = RemoteServiceAdminEvent.fromimportreg(self._get_bundle(), import_reg)
                 except:  # noqa: E722
-                    import_reg = ImportRegistrationImpl.fromexception(sys.exc_info(), endpoint_description)
+                    import_reg = ImportRegistrationImpl.fromexception(
+                        sys.exc_info(), endpoint_description, self
+                    )
                     import_event = RemoteServiceAdminEvent.fromimportreg(self._get_bundle(), import_reg)
 
         self._imported_regs.append(import_reg)
@@ -538,19 +550,22 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
     @Invalidate
     def _invalidate(self, _: BundleContext) -> None:
         with self._exported_regs_lock:
-            for export_reg in self._exported_regs:
+            # Closing a registration removes it from the list
+            for export_reg in list(self._exported_regs):
                 export_reg.close()
             del self._exported_regs[:]
 
         with self._imported_regs_lock:
-            for import_reg in self._imported_regs:
+            # Closing a registration removes it from the list
+            for import_reg in list(self._imported_regs):
                 import_reg.close()
 
             del self._imported_regs[:]
 
     def _unexport_service(self, svc_ref: ServiceReference[Any]) -> None:
         with self._exported_regs_lock:
-            for reg in self._exported_regs:
+            # Closing a registration removes it from the list
+            for reg in list(self._exported_regs):
                 if reg.match_sr(svc_ref, None):
                     reg.close()
 
@@ -574,13 +589,32 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
                 return er
         return None
 
+    def _get_exported_endpoint_ids(self) -> set[str]:
+        """
+        Returns the endpoint.id of the valid exports
+        """
+        result = set()
+        with self._exported_regs_lock:
+            for export_reg in self._exported_regs:
+                try:
+                    if export_reg.get_exception() is None:
+                        result.add(export_reg.get_description().get_id())
+                except (RemoteServiceError, ValueError):
+                    # Closed meanwhile
+                    pass
+        return result
+
     def _add_exported_service(self, export_reg: "ExportRegistrationImpl") -> None:
         with self._exported_regs_lock:
             self._exported_regs.append(export_reg)
 
     def _remove_exported_service(self, export_reg: "ExportRegistrationImpl") -> None:
         with self._exported_regs_lock:
-            self._exported_regs.remove(export_reg)
+            try:
+                self._exported_regs.remove(export_reg)
+            except ValueError:
+                # Already removed, for example by the invalidation of the RSA
+                pass
 
     def _add_imported_service(self, import_reg: "ImportRegistrationImpl") -> None:
         with self._imported_regs_lock:
@@ -588,7 +622,11 @@ class RemoteServiceAdminImpl(RemoteServiceAdmin):
 
     def _remove_imported_service(self, import_reg: "ImportRegistrationImpl") -> None:
         with self._imported_regs_lock:
-            self._imported_regs.remove(import_reg)
+            try:
+                self._imported_regs.remove(import_reg)
+            except ValueError:
+                # Already removed, for example by the invalidation of the RSA
+                pass
 
 
 # ------------------------------------------------------------------------------
@@ -675,6 +713,8 @@ class _ExportEndpoint:
                 updatedprops = props.copy()
                 updatedprops.update(rsprops)
 
+            # Only the permission of the service is checked: don't announce another one
+            updatedprops.pop(PROP_PERMISSION, None)
             updatedprops.update(self.__svc_ref.get_properties())
             updatedprops[ECF_ENDPOINT_TIMESTAMP] = get_current_time_millis()
             self.__ed = EndpointDescription(self.__svc_ref, updatedprops)
@@ -694,6 +734,9 @@ class _ExportEndpoint:
                 self.__active_registrations.remove(export_reg)
             except ValueError:
                 pass
+            else:
+                # Each closed registration leaves the RSA, not only the last one
+                self.__rsa._remove_exported_service(export_reg)
 
             if len(self.__active_registrations) == 0:
                 try:
@@ -703,8 +746,6 @@ class _ExportEndpoint:
                         "get_exception in exporter.unexport_service ed=%s",
                         self.__ed,
                     )
-
-                self.__rsa._remove_exported_service(export_reg)
 
                 # Clean up
                 self.__ed = None
@@ -835,8 +876,13 @@ class ExportRegistrationImpl(ExportRegistration):
         return cls(rsa, _ExportEndpoint(rsa, exporter, ed, svc_ref))
 
     @classmethod
-    def fromexception(cls, e: tuple[Any, Any, Any], ed: EndpointDescription) -> "ExportRegistrationImpl":
-        return cls(rsa=None, endpoint=None, exception=e, errored=ed)
+    def fromexception(
+        cls, e: tuple[Any, Any, Any], ed: EndpointDescription, rsa: RemoteServiceAdminImpl | None = None
+    ) -> "ExportRegistrationImpl":
+        """
+        :param rsa: The RSA keeping this registration in its list, to leave it when closed
+        """
+        return cls(rsa=None, endpoint=None, exception=e, errored=ed, holder=rsa)
 
     def __init__(
         self,
@@ -844,7 +890,10 @@ class ExportRegistrationImpl(ExportRegistration):
         endpoint: _ExportEndpoint | None = None,
         exception: tuple[Any, Any, Any] | None = None,
         errored: EndpointDescription | None = None,
+        holder: RemoteServiceAdminImpl | None = None,
     ) -> None:
+        # RSA holding a registration in error: it has no endpoint to remove it on close
+        self.__holder = holder
         if endpoint is None:
             if exception is None or errored is None:
                 raise RemoteServiceError("export endpoint or get_exception/errorED must not be null")
@@ -1021,6 +1070,10 @@ class ExportRegistrationImpl(ExportRegistration):
             rsa = self.__rsa
             self.__rsa = None
 
+        if self.__holder is not None:
+            self.__holder._remove_exported_service(self)
+            self.__holder = None
+
         if (
             publish
             and rsa is not None
@@ -1113,8 +1166,9 @@ class _ImportEndpoint:
             # Make a new endpoint description
             self.__ed = EndpointDescription.fromprops(ed_props)
 
-            # Update the exported service
-            self.__svc_reg.set_properties(self.__ed.get_properties())
+            # Update the imported service with the properties of its creation only: the
+            # reserved properties of the endpoint, its ranking included, stay out of it
+            self.__svc_reg.set_properties(new_props)
             return self.__ed
 
     def close(self, import_reg: ImportRegistration) -> bool:
@@ -1127,6 +1181,9 @@ class _ImportEndpoint:
                 self.__active_registrations.remove(import_reg)
             except ValueError:
                 pass
+            else:
+                # Each closed registration leaves the RSA, not only the last one
+                self.__rsa._remove_imported_service(import_reg)
 
             if not self.__active_registrations:
                 if self.__svc_reg:
@@ -1149,8 +1206,6 @@ class _ImportEndpoint:
                         self.__ed,
                     )
                     return False
-
-                self.__rsa._remove_imported_service(import_reg)
 
                 self.__importer = None  # type: ignore
                 self.__ed = None  # type: ignore
@@ -1290,8 +1345,13 @@ class ImportRegistrationImpl(ImportRegistration):
         return cls(endpoint=_ImportEndpoint(rsa, importer, ed, svc_reg))
 
     @classmethod
-    def fromexception(cls, e: tuple[Any, Any, Any], ed: EndpointDescription) -> "ImportRegistrationImpl":
-        return cls(endpoint=None, exception=e, errored=ed)
+    def fromexception(
+        cls, e: tuple[Any, Any, Any], ed: EndpointDescription, rsa: RemoteServiceAdminImpl | None = None
+    ) -> "ImportRegistrationImpl":
+        """
+        :param rsa: The RSA keeping this registration in its list, to leave it when closed
+        """
+        return cls(endpoint=None, exception=e, errored=ed, holder=rsa)
 
     @classmethod
     def fromreg(cls, reg: "ImportRegistrationImpl") -> "ImportRegistrationImpl":
@@ -1302,8 +1362,11 @@ class ImportRegistrationImpl(ImportRegistration):
         endpoint: _ImportEndpoint | None = None,
         exception: tuple[Any, Any, Any] | None = None,
         errored: EndpointDescription | None = None,
+        holder: RemoteServiceAdminImpl | None = None,
     ) -> None:
         self._rsa: RemoteServiceAdminImpl | None
+        # RSA holding a registration in error: it has no endpoint to remove it on close
+        self.__holder = holder
 
         if endpoint is None:
             if exception is None or errored is None:
@@ -1425,6 +1488,10 @@ class ImportRegistrationImpl(ImportRegistration):
             # Keep a reference to the RSA to publish the event
             rsa = self.__rsa
             self.__rsa = None
+
+        if self.__holder is not None:
+            self.__holder._remove_imported_service(self)
+            self.__holder = None
 
         if (
             publish

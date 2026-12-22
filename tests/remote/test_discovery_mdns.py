@@ -408,6 +408,9 @@ class FakeRegistry:
         self.added.append(endpoint)
         return self.accept
 
+    def contains(self, uid: str) -> bool:
+        return uid not in self.removed
+
     def update(self, uid: str, properties: dict[str, Any]) -> None:
         self.updated.append((uid, properties))
 
@@ -631,6 +634,12 @@ class ZeroconfRecordsTest(unittest.TestCase):
         uid, properties = self.registry.updated[0]
         self.assertEqual("endpoint-uid", uid)
         self.assertEqual(42, properties["answer"])
+
+        # Endpoint removed by the import filter on an update: the next update adds it again
+        self.registry.removed.append("endpoint-uid")
+        self.discovery.update_service(self.zc, DEFAULT_ZEROCONF_TYPE, RS_NAME)
+        self.assertEqual(2, len(self.registry.added))
+        self.assertEqual(1, len(self.registry.updated))
 
     def test_remote_service_update_timeout(self) -> None:
         """

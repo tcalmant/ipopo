@@ -148,9 +148,13 @@ class RecordingRegistry:
         self.added: list[Any] = []
         self.removed: list[str] = []
         self.updated: list[tuple[str, dict[str, Any]]] = []
+        self.known: set[str] = set()
 
     def add(self, endpoint: Any) -> None:
         self.added.append(endpoint)
+
+    def contains(self, uid: str) -> bool:
+        return uid in self.known
 
     def remove(self, uid: str) -> None:
         self.removed.append(uid)
@@ -226,8 +230,33 @@ class PacketHandlingTest(unittest.TestCase):
         self.assertListEqual(self.registry.removed, ["uid-1"])
 
     def test_update_event(self) -> None:
-        self._handle({"sender": "other-fw", "event": "update", "uid": "uid-1", "new_properties": {"a": 1}})
-        self.assertListEqual(self.registry.updated, [("uid-1", {"a": 1})])
+        """
+        An update of a known endpoint is given to the registry, an unknown one
+        (removed by the import filter) is grabbed and added again
+        """
+        endpoint = object()
+        self.access.endpoints["uid-1"] = endpoint
+        access = {"port": 9000, "path": "/other"}
+        for known, expected_added, expected_updated in (
+            (True, [], [("uid-1", {"a": 1})]),
+            (False, [endpoint], []),
+        ):
+            with self.subTest(known=known):
+                self.registry = RecordingRegistry()
+                self.discovery._registry = self.registry
+                if known:
+                    self.registry.known.add("uid-1")
+                self._handle(
+                    {
+                        "sender": "other-fw",
+                        "event": "update",
+                        "access": access,
+                        "uid": "uid-1",
+                        "new_properties": {"a": 1},
+                    }
+                )
+                self.assertListEqual(self.registry.added, expected_added)
+                self.assertListEqual(self.registry.updated, expected_updated)
 
     def test_unknown_event(self) -> None:
         with self.assertLogs("pelix.remote.discovery.multicast", "WARNING") as log_ctx:

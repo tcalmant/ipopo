@@ -678,6 +678,26 @@ Unreleased
 * **Breaking:** when an exported specification is a `Protocol` decorated with
   `@Specification`, only its methods can be called remotely, not the other
   public methods of the implementation
+* **WARNING:** a call from another host to a service exported by the XML-RPC
+  provider of Remote Service Admin needs `pelix.remote.call:<endpoint.id>`: set
+  `pelix.remote.permission` to `*` on the service to allow every caller
+* The XML-RPC importer of Remote Service Admin sends the credentials the
+  `pelix.remote.credentials.provider` services give for `remote.xmlrpc`
+* **WARNING:** the services imported by Remote Service Admin have a
+  `service.ranking` of -1: give a ranking below -1 to the local services an
+  imported one must win over
+* The update of a service imported by Remote Service Admin applies the same
+  rules to its properties as the import
+* The endpoint listeners of Remote Service Admin get the new `MODIFIED_ENDMATCH`
+  event, see the RSA reference card
+* New `pelix.rsa.topologymanager.import.filter` framework property, an LDAP
+  filter on the endpoints to import, see the RSA reference card
+* The exporter of a Remote Service Admin endpoint can choose its `endpoint.id`,
+  see the RSA reference card
+* The etcd3 discovery of Remote Service Admin ignores the announcements which
+  are not newer than the known endpoint
+* Fixed several issues in the closing of the import and export registrations of
+  Remote Service Admin
 * **Breaking:** imported services have a `service.ranking` of at most -1, so
   that a peer can't outrank the local services. The
   `pelix.remote.import.max_ranking` framework property changes the cap
@@ -689,6 +709,10 @@ Unreleased
   keyed by the origin of the peer
 * New `pelix.remote.import.filter` framework property: an LDAP filter the
   endpoints must match to be imported
+* The XML-RPC, JSON-RPC and Jabsorb-RPC importers only replace `{server}` in the
+  access URL of the endpoints
+* `pelix.remote.import.filter` is checked again on each endpoint update, and the
+  multicast, MQTT and mDNS discoveries import unknown updated endpoints
 * The multicast discovery signs its packets with a key shared by the group,
   and ignores the others, when `pelix.remote.discovery.key.file` is set
 * The MQTT discovery signs its messages the same way with

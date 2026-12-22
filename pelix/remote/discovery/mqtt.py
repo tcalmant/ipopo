@@ -294,7 +294,12 @@ class MqttDiscovery(pelix.remote.RemoteServiceExportEndpointListener):
         """
         # Notify the import registry
         for endpoint in endpoints:
-            self._registry.update(endpoint.uid, endpoint.properties)
+            if self._registry.contains(endpoint):
+                self._registry.update(endpoint.uid, endpoint.properties)
+            else:
+                # Unknown endpoint, for example removed by the import filter on a
+                # previous update: handle it as an addition
+                self._registry.add(endpoint)
 
     def _handle_remove(self, endpoints: Iterable[beans.ImportEndpoint]) -> None:
         """

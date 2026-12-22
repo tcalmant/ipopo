@@ -38,6 +38,7 @@ from pelix.framework import BundleContext
 from pelix.internals.registry import ServiceReference, ServiceRegistration
 from pelix.ipopo.constants import ARG_BUNDLE_CONTEXT, ARG_PROPERTIES, IPOPO_INSTANCE_NAME, IPopoService
 from pelix.ipopo.decorators import Invalidate, Requires, ValidateComponent
+from pelix.remote import security
 from pelix.rsa import (
     ECF_SERVICE_EXPORTED_ASYNC_INTERFACES,
     ENDPOINT_FRAMEWORK_UUID,
@@ -50,6 +51,7 @@ from pelix.rsa import (
     SERVICE_IMPORTED,
     SERVICE_IMPORTED_CONFIGS,
     SERVICE_INTENTS,
+    SERVICE_RANKING,
     ImportRegistration,
     RemoteServiceAdmin,
     RemoteServiceError,
@@ -60,7 +62,6 @@ from pelix.rsa import (
     merge_dicts,
 )
 from pelix.rsa.endpointdescription import EndpointDescription
-from pelix.utilities import get_remote_method
 
 if TYPE_CHECKING:
     import pelix.rsa.remoteserviceadmin as rsa_impl
@@ -637,6 +638,13 @@ class ExportContainer(Container):
         )
         extra_props = rsa.get_extra_props(export_props)
         merged = rsa.merge_dicts(rsa_props, ecf_props, extra_props)
+        # The exporter can choose the endpoint.id, as in ECF: the export properties override
+        # the service ones (OSGi RSA 122.5.1), else a UUID is generated
+        endpoint_id = export_props.get(ENDPOINT_ID)
+        if endpoint_id is not None:
+            if not isinstance(endpoint_id, str) or not endpoint_id.strip():
+                raise RemoteServiceError(f"Invalid {ENDPOINT_ID}: {endpoint_id!r}")
+            merged[ENDPOINT_ID] = endpoint_id.strip()
         # remove service.bundleid
         merged.pop(SERVICE_BUNDLE_ID, None)
         # remove service.scope
@@ -675,14 +683,31 @@ class ExportContainer(Container):
         """
         return self._unexport_service(ed)
 
+    def _is_local_only(self) -> bool:
+        """
+        Tells if the container can only be reached from the local host, in which case
+        exported services which declare no permission can be called by anybody
+
+        :return: True if only local callers can reach the container
+        """
+        return False
+
     def _dispatch_exported(self, rs_id: int, method_name: str, params: Iterable[Any] | dict[str, Any]) -> Any:
         # first lookup service instance by comparing the rs_id against the
         # service's remote service id
         service = self._find_export(lambda val: val[1].get_remoteservice_id()[1] == int(rs_id))
         if not service:
             raise RemoteServiceError(f"Unknown service with rs_id={rs_id} for method call={method_name}")
-        # Get the method: only the public API of the service can be called remotely
-        method_ref = get_remote_method(service[0], method_name)
+        ed = service[1]
+        context = self._get_bundle_context()
+        # The endpoint description is frozen at export time: only the current properties
+        # of the service count, so that a change of its permission applies at once
+        svc_ref = context.get_service_reference(None, f"({SERVICE_ID}={int(ed.get_service_id())})")
+        if svc_ref is None:
+            raise RemoteServiceError(f"Unknown service with rs_id={rs_id} for method call={method_name}")
+        security.check_call(context, svc_ref.get_properties(), ed.get_id(), self._is_local_only())
+        # Get the method: only the public API of the exported specifications can be called remotely
+        method_ref = security.get_remote_method(service[0], method_name, ed.get_interfaces())
         if method_ref is None:
             # Same error as an unknown method: a caller must not be able to tell
             # a refused method from a missing one
@@ -734,6 +759,8 @@ class ImportContainer(Container, abc.ABC):
         if intents:
             result_props[SERVICE_INTENTS] = intents
         result_props[SERVICE_IMPORTED] = True
+        # Below the default ranking, so that a local service always wins, even registered after
+        result_props[SERVICE_RANKING] = -1
         result_props[SERVICE_IMPORTED_CONFIGS] = endpoint_description.get_imported_configs()
         result_props[ENDPOINT_ID] = endpoint_description.get_id()
         result_props[ENDPOINT_FRAMEWORK_UUID] = endpoint_description.get_framework_uuid()

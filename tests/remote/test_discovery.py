@@ -396,6 +396,30 @@ class HttpTransportsTest(unittest.TestCase):
                 handle(None, mock.Mock(topic="pelix/app/remote-services/lost", payload=payload))
         registry.lost_framework.assert_called_once_with("fw-2")
 
+    def test_mqtt_update_unknown_endpoint(self) -> None:
+        """
+        The MQTT discovery adds an updated endpoint it doesn't know, for example
+        one removed by the import filter on a previous update
+        """
+        if importlib.util.find_spec("paho") is None:
+            self.skipTest("paho is missing: can't test MQTT discovery")
+
+        from pelix.remote.discovery.mqtt import MqttDiscovery
+
+        endpoint = mock.Mock(uid="uid-1", properties={"a": 1})
+        for known in (True, False):
+            with self.subTest(known=known):
+                discovery = MqttDiscovery()
+                discovery._registry = registry = mock.MagicMock()
+                registry.contains.return_value = known
+                discovery._handle_update([endpoint])
+                if known:
+                    registry.update.assert_called_once_with("uid-1", {"a": 1})
+                    registry.add.assert_not_called()
+                else:
+                    registry.add.assert_called_once_with(endpoint)
+                    registry.update.assert_not_called()
+
     def test_redis(self) -> None:
         """
         Tests the Redis discovery

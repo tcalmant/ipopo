@@ -483,10 +483,16 @@ class MulticastDiscovery:
             self._registry.remove(data["uid"])
 
         elif event == "update":
-            # Update it
             endpoint_uid = data["uid"]
-            new_properties = data["new_properties"]
-            self._registry.update(endpoint_uid, new_properties)
+            access = data.get("access")
+            if not self._registry.contains(endpoint_uid) and access:
+                # Unknown endpoint, for example removed by the import filter on a
+                # previous update: handle it as an addition
+                endpoint = self._access.grab_endpoint(sender[0], access["port"], access["path"], endpoint_uid)
+                if endpoint is not None:
+                    self._registry.add(endpoint)
+            else:
+                self._registry.update(endpoint_uid, data["new_properties"])
 
     def _read_loop(self) -> None:
         """
