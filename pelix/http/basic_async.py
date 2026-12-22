@@ -1354,17 +1354,14 @@ class AsyncHttpServiceImpl(AbstractHttpService):
             self._port,
         )
 
-        # Set the stop event
         if self._loop is not None:
-            # Call for a stop
-            async def async_stop_caller():
-                self._stop_event.set()
-
             try:
-                # The loop may have died with the server: don't wait for it forever
-                asyncio.run_coroutine_threadsafe(async_stop_caller(), self._loop).result(5)
-            except TimeoutError:
-                self.log(logging.WARNING, "The event loop didn't handle the stop request")
+                # Not waited for: a server thread which is ending closes its loop
+                # without running it, the stop done event tells the end anyway
+                self._loop.call_soon_threadsafe(self._stop_event.set)
+            except RuntimeError:
+                # The server thread ended and closed its loop
+                pass
 
         # Wait for the stop done event to be set
         self._logger.debug("Waiting for the stop done event to be set...")
@@ -1382,33 +1379,10 @@ class AsyncHttpServiceImpl(AbstractHttpService):
 
         self._thread = None
 
-        # Close the event loop
-        if self._loop is not None and not self._loop.is_closed():
-            # Cancel pending tasks
-            pending = [task for task in asyncio.all_tasks(self._loop) if not task.done()]
-            for task in pending:
-                task.cancel()
-
-            if self._loop.is_running():
-                # The server thread didn't stop in time: the loop can neither be
-                # driven from here nor closed. This happens when aiohttp is still
-                # draining the connection of a client whose request was refused.
-                # Its own thread stops it when it is done.
-                self.log(
-                    logging.WARNING,
-                    "The event loop is still running: leaving it to its own thread",
-                )
-            else:
-                try:
-                    if pending:
-                        self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-
-                    self._loop.run_until_complete(self._loop.shutdown_asyncgens())
-                    self._loop.run_until_complete(self._loop.shutdown_default_executor())
-                except Exception:
-                    self._logger.exception("Error closing the event loop")
-                finally:
-                    self._loop.close()
+        if self._loop is not None and self._loop.is_running():
+            # A servlet outlives the stop: the loop belongs to its thread, which
+            # closes it once done (asyncio objects are not thread-safe)
+            self.log(logging.WARNING, "The event loop is still running: leaving it to its own thread")
 
         # Clear references
         self._loop = None
@@ -1418,25 +1392,43 @@ class AsyncHttpServiceImpl(AbstractHttpService):
         """
         Runs the HTTP server in a separate thread.
         """
+        # Local: invalidate() drops its reference if it can't wait for the loop
+        loop = asyncio.new_event_loop()
+        self._loop = loop
         try:
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
+            asyncio.set_event_loop(loop)
 
             # Setup the server
-            self._loop.run_until_complete(self._run_server())
+            loop.run_until_complete(self._run_server())
         except Exception:
             self._logger.exception("Error running async HTTP server")
         finally:
-            if self._loop is not None:
-                self._loop.stop()
-            self._stop_done_event.set()
+            # No loop.stop() here: the loop isn't running anymore, and a stop request
+            # would break the next run_until_complete()
+            try:
+                pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+                for task in pending:
+                    task.cancel()
+
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
+            except Exception:
+                self._logger.exception("Error closing the event loop")
+            finally:
+                loop.close()
+                self._stop_done_event.set()
 
     async def _run_server(self) -> None:
+        # Local: invalidate() drops its reference if it can't wait for the end
+        app = self._app
         try:
-            assert self._app is not None, "Application must be initialized before running the server"
+            assert app is not None, "Application must be initialized before running the server"
 
             # Create the server
-            runner = aiohttp.web.AppRunner(self._app)
+            runner = aiohttp.web.AppRunner(app)
             await runner.setup()
 
             # Prepare SSL context if needed
@@ -1481,13 +1473,17 @@ class AsyncHttpServiceImpl(AbstractHttpService):
                 # Keep the thread alive until the server is stopped
                 await self._stop_event.wait()
 
+                # Let the accept tasks already created build their transport:
+                # it requires the server to be open (asyncio Server._attach())
+                await asyncio.sleep(0)
+
                 # Clean up the server: no new connection, then end the sessions
                 await site.stop()
                 await self._close_websockets()
                 await runner.shutdown()
                 await runner.cleanup()
-                await self._app.shutdown()
-                await self._app.cleanup()
+                await app.shutdown()
+                await app.cleanup()
         except Exception as ex:  # noqa: BLE001
             # Anything went wrong, log the error
             self._logger.error("Error running the HTTP server: %s", ex)
