@@ -10,6 +10,8 @@ except local multicast sockets)
 import json
 import socket
 import sys
+import threading
+import time
 import unittest
 from typing import Any
 
@@ -275,6 +277,65 @@ class PacketHandlingTest(unittest.TestCase):
         # No dispatcher servlet access available: error
         self.access.access = None
         self.assertRaises(ValueError, self.discovery._make_endpoint_dict, "remove", endpoint)
+
+    def test_read_loop(self) -> None:
+        """
+        The read loop handles datagrams bigger than 1024 bytes and survives reception errors
+        """
+        key = b"k" * 32
+        self.discovery._signer = security.DiscoverySigner(key)
+        try:
+            sock, address, port = create_multicast_socket(IPV4_GROUP, 0)
+        except OSError as ex:
+            self.skipTest(f"Multicast not available: {ex}")
+
+        class FailingOnceSocket:
+            """
+            Raises an error on the first reception, as Winsock does for an oversized datagram
+            """
+
+            def __init__(self) -> None:
+                self.failed = False
+
+            def fileno(self) -> int:
+                return sock.fileno()
+
+            def recvfrom(self, size: int) -> tuple[bytes, Any]:
+                if not self.failed:
+                    self.failed = True
+                    raise OSError("WSAEMSGSIZE")
+                return sock.recvfrom(size)
+
+        new_properties = {"prop": "x" * 2000}
+        packet = security.DiscoverySigner(key).sign(
+            {"sender": "other-fw", "event": "update", "uid": "uid-1", "new_properties": new_properties}
+        )
+        data = json.dumps(packet).encode()
+        self.assertGreater(len(data), 2048)
+
+        self.discovery._socket = FailingOnceSocket()  # type: ignore
+        thread = threading.Thread(target=self.discovery._read_loop)
+        thread.start()
+        try:
+            with socket.socket(sock.family, socket.SOCK_DGRAM) as sender:
+                with self.assertLogs("pelix.remote.discovery.multicast", "ERROR"):
+                    sender.sendto(b"lost", (address, port))
+                    for _ in range(50):
+                        if self.discovery._socket.failed:  # type: ignore
+                            break
+                        time.sleep(0.1)
+
+                sender.sendto(data, (address, port))
+                for _ in range(50):
+                    if self.registry.updated:
+                        break
+                    time.sleep(0.1)
+        finally:
+            self.discovery._stop_event.set()
+            thread.join()
+            close_multicast_socket(sock, address)
+
+        self.assertListEqual(self.registry.updated, [("uid-1", new_properties)])
 
 
 # ------------------------------------------------------------------------------

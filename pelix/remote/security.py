@@ -8,8 +8,8 @@ Server side, a transport runs each call under the subject of the caller (the HTT
 service does it for the HTTP based transports) and the exporters call
 :func:`check_call` and :func:`get_remote_method` before calling the service.
 Client side, the importers ask :func:`get_auth_headers` for the credentials of a peer,
-given by the :class:`RemoteCredentialsProvider` services. The discoveries sign and check
-their announcements with a :class:`DiscoverySigner`.
+given by the :class:`RemoteCredentialsProvider` services. The multicast and MQTT
+discoveries sign and check their announcements with a :class:`DiscoverySigner`.
 
 :author: Thomas Calmant
 :copyright: Copyright 2026, Thomas Calmant
@@ -198,9 +198,9 @@ class RemoteCredentialsProvider(Protocol):
         """
         Returns the credentials to send to the given peer
 
-        :param transport: Name of the transport: "remote.jsonrpc", "remote.dispatcher", ...
+        :param transport: Name of the transport: "remote.jsonrpc", "remote.xmlrpc", ...
         :param url: URL the request will be sent to
-        :param endpoint: Properties of the endpoint, if any (empty for discovery requests)
+        :param endpoint: Properties of the endpoint
         :return: The credentials, or None to abstain
         """
         ...
@@ -528,8 +528,10 @@ def cap_ranking(context: "BundleContext", properties: Mapping[str, Any]) -> dict
     :param properties: Properties of the imported service
     :return: A copy of the properties, with the capped ranking
     """
+    value = context.get_property(PROP_IMPORT_MAX_RANKING)
     try:
-        cap = int(context.get_property(PROP_IMPORT_MAX_RANKING) or DEFAULT_IMPORT_MAX_RANKING)
+        # Only an unset property gives the default: 0 is a valid cap
+        cap = DEFAULT_IMPORT_MAX_RANKING if value is None or value == "" else int(value)
     except (TypeError, ValueError):
         _logger.error("Invalid %s: using %d", PROP_IMPORT_MAX_RANKING, DEFAULT_IMPORT_MAX_RANKING)
         cap = DEFAULT_IMPORT_MAX_RANKING

@@ -199,26 +199,27 @@ class ImportsRegistry(RemoteServiceRegistry):
         :param uid: The UID of the end point to unregister
         :return: True if the endpoint was known
         """
-        # Remove the end point from the individual storage
-        try:
-            endpoint = self._registry.pop(uid)
-        except KeyError:
-            # Unknown end point
-            _logger.debug("Unknown end point UID: %s", uid)
-            return False
+        with self.__lock:
+            # Remove the end point from the individual storage
+            try:
+                endpoint = self._registry.pop(uid)
+            except KeyError:
+                # Unknown end point
+                _logger.debug("Unknown end point UID: %s", uid)
+                return False
 
-        # Remove it from its framework storage, if any
-        try:
-            framework_endpoints = self._frameworks[endpoint.framework]
-            if endpoint in framework_endpoints:
-                framework_endpoints.remove(endpoint)
-                if not framework_endpoints:
-                    # Remove framework entry if there is no more endpoint
-                    # from it
-                    del self._frameworks[endpoint.framework]
-        except (KeyError, ValueError):
-            # Ignore the absence of reference in the framework storage
-            pass
+            # Remove it from its framework storage, if any
+            try:
+                framework_endpoints = self._frameworks[endpoint.framework]
+                if endpoint in framework_endpoints:
+                    framework_endpoints.remove(endpoint)
+                    if not framework_endpoints:
+                        # Remove framework entry if there is no more endpoint
+                        # from it
+                        del self._frameworks[endpoint.framework]
+            except (KeyError, ValueError):
+                # Ignore the absence of reference in the framework storage
+                pass
 
         # Notify listeners
         if self._listeners:
@@ -236,18 +237,16 @@ class ImportsRegistry(RemoteServiceRegistry):
 
         :param uid: The UID of a framework
         """
-        # Get the end points of this framework
-        endpoints = self._frameworks.pop(uid, [])
-        for endpoint in endpoints:
-            with self.__lock:
-                # Remove endpoint from registry
-                try:
-                    del self._registry[endpoint.uid]
-                except KeyError:
-                    # The endpoint may have been removed by a listener
-                    pass
+        with self.__lock:
+            # Get the end points of this framework, minus those already removed
+            endpoints = [
+                endpoint
+                for endpoint in self._frameworks.pop(uid, [])
+                if self._registry.pop(endpoint.uid, None) is not None
+            ]
 
-            # Notify listeners
+        for endpoint in endpoints:
+            # Notify listeners (out of lock)
             if self._listeners:
                 for listener in self._listeners[:]:
                     try:

@@ -491,6 +491,57 @@ class DispatcherTest(unittest.TestCase):
         self.assertEqual(imported_endpoint.framework, endpoint_data["sender"])
         self.assertEqual(imported_endpoint.name, endpoint_data["name"])
 
+    def testPostInvalidEndpoints(self) -> None:
+        """
+        An invalid body is refused as a whole: no endpoint of it is imported
+        """
+        context = self.framework.get_bundle_context()
+        exporter = Exporter(context)
+        context.register_service(pelix.remote.SERVICE_EXPORT_PROVIDER, exporter, {})
+        importer = ImportListener()
+        context.register_service(
+            pelix.remote.SERVICE_IMPORT_ENDPOINT_LISTENER,
+            importer,
+            {pelix.remote.PROP_REMOTE_CONFIGS_SUPPORTED: exporter.configs[0]},
+        )
+        context.register_service("sample.spec", object(), {pelix.remote.PROP_EXPORTED_INTERFACES: "*"})
+
+        _, response = self._http_get(f"/endpoint/{exporter.endpoints[-1].uid}")
+        valid = json.loads(response)
+        valid.update({"uid": "other-uid", "sender": "other-framework"})
+        incomplete = {key: value for key, value in valid.items() if key != "name"}
+        registry_ref = context.get_service_reference(pelix.remote.SERVICE_REGISTRY)
+        assert registry_ref is not None
+        registry = context.get_service(registry_ref)
+
+        for name, body in (
+            ("not JSON", "{"),
+            ("not a list", json.dumps(valid)),
+            ("not an object", json.dumps([valid, 42])),
+            ("missing key", json.dumps([valid, {**incomplete, "uid": "other-uid-2"}])),
+            ("UID not a string", json.dumps([valid, {**valid, "uid": ["other-uid-2"]}])),
+            ("sender not a string", json.dumps([valid, {**valid, "uid": "other-uid-2", "sender": ["x"]}])),
+            ("sender an object", json.dumps([valid, {**valid, "uid": "other-uid-2", "sender": {"a": 1}}])),
+            ("name not a string", json.dumps([valid, {**valid, "uid": "other-uid-2", "name": 5}])),
+            (
+                "properties not an object",
+                json.dumps([valid, {**valid, "uid": "other-uid-2", "properties": 5}]),
+            ),
+            (
+                "specifications not strings",
+                json.dumps([valid, {**valid, "uid": "other-uid-2", "specifications": 5}]),
+            ),
+            (
+                "configurations not strings",
+                json.dumps([valid, {**valid, "uid": "other-uid-2", "configurations": [5]}]),
+            ),
+        ):
+            with self.subTest(name=name):
+                status, _ = self._http_post("endpoints", body)
+                self.assertEqual(status, 400)
+                self.assertEqual(importer.endpoints, {})
+                self.assertFalse(registry.contains("other-uid") or registry.contains("other-uid-2"))
+
     def testPostEndpointsFromBrowser(self) -> None:
         """
         Endpoints posted cross-site by a browser, or through DNS rebinding, are refused

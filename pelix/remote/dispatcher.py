@@ -77,6 +77,32 @@ __all__ = ["Dispatcher"]
 
 _logger = logging.getLogger(__name__)
 
+
+def _is_string_list(value: Any) -> bool:
+    """
+    Checks if the given value is a string or a list of strings
+    """
+    return isinstance(value, str) or (
+        isinstance(value, list) and all(isinstance(item, str) for item in value)
+    )
+
+
+def _is_endpoint_description(endpoint: Any) -> bool:
+    """
+    Checks the type of each field of an endpoint description read by RegistryServlet._make_endpoint_bean,
+    as a bad type can fail in the imports registry after the previous endpoints have been added
+    """
+    return (
+        isinstance(endpoint, dict)
+        and isinstance(endpoint.get("uid"), str)
+        and isinstance(endpoint.get("sender"), (str, type(None)))
+        and isinstance(endpoint.get("name"), (str, type(None)))
+        and isinstance(endpoint.get("properties"), (dict, type(None)))
+        and _is_string_list(endpoint.get("configurations"))
+        and _is_string_list(endpoint.get("specifications"))
+    )
+
+
 # ------------------------------------------------------------------------------
 
 
@@ -781,13 +807,20 @@ class RegistryServlet(pelix.remote.RemoteServiceDispatcherServlet):
         if not self.__check_permission(response, security.PERMISSION_ENDPOINTS_PUBLISH):
             return
 
-        # Read the content
-        endpoints = json.loads(to_str(request.read_data()))
-        if endpoints:
-            # Got something
-            sender = request.get_client_address()[0]
-            for endpoint in endpoints:
-                self._registry.add(self._make_endpoint_bean(endpoint, sender))
+        # Read the whole content before adding anything: an invalid entry must not leave a partial import
+        sender = request.get_client_address()[0]
+        try:
+            endpoints = json.loads(to_str(request.read_data())) or []
+            if not isinstance(endpoints, list) or not all(map(_is_endpoint_description, endpoints)):
+                raise TypeError("Expected a list of endpoints")
+
+            beans_list = [self._make_endpoint_bean(endpoint, sender) for endpoint in endpoints]
+        except (ValueError, KeyError, TypeError) as ex:
+            response.send_content(400, f"Invalid endpoints: {type(ex).__name__}", "text/plain")
+            return
+
+        for bean in beans_list:
+            self._registry.add(bean)
 
         # We got the end points
         response.send_content(200, "OK", "text/plain")
