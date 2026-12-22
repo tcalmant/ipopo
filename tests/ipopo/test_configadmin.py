@@ -1172,6 +1172,47 @@ class ConfiguratorLockOrderTest(unittest.TestCase):
         edges = [edge.format() for edge in recorder.site_edges() if edge.held == bridge]
         self.assertFalse(edges, "\n".join(edges))
 
+    def test_delete_replaced_configuration(self) -> None:
+        """
+        A configuration deleted after another thread took its PID again deletes the new one too: that
+        deletion must notify the component outside of the ConfigurationAdmin lock, as its kill takes
+        that lock under the lock of the component
+        """
+        shutil.rmtree(conf_folder, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, conf_folder, ignore_errors=True)
+
+        recorder = LockOrderRecorder()
+        recorder.start()
+        self.addCleanup(recorder.stop)
+
+        framework = pelix.framework.create_framework(BRIDGE_BUNDLES, {"configuration.folder": conf_folder})
+        self.addCleanup(pelix.framework.FrameworkFactory.delete_framework)
+        framework.start()
+        context = framework.get_bundle_context()
+        context.install_bundle("tests.ipopo.configadmin_bundle").start()
+
+        config_ref = context.get_service_reference(services.IConfigurationAdmin)
+        assert config_ref is not None
+        config_admin = context.get_service(config_ref)
+        config = config_admin.get_configuration(PID_GATED)
+        config.update({"name": "first"})
+
+        real_delete = config_admin._delete
+
+        def take_pid_again(configuration: Any, *args: Any) -> None:
+            if configuration is config:
+                # Another thread takes the PID once the first configuration is flagged as deleted
+                config_admin.get_configuration(PID_GATED).update({"name": "second"})
+            real_delete(configuration, *args)
+
+        with mock.patch.object(config_admin, "_delete", side_effect=take_pid_again):
+            config.delete()
+
+        with use_ipopo(context) as ipopo:
+            ipopo.kill("configadmin-gated")
+
+        recorder.assert_no_cycle()
+
 
 # ------------------------------------------------------------------------------
 
