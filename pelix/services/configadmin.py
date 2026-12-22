@@ -244,16 +244,20 @@ class Configuration(services.Configuration):
             if self.__deleted or location == self.__location:
                 return
 
+            if self.__properties is not None:
+                # Persist it with the other properties, which are already stored,
+                # before changing anything: a persistence error keeps the location
+                properties = self.__properties.copy()
+                if location:
+                    properties[services.CONFIG_PROP_BUNDLE_LOCATION] = location
+                else:
+                    properties.pop(services.CONFIG_PROP_BUNDLE_LOCATION, None)
+
+                self.__persistence.store(self.__pid, properties)
+                self.__properties = properties
+
             self.__location = location
             self.__change_count += 1
-            if self.__properties is not None:
-                # Persist it with the other properties, which are already stored
-                if location:
-                    self.__properties[services.CONFIG_PROP_BUNDLE_LOCATION] = location
-                else:
-                    self.__properties.pop(services.CONFIG_PROP_BUNDLE_LOCATION, None)
-
-                self.__persistence.store(self.__pid, self.__properties)
 
         cast(ConfigurationAdmin, self.__config_admin)._send_event(services.CM_LOCATION_CHANGED, self)
 
@@ -377,17 +381,16 @@ class Configuration(services.Configuration):
             if properties == self.__properties:
                 return False
 
-            # Store the copy (before storing data)
+            # Store first, so that a persistence error leaves the configuration
+            # unchanged. FileInstall will update this configuration again from
+            # its own thread, but only once it gets the lock: it will find the
+            # same properties and ignore them
+            if self.__persistence is not None:
+                self.__persistence.store(self.__pid, properties)
+
             self.__properties = properties
             self.__updated = True
             self.__change_count += 1
-
-            # Store the data
-            # it will cause FileInstall to update this configuration again, but
-            # this will ignored because self.__properties has already been
-            # saved
-            if self.__persistence is not None:
-                self.__persistence.store(self.__pid, properties)
             return True
 
     def reload(self) -> None:
@@ -433,6 +436,7 @@ class Configuration(services.Configuration):
 
         :param properties: the new set of properties for this configuration
         :raise IOError: Error storing the configuration
+        :raise ValueError: The persistence refused to store the configuration
         """
         self.update_if_different(properties or {})
 
@@ -443,6 +447,7 @@ class Configuration(services.Configuration):
         :param properties: the new set of properties for this configuration
         :return: True if the configuration has been updated
         :raise IOError: Error storing the configuration
+        :raise ValueError: The persistence refused to store the configuration
         """
         with self.__lock:
             if self.__deleted:
@@ -1026,6 +1031,9 @@ class ConfigurationAdmin(services.IConfigurationAdmin):
                     self._update(config, wait=False)
             except (OSError, ValueError) as ex:
                 _logger.error("Error loading configuration %s: %s", pid, ex)
+            except Exception:
+                # One bad configuration must not deprive the next ones
+                _logger.exception("Error loading configuration %s", pid)
 
     def __get_matching_factories(self, factory_pid: str) -> list[services.IManagedServiceFactory]:
         """
@@ -1634,12 +1642,19 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
 
         :param pid: A configuration PID
         :return: The name of the configuration file
-        :raise ValueError: The PID can't be used as a file name
+        :raise ValueError: The PID can't be used as a file name, or the
+                           persistence has no configuration folder
         """
+        # Read once: invalidate() can empty it while this method runs
+        conf_folder = self._conf_folder
+        if not conf_folder:
+            # Invalidated: an empty folder would be the working directory
+            raise ValueError("JSON persistence without configuration folder")
+
         if not pid or any(char in pid for char in PID_FORBIDDEN_CHARACTERS):
             raise ValueError(f"Invalid configuration PID: {pid!r}")
 
-        folder = os.path.abspath(self._conf_folder)
+        folder = os.path.abspath(conf_folder)
         path = os.path.abspath(os.path.join(folder, f"{pid}.config.js"))
         if os.path.dirname(path) != folder:
             # Double check: the file must be directly in the configuration folder
@@ -1747,7 +1762,7 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
             return os.path.isfile(self._get_file(pid))
         except ValueError as ex:
             # A PID we can't store can't exist
-            _logger.warning("Refused configuration PID: %s", ex)
+            _logger.warning("Configuration %r considered missing: %s", pid, ex)
             return False
 
     def load(self, pid: str) -> dict[str, Any]:
@@ -1757,7 +1772,8 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
         :param pid: A configuration PID
         :return: The properties in the configuration file
         :raise IOError: File not found/readable
-        :raise ValueError: Invalid PID or invalid file content
+        :raise ValueError: Invalid PID or invalid file content, or the
+                           persistence is invalidated
         """
         path = self._get_file(pid)
         with open(path) as filep:
@@ -1771,7 +1787,21 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
             value = obj.get(_JSON_SECRET)
             return Secret(value, pid) if len(obj) == 1 and isinstance(value, str) else obj
 
-        return cast(dict[str, Any], json.loads(data, object_hook=load_secret))
+        try:
+            properties = json.loads(data, object_hook=load_secret)
+        except RecursionError as ex:
+            # Raised by the decoder on a too deeply nested document
+            raise ValueError(f"Configuration file too deeply nested: {path}") from ex
+
+        # Callers only expect a ValueError from a bad file content
+        if not isinstance(properties, dict):
+            raise ValueError(f"Configuration file doesn't hold a JSON object: {path}")  # noqa: TRY004
+
+        factory_pid = properties.get(services.CONFIG_PROP_FACTORY_PID)
+        if factory_pid is not None and not isinstance(factory_pid, str):
+            raise ValueError(f"Invalid factory PID in configuration file: {path}")
+
+        return properties
 
     def store(self, pid: str, properties: dict[str, Any]) -> None:
         """
@@ -1781,7 +1811,7 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
         :param pid: A configuration PID
         :param properties: Configuration values
         :raise IOError: File not writable
-        :raise ValueError: Invalid PID
+        :raise ValueError: Invalid PID, or the persistence is invalidated
         """
         path = self._get_file(pid)
 
@@ -1831,7 +1861,7 @@ class JsonPersistence(services.IConfigurationAdminPersistence):
             return True
         except ValueError as ex:
             # A PID we can't store has nothing to delete
-            _logger.warning("Refused configuration PID: %s", ex)
+            _logger.warning("Configuration file of %r left in place: %s", pid, ex)
             return False
         except OSError:
             return False

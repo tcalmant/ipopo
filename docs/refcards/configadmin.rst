@@ -291,6 +291,19 @@ folder is created with the mode ``0700`` and the files with the mode ``0600``,
 and a warning is logged when an existing folder or file is accessible to other
 users, as configurations can hold secrets.
 
+A file which doesn't hold a JSON object, whose factory PID isn't a string or
+which is too deeply nested is refused with a ``ValueError``: the error is
+logged and the other configurations are still given to their managed
+services, at start-up and by File Install.
+
+Once invalidated, the JSON persistence refuses to read, write or delete a
+file: ``Configuration.update()`` then raises a ``ValueError``.
+
+``Configuration.update()`` stores the new properties before keeping them:
+when the persistence fails (``OSError`` or ``ValueError``), the error is
+raised, the configuration keeps its previous properties and no managed
+service is notified.
+
 Without this property, configurations are kept in memory by ``MemoryPersistence``
 and are lost when the framework stops. Set
 ``pelix.configadmin.persistence.default.disable`` to provide your own
