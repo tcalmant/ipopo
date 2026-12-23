@@ -663,6 +663,18 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
         leaks = [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)]
         self.assertEqual(leaks, [], "The socket of the failed server was not closed")
 
+    def test_port_reserved(self) -> None:
+        """
+        No other socket can bind the port of a server listening on all interfaces:
+        Windows allows it on a specific address, unless the server reserves its port
+        """
+        self.kill_server()
+        port = self.instantiate_server("0.0.0.0", 0).get_access()[1]
+        for reuse in (0, 1):
+            with self.subTest(reuse=reuse), socket.socket() as other:
+                other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)
+                self.assertRaises(OSError, other.bind, ("127.0.0.1", port))
+
     def testRequestQueueSize(self) -> None:
         """
         The listen backlog of the basic HTTP service is a component property
