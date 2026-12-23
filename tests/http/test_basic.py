@@ -644,11 +644,6 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
         address, port = http_svc.get_access()
         self.assertEqual(get_http_code(port, address), 404, "HTTP Service not stated with a random port")
 
-    @unittest.skipIf(
-        sys.platform == "win32",
-        "SO_REUSEADDR lets a second socket bind a port in use on Windows: fixed by the switch to "
-        "SO_EXCLUSIVEADDRUSE (tcalmant/ipopo#347)",
-    )
     def testPortInUse(self) -> None:
         """
         A server failing to bind must close its socket
@@ -667,6 +662,18 @@ class BasicHTTPServiceMethodsTest(unittest.TestCase):
 
         leaks = [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)]
         self.assertEqual(leaks, [], "The socket of the failed server was not closed")
+
+    def test_port_reserved(self) -> None:
+        """
+        No other socket can bind the port of a server listening on all interfaces:
+        Windows allows it on a specific address, unless the server reserves its port
+        """
+        self.kill_server()
+        port = self.instantiate_server("0.0.0.0", 0).get_access()[1]
+        for reuse in (0, 1):
+            with self.subTest(reuse=reuse), socket.socket() as other:
+                other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)
+                self.assertRaises(OSError, other.bind, ("127.0.0.1", port))
 
     def testRequestQueueSize(self) -> None:
         """

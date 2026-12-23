@@ -281,13 +281,15 @@ Unreleased
 
 ### HTTP service
 
-* The HTTP service and the remote shell reserve their port with
+* The HTTP services and the remote shell reserve their port with
   `SO_EXCLUSIVEADDRUSE` on Windows (`pelix.utilities.set_reuse_address()`)
 * Restart on the same port on Windows: graceful close at stop and retried
   bind, see the HTTP and Shell reference cards
 * Fixed several issues in the live configuration updates of the HTTP services
 * An update of `pelix.http.case_sensitive_paths` or `pelix.https` is applied
   when the HTTP service starts again, like the port
+* On Windows, the async HTTP service needs Python 3.14.11, 3.15.3 or later, see
+  the HTTP reference card (`asyncio` issue)
 * Fixed the async HTTP service on Windows: it used a selector event loop,
   limited to 512 sockets, and its stop blocked forever once that loop had
   failed. It now uses the default event loop of the platform
