@@ -957,11 +957,6 @@ class DefaultExecutorStopTest(unittest.TestCase):
 
         self.assertTrue(loop.is_closed())
 
-    @unittest.skipIf(
-        sys.platform == "win32",
-        "SO_REUSEADDR lets a second socket bind a port in use on Windows: fixed by the switch to "
-        "SO_EXCLUSIVEADDRUSE (tcalmant/ipopo#347)",
-    )
     def test_failed_start(self) -> None:
         """
         The stop which follows a failed start doesn't wait for a loop which its
